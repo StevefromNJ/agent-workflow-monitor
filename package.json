@@ -1,0 +1,16 @@
+{
+  "name": "agent-workflow-monitor",
+  "version": "1.1.0",
+  "description": "Local Agent Workflow Monitor dashboard, GitHub PR pipeline control plane, and Pi /start-agent-monitor-workflow command/skill.",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "skills": [
+      "./skills"
+    ],
+    "prompts": [
+      "./prompts/*.md"
+    ]
+  }
+}

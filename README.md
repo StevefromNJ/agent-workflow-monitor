@@ -42,6 +42,24 @@ Then open **http://localhost:8765** in your browser.
 - `GET /api/log?project=<id>&file=<rel>&tail=220` — Tail of a child agent log inside the project's orchestrator runtime directory.
 - `GET /api/brief?project=<id>&file=<rel>` — Compiled Ticket Context Packet markdown.
 
+## Pi.dev Integration (`/start-agent-monitor-workflow`)
+
+This repository ships both a Pi prompt template (`/start-agent-monitor-workflow`) and an Agent Skill (`/skill:start-agent-monitor-workflow`) so you can bring the monitor back up from any Pi session after a reboot.
+
+```bash
+# Install into ~/.pi/agent/{prompts,skills} from a local clone
+./scripts/install-pi.sh
+
+# Or install directly as a Pi package on any machine
+pi install git:github.com/zunsxl/agent-workflow-monitor
+```
+
+Then run `/reload` in an active Pi session and use:
+- `/start-agent-monitor-workflow` — Start the monitor on `http://localhost:8765` (if not already running) and open the browser
+- `/start-agent-monitor-workflow restart` — Restart the server to pick up code updates
+- `/start-agent-monitor-workflow status` — Check health and PID
+- `/start-agent-monitor-workflow stop` — Stop the background server
+
 ## Tests
 
 ```bash
