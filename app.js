@@ -3,11 +3,9 @@
   const csrfMeta = document.querySelector('meta[name="csrf-token"]');
   const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
 
-  const PRIMARY_PIPELINE_ROLES = [
+  const ALL_PIPELINE_ROLES = [
     { key: "software-architect", label: "Software Architect" },
     { key: "orchestrator", label: "Orchestrator" },
-  ];
-  const DOWNSTREAM_PIPELINE_ROLES = [
     { key: "implementer", label: "Implementer" },
     { key: "technical-artist", label: "Technical Artist" },
     { key: "character-artist", label: "Character Artist" },
@@ -37,7 +35,7 @@
     selectedPrNumber: null,
     modelCatalog: null,
     uiModelEdits: {},
-    showAdvancedRoles: false,
+    launchModelsCollapsed: false,
     prFeedback: "",
     prFeedbackType: "",
     pipelineBusy: false,
@@ -176,30 +174,93 @@
     }
   }
 
+  function isUserEditingSelect() {
+    const active = document.activeElement;
+    return Boolean(active && active.tagName === "SELECT" && active.classList.contains("stage-model-select"));
+  }
+
+  function getActiveVersionForOverrides(pr) {
+    return (pr && pr.version) || (state.data && state.data.project && state.data.project.version) || state.version || "";
+  }
+
   function resolveRoleSelection(pr, roleKey) {
     const defaults = (state.modelCatalog && state.modelCatalog.defaults) || {};
     const defCfg = defaults[roleKey] || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+    const version = getActiveVersionForOverrides(pr);
+    const savedRoles = (state.data && state.data.run_overrides && state.data.run_overrides.roles) || {};
+    const savedSources = (state.data && state.data.run_overrides && state.data.run_overrides.sources) || {};
+    const savedOv = savedRoles[roleKey] || null;
     const specOv = (pr && pr.spec_overrides && pr.spec_overrides[roleKey]) || null;
-    const customKey = pr ? `${pr.number}:${roleKey}` : roleKey;
-    const customOv = state.uiModelEdits[customKey] || null;
+    const editKey = `${version || "default"}:${roleKey}`;
+    const customOv = state.uiModelEdits[editKey] || null;
 
-    const provider = (customOv && customOv.provider) || (specOv && specOv.provider) || defCfg.provider;
-    const model = (customOv && customOv.model) || (specOv && specOv.model) || defCfg.model;
-    const thinking = (customOv && customOv.thinking) || (specOv && specOv.thinking) || defCfg.thinking;
-    const source = customOv ? "custom" : specOv ? "spec" : "default";
+    const provider = (customOv && customOv.provider) || (savedOv && savedOv.provider) || (specOv && specOv.provider) || defCfg.provider;
+    const model = (customOv && customOv.model) || (savedOv && savedOv.model) || (specOv && specOv.model) || defCfg.model;
+    const thinking = (customOv && customOv.thinking) || (savedOv && savedOv.thinking) || (specOv && specOv.thinking) || defCfg.thinking;
+    const source = customOv ? "custom" : savedOv ? savedSources[roleKey] || "custom" : specOv ? "spec" : "default";
     return { provider, model, thinking, source };
+  }
+
+  async function persistRoleOverride(version, roleKey, cfg) {
+    const editKey = `${version || "default"}:${roleKey}`;
+    state.uiModelEdits[editKey] = { provider: cfg.provider, model: cfg.model, thinking: cfg.thinking };
+
+    if (version && state.projectId) {
+      try {
+        const res = await fetch("/api/pipeline/overrides", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({
+            project: state.projectId,
+            version,
+            role: roleKey,
+            provider: cfg.provider,
+            model: cfg.model,
+            thinking: cfg.thinking,
+          }),
+        });
+        if (res.ok) {
+          const saved = await res.json();
+          if (state.data) {
+            state.data.run_overrides = {
+              version,
+              roles: saved.roles || {},
+              sources: saved.sources || {},
+            };
+          }
+          state.prFeedback = `Saved ${roleKey} model: ${cfg.provider}/${cfg.model} (${cfg.thinking})`;
+          state.prFeedbackType = "ok";
+        }
+      } catch {
+        // local uiModelEdits still preserves selection for Start
+      }
+    }
+
+    renderPrLaunchBar();
+    if (state.data) {
+      renderDAG(state.data);
+      renderInspector(state.data);
+    }
+  }
+
+  function buildSelectOptionsHtml(sel) {
+    const providersMap = (state.modelCatalog && state.modelCatalog.providers) || {};
+    const providerNames = Object.keys(providersMap);
+    if (sel.provider && !providerNames.includes(sel.provider)) providerNames.unshift(sel.provider);
+
+    const modelsForProv = [...(providersMap[sel.provider] || [])];
+    if (sel.model && !modelsForProv.includes(sel.model)) modelsForProv.unshift(sel.model);
+
+    const thinkingLevels = (state.modelCatalog && state.modelCatalog.thinking_levels) || ["off", "minimal", "low", "medium", "high", "xhigh"];
+    return { providerNames, modelsForProv, thinkingLevels };
   }
 
   function buildRolePickerHtml(pr, roleDef) {
     const sel = resolveRoleSelection(pr, roleDef.key);
-    const providersMap = (state.modelCatalog && state.modelCatalog.providers) || {};
-    const providerNames = Object.keys(providersMap);
-    if (!providerNames.includes(sel.provider)) providerNames.unshift(sel.provider);
-
-    const modelsForProv = [...(providersMap[sel.provider] || [])];
-    if (!modelsForProv.includes(sel.model)) modelsForProv.unshift(sel.model);
-
-    const thinkingLevels = (state.modelCatalog && state.modelCatalog.thinking_levels) || ["off", "minimal", "low", "medium", "high", "xhigh"];
+    const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
     const srcLabel = sel.source === "custom" ? "Custom" : sel.source === "spec" ? "From Spec" : "Default";
     const srcClass = `src-${sel.source}`;
 
@@ -210,13 +271,13 @@
           <span class="src-badge ${srcClass}">${esc(srcLabel)}</span>
         </div>
         <div class="pr-select-row">
-          <select class="pr-select pr-sel-provider" data-role="${esc(roleDef.key)}" title="Provider">
+          <select class="pr-select stage-model-select pr-sel-provider" data-role="${esc(roleDef.key)}" title="Provider">
             ${providerNames.map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
           </select>
-          <select class="pr-select pr-sel-model" data-role="${esc(roleDef.key)}" title="Model">
+          <select class="pr-select stage-model-select pr-sel-model" data-role="${esc(roleDef.key)}" title="Model">
             ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
           </select>
-          <select class="pr-select pr-sel-thinking" data-role="${esc(roleDef.key)}" title="Thinking level">
+          <select class="pr-select stage-model-select pr-sel-thinking" data-role="${esc(roleDef.key)}" title="Thinking level">
             ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
           </select>
         </div>
@@ -224,8 +285,30 @@
     `;
   }
 
+  function bindModelSelectContainer(containerEl, version) {
+    containerEl.querySelectorAll(".pr-sel-provider, .pr-sel-model, .pr-sel-thinking").forEach((selEl) => {
+      selEl.addEventListener("click", (ev) => ev.stopPropagation());
+      selEl.addEventListener("mousedown", (ev) => ev.stopPropagation());
+      selEl.addEventListener("change", (ev) => {
+        ev.stopPropagation();
+        const roleKey = selEl.dataset.role;
+        const box = selEl.closest("[data-role]");
+        const prov = box.querySelector(".pr-sel-provider").value;
+        let mod = box.querySelector(".pr-sel-model").value;
+        const think = box.querySelector(".pr-sel-thinking").value;
+        if (selEl.classList.contains("pr-sel-provider")) {
+          const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
+          if (provModels.length && !provModels.includes(mod)) {
+            mod = provModels[0];
+          }
+        }
+        persistRoleOverride(version, roleKey, { provider: prov, model: mod, thinking: think });
+      });
+    });
+  }
+
   function renderPrLaunchBar() {
-    if (!els.prLaunchBar) return;
+    if (!els.prLaunchBar || isUserEditingSelect()) return;
     const prs = state.githubPrs || [];
     const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
     if (!prs.length) {
@@ -268,11 +351,7 @@
           </select>`
         : "";
 
-    const primaryBoxes = PRIMARY_PIPELINE_ROLES.map((r) => buildRolePickerHtml(pr, r)).join("");
-    const downstreamSpecRoles = DOWNSTREAM_PIPELINE_ROLES.filter((r) => pr.spec_overrides && pr.spec_overrides[r.key]);
-    const showDownstream = state.showAdvancedRoles || downstreamSpecRoles.length > 0;
-    const downstreamList = state.showAdvancedRoles ? DOWNSTREAM_PIPELINE_ROLES : downstreamSpecRoles;
-    const downstreamBoxes = showDownstream ? downstreamList.map((r) => buildRolePickerHtml(pr, r)).join("") : "";
+    const allRoleBoxes = ALL_PIPELINE_ROLES.map((r) => buildRolePickerHtml(pr, r)).join("");
 
     const feedbackHtml = state.prFeedback
       ? `<div class="pr-feedback ${esc(state.prFeedbackType)}">${esc(state.prFeedback)}</div>`
@@ -290,6 +369,7 @@
           <span class="pr-meta">branch <code>${esc(pr.branch)}</code> • ${esc(specHint)}</span>
         </div>
         <div class="pr-launch-actions">
+          <button id="btn-toggle-launch-models" class="btn-secondary">${state.launchModelsCollapsed ? "Show Stage Models" : "Hide Stage Models"}</button>
           ${
             isRunning
               ? `<button id="btn-stop-pipeline" class="btn-danger" ${state.pipelineBusy ? "disabled" : ""}>Stop Pipeline</button>`
@@ -298,14 +378,8 @@
         </div>
       </div>
 
-      <div class="pr-model-grid">${primaryBoxes}${downstreamBoxes}</div>
-
-      <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
-        <button id="btn-toggle-adv-roles" class="pr-adv-toggle">
-          ${state.showAdvancedRoles ? "▾ Hide downstream role overrides" : "▸ Customize downstream execution roles (Implementer, Technical Artist, Character Artist, Designer, Reviewers)"}
-        </button>
-        ${feedbackHtml}
-      </div>
+      ${state.launchModelsCollapsed ? "" : `<div class="pr-model-grid">${allRoleBoxes}</div>`}
+      ${feedbackHtml ? `<div>${feedbackHtml}</div>` : ""}
     `;
 
     const prSel = document.getElementById("pr-picker-select");
@@ -322,31 +396,15 @@
       });
     }
 
-    const advBtn = document.getElementById("btn-toggle-adv-roles");
-    if (advBtn) {
-      advBtn.addEventListener("click", () => {
-        state.showAdvancedRoles = !state.showAdvancedRoles;
+    const collapseBtn = document.getElementById("btn-toggle-launch-models");
+    if (collapseBtn) {
+      collapseBtn.addEventListener("click", () => {
+        state.launchModelsCollapsed = !state.launchModelsCollapsed;
         renderPrLaunchBar();
       });
     }
 
-    els.prLaunchBar.querySelectorAll(".pr-sel-provider, .pr-sel-model, .pr-sel-thinking").forEach((selEl) => {
-      selEl.addEventListener("change", () => {
-        const roleKey = selEl.dataset.role;
-        const box = selEl.closest(".pr-role-box");
-        const prov = box.querySelector(".pr-sel-provider").value;
-        let mod = box.querySelector(".pr-sel-model").value;
-        const think = box.querySelector(".pr-sel-thinking").value;
-        if (selEl.classList.contains("pr-sel-provider")) {
-          const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
-          if (provModels.length && !provModels.includes(mod)) {
-            mod = provModels[0];
-          }
-        }
-        state.uiModelEdits[`${pr.number}:${roleKey}`] = { provider: prov, model: mod, thinking: think };
-        renderPrLaunchBar();
-      });
-    });
+    bindModelSelectContainer(els.prLaunchBar, pr.version);
 
     const startBtn = document.getElementById("btn-start-pipeline");
     if (startBtn) {
@@ -365,7 +423,7 @@
     renderPrLaunchBar();
 
     const overrides = {};
-    for (const r of [...PRIMARY_PIPELINE_ROLES, ...DOWNSTREAM_PIPELINE_ROLES]) {
+    for (const r of ALL_PIPELINE_ROLES) {
       const sel = resolveRoleSelection(pr, r.key);
       if (sel.source === "custom" || sel.source === "spec") {
         overrides[r.key] = { provider: sel.provider, model: sel.model, thinking: sel.thinking };
@@ -666,9 +724,11 @@
     const buildGb = buildKey ? `${disk[buildKey]} GB build` : "";
     els.hubDisk.textContent = [repoGb, buildGb].filter(Boolean).join("  •  ") || "--";
 
-    renderPrLaunchBar();
-    renderDAG(d);
-    renderInspector(d);
+    if (!isUserEditingSelect()) {
+      renderPrLaunchBar();
+      renderDAG(d);
+      renderInspector(d);
+    }
     renderBottomTabs(d);
     updateClock();
   }
@@ -743,7 +803,40 @@
       });
     });
 
+    bindModelSelectContainer(els.dagColumns, d.project && d.project.version ? d.project.version : "");
+
     requestAnimationFrame(() => drawEdges(d));
+  }
+
+  function renderNodeModelPicker(n) {
+    if (!n.role_key) return "";
+    const activePr = (state.githubPrs || []).find((p) => p.version === (state.data && state.data.project && state.data.project.version)) || null;
+    const sel = resolveRoleSelection(activePr, n.role_key);
+    const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
+    const srcLabel = sel.source === "custom" ? "Custom" : sel.source === "spec" ? "From Spec" : "Default";
+    const srcClass = `src-${sel.source}`;
+    const locked = n.status === "running" || n.status === "completed" || n.status === "merged";
+    const disAttr = locked ? "disabled" : "";
+
+    return `
+      <div class="node-model-picker" data-role="${esc(n.role_key)}">
+        <div class="node-model-picker-head">
+          <span>Model (${esc(n.role_key)})</span>
+          <span class="src-badge ${srcClass}">${esc(srcLabel)}</span>
+        </div>
+        <div class="node-select-row">
+          <select class="node-select stage-model-select pr-sel-provider" data-role="${esc(n.role_key)}" title="Provider" ${disAttr}>
+            ${providerNames.map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
+          </select>
+          <select class="node-select stage-model-select pr-sel-model" data-role="${esc(n.role_key)}" title="Model" ${disAttr}>
+            ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
+          </select>
+          <select class="node-select stage-model-select pr-sel-thinking" data-role="${esc(n.role_key)}" title="Thinking" ${disAttr}>
+            ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
+          </select>
+        </div>
+      </div>
+    `;
   }
 
   function renderNodeCard(n) {
@@ -825,6 +918,7 @@
           ${alertBadge}
         </div>
         <div class="node-title" title="${esc(n.title)}">${esc(n.title)}</div>
+        ${renderNodeModelPicker(n)}
         <div class="node-footer">${footerHtml}</div>
       </div>
     `;
@@ -909,6 +1003,16 @@
         ${n.mirror_dir ? `<div style="margin-top:6px; font-size:11px; color:var(--text-dim);">Mirror: <code>${esc(n.mirror_dir)}</code></div>` : ""}
       </div>
     `;
+
+    if (n.role_key) {
+      const activePr = (state.githubPrs || []).find((p) => p.version === (d.project && d.project.version)) || null;
+      sections += `
+        <div class="insp-section">
+          <h3>Stage Model Selector</h3>
+          ${buildRolePickerHtml(activePr, { key: n.role_key, label: n.owner })}
+        </div>
+      `;
+    }
 
     if (live) {
       const procSummary =
@@ -1044,6 +1148,7 @@
     }
 
     els.inspBody.innerHTML = sections;
+    bindModelSelectContainer(els.inspBody, d.project && d.project.version ? d.project.version : "");
 
     els.inspBody.querySelectorAll(".run-item").forEach((el) => {
       el.addEventListener("click", () => {

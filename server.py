@@ -933,6 +933,59 @@ def start_pipeline_run(
     }
 
 
+def save_run_overrides(
+    orch_dir: Path,
+    version: str,
+    roles_updates: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """Persist per-role model overrides to Saved/Logs/orchestrator/<version>/run-overrides.json."""
+    if not version or not VERSION_DIR_RE.match(version):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
+    if not isinstance(roles_updates, dict) or not roles_updates:
+        return HTTPStatus.BAD_REQUEST, {"error": "Expected non-empty roles object"}
+
+    ver_dir = orch_dir / version
+    ver_dir.mkdir(parents=True, exist_ok=True)
+    ov_path = ver_dir / "run-overrides.json"
+    existing = safe_read_json(ov_path) or {}
+    roles_map: dict[str, dict[str, str]] = dict(existing.get("roles") or {}) if isinstance(existing, dict) else {}
+    sources_map: dict[str, str] = dict(existing.get("sources") or {}) if isinstance(existing, dict) else {}
+
+    updated_keys: list[str] = []
+    for raw_k, raw_v in roles_updates.items():
+        rk = PIPELINE_ROLE_ALIASES.get(str(raw_k).strip().lower())
+        if not rk or not isinstance(raw_v, dict):
+            continue
+        cur = dict(roles_map.get(rk) or {})
+        for field in ("provider", "model", "thinking"):
+            val = str(raw_v.get(field) or "").strip()
+            if val:
+                if field == "thinking" and val.lower() not in VALID_THINKING_LEVELS:
+                    continue
+                cur[field] = val.lower() if field == "thinking" else val
+        if cur:
+            roles_map[rk] = cur
+            sources_map[rk] = "custom"
+            updated_keys.append(rk)
+
+    if not updated_keys:
+        return HTTPStatus.BAD_REQUEST, {"error": "No valid role overrides supplied"}
+
+    payload = {
+        "version": version,
+        "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "roles": roles_map,
+        "sources": sources_map,
+    }
+    tmp = ov_path.with_suffix(".json.tmp." + str(os.getpid()))
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, ov_path)
+
+    with _CACHE_LOCK:
+        _CACHE.clear()
+    return HTTPStatus.OK, {"saved": True, "version": version, "updated": updated_keys, "roles": roles_map, "sources": sources_map}
+
+
 def stop_pipeline_run(project_dir: Path, version: str) -> tuple[int, dict[str, Any]]:
     """Invoke `tools/orchestrator/pipeline.py stop` to halt an active pipeline."""
     pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
@@ -1495,7 +1548,32 @@ def collect_state(
         version_source = "local"
         version = requested_version if (requested_version in versions) else (versions[0] if versions else "default")
 
-    pipeline_state = safe_read_json(orch_dir / version / "pipeline-state.json") or {}
+    pipeline_state = safe_read_json(orch_dir / version / "pipeline-state.json") if version else {}
+    pipeline_state = pipeline_state or {}
+    run_overrides = safe_read_json(orch_dir / version / "run-overrides.json") if version else {}
+    run_overrides = run_overrides if isinstance(run_overrides, dict) else {}
+    role_defaults = get_role_defaults(project_dir)
+    matching_pr = next((p for p in gh_snapshot.get("prs", []) if p.get("version") == version), None)
+    spec_overrides_map = (matching_pr.get("spec_overrides") or {}) if isinstance(matching_pr, dict) else {}
+    saved_roles_map = (run_overrides.get("roles") or {}) if isinstance(run_overrides.get("roles"), dict) else {}
+    saved_sources_map = (run_overrides.get("sources") or {}) if isinstance(run_overrides.get("sources"), dict) else {}
+
+    def resolve_stage_routing(role_key: str) -> tuple[str, str, str, str]:
+        if not role_key:
+            return "", "", "", ""
+        d = role_defaults.get(role_key, {})
+        s = spec_overrides_map.get(role_key, {}) if isinstance(spec_overrides_map, dict) else {}
+        r = saved_roles_map.get(role_key, {}) if isinstance(saved_roles_map, dict) else {}
+        prov = r.get("provider") or s.get("provider") or d.get("provider", "")
+        mod = r.get("model") or s.get("model") or d.get("model", "")
+        think = r.get("thinking") or s.get("thinking") or d.get("thinking", "")
+        if role_key in saved_roles_map:
+            src = str(saved_sources_map.get(role_key) or "custom")
+        elif role_key in spec_overrides_map:
+            src = "spec"
+        else:
+            src = "default"
+        return prov, mod, think, src
     if pipeline_state.get("status") == "running":
         rpid = pipeline_state.get("runner_pid")
         if isinstance(rpid, int) and not pid_alive(rpid):
@@ -1648,11 +1726,13 @@ def collect_state(
         node_status_map[tid] = status
         grp = ticket_group_map.get(tid, {"index": len(spec_groups) + 1, "name": "Tasks / Remediation", "parallel": True})
 
-        provider = (latest_run or {}).get("provider") or ""
-        model = (latest_run or {}).get("model") or ""
-        thinking = (latest_run or {}).get("thinking") or ""
-        runtime = (latest_run or {}).get("runtime") or ""
         role = t["owner"] or (act or {}).get("role") or (latest_run or {}).get("role") or "Agent"
+        role_key = t.get("role_key") or PIPELINE_ROLE_ALIASES.get(str(role).strip().lower(), "")
+        eff_prov, eff_mod, eff_think, eff_src = resolve_stage_routing(role_key)
+        provider = (latest_run or {}).get("provider") or eff_prov
+        model = (latest_run or {}).get("model") or eff_mod
+        thinking = (latest_run or {}).get("thinking") or eff_think
+        runtime = (latest_run or {}).get("runtime") or ""
         owns = list((act or {}).get("owns") or t.get("owns") or [])
         shared_edits = list((act or {}).get("shared_edits") or t.get("shared_edits") or [])
         brief_rel, brief_bytes = find_brief_file(orch_dir, version, tid, act)
@@ -1662,6 +1742,8 @@ def collect_state(
             "kind": "ticket",
             "title": t["title"],
             "owner": role,
+            "role_key": role_key,
+            "model_source": eff_src,
             "provider": provider,
             "model": model,
             "thinking": thinking,
@@ -1761,7 +1843,6 @@ def collect_state(
     pipeline = inspect_pipeline_config(project_dir, list(active_meta.values()))
 
     # Pre-execution pipeline stages (Spec PR -> Software Architect -> Orchestrator)
-    matching_pr = next((p for p in gh_snapshot.get("prs", []) if p.get("version") == version), None)
     has_pre_exec = bool(
         version
         and (
@@ -1779,7 +1860,6 @@ def collect_state(
         for n in nodes:
             n["group_index"] = int(n.get("group_index") or 1) + group_shift
 
-        role_defaults = get_role_defaults(project_dir)
         stages_state = pipeline_state.get("stages") or {}
         arch_state = stages_state.get("SOFTWARE-ARCHITECT") or {}
         orch_state = stages_state.get("ORCHESTRATOR") or {}
@@ -1800,6 +1880,8 @@ def collect_state(
             "kind": "pipeline",
             "title": pr_title,
             "owner": "Product Manager",
+            "role_key": "",
+            "model_source": "",
             "provider": "",
             "model": "",
             "thinking": "",
@@ -1868,10 +1950,10 @@ def collect_state(
                 st = "blocked"
 
             node_status_map[sid] = st
-            def_cfg = role_defaults.get(role_key, {})
-            prov = (latest or {}).get("provider") or stage_meta.get("provider") or def_cfg.get("provider", "")
-            mod = (latest or {}).get("model") or stage_meta.get("model") or def_cfg.get("model", "")
-            think = (latest or {}).get("thinking") or stage_meta.get("thinking") or def_cfg.get("thinking", "")
+            eff_prov, eff_mod, eff_think, eff_src = resolve_stage_routing(role_key)
+            prov = (latest or {}).get("provider") or stage_meta.get("provider") or eff_prov
+            mod = (latest or {}).get("model") or stage_meta.get("model") or eff_mod
+            think = (latest or {}).get("thinking") or stage_meta.get("thinking") or eff_think
             br = (act or {}).get("branch") or (latest or {}).get("branch") or default_branch
             wt = wt_by_branch.get(br)
             wt_path = Path(wt["path"]) if wt else (Path(act["worktree"]) if act and act.get("worktree") else None)
@@ -1882,6 +1964,8 @@ def collect_state(
                 "kind": "pipeline",
                 "title": title,
                 "owner": owner,
+                "role_key": role_key,
+                "model_source": eff_src,
                 "provider": prov,
                 "model": mod,
                 "thinking": think,
@@ -2025,14 +2109,18 @@ def collect_state(
                 st = "blocked"
 
             node_status_map[stage_id] = st
+            stage_role_key = PIPELINE_ROLE_ALIASES.get(str(owner).strip().lower(), "")
+            eff_prov, eff_mod, eff_think, eff_src = resolve_stage_routing(stage_role_key)
             return {
                 "id": stage_id,
                 "kind": "milestone",
                 "title": title,
                 "owner": owner,
-                "provider": (latest or {}).get("provider") or "",
-                "model": (latest or {}).get("model") or "",
-                "thinking": (latest or {}).get("thinking") or "",
+                "role_key": stage_role_key,
+                "model_source": eff_src,
+                "provider": (latest or {}).get("provider") or eff_prov,
+                "model": (latest or {}).get("model") or eff_mod,
+                "thinking": (latest or {}).get("thinking") or eff_think,
                 "runtime": (latest or {}).get("runtime") or "",
                 "scope": scope,
                 "depends_on": deps,
@@ -2241,6 +2329,7 @@ def collect_state(
         "watchdog_health": watchdog_health,
         "pipeline": pipeline,
         "pipeline_state": pipeline_state,
+        "run_overrides": run_overrides,
         "github_prs": gh_snapshot,
         "dag_plan": {
             "next_wave": [w.get("ticket_id") for w in dag_plan.get("next_wave", [])],
@@ -2477,6 +2566,21 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         if path == "/api/pipeline/stop":
             version = str(body.get("version") or "").strip()
             status_code, resp = stop_pipeline_run(project_dir=project_dir, version=version)
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/pipeline/overrides":
+            version = str(body.get("version") or "").strip()
+            roles_updates = body.get("roles")
+            if not isinstance(roles_updates, dict) and body.get("role"):
+                roles_updates = {
+                    str(body["role"]): {
+                        "provider": body.get("provider"),
+                        "model": body.get("model"),
+                        "thinking": body.get("thinking"),
+                    }
+                }
+            status_code, resp = save_run_overrides(orch_dir, version, roles_updates if isinstance(roles_updates, dict) else {})
             self.send_json(resp, status=status_code)
             return
 

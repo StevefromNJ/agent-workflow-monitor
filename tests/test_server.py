@@ -272,6 +272,27 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx2:
                     urllib.request.urlopen(req_ok, timeout=3)
                 self.assertEqual(ctx2.exception.code, 400)
+
+                # POST /api/pipeline/overrides persists per-stage model selection
+                req_ov = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/pipeline/overrides",
+                    data=json.dumps({
+                        "project": "csrf-repo",
+                        "version": "v0.3.0",
+                        "role": "implementer",
+                        "provider": "antigravity",
+                        "model": "claude-opus-5-5",
+                        "thinking": "medium",
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ov, timeout=3) as resp_ov:
+                    ov_data = json.loads(resp_ov.read().decode("utf-8"))
+                    self.assertTrue(ov_data["saved"])
+                    self.assertEqual(ov_data["roles"]["implementer"]["model"], "claude-opus-5-5")
+                saved_file = repo / ".orchestrator" / "v0.3.0" / "run-overrides.json"
+                self.assertTrue(saved_file.is_file())
             finally:
                 httpd.shutdown()
                 httpd.server_close()

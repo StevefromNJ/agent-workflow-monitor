@@ -1072,18 +1072,66 @@ html, body {
 
 .pr-model-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 8px;
 }
 
 .pr-role-box {
   background: rgba(15, 23, 42, 0.72);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 10px;
+  border-radius: 7px;
+  padding: 6px 8px;
   display: flex;
   flex-direction: column;
+  gap: 5px;
+}
+
+/* Inline per-stage model selector inside DAG node cards */
+.node-model-picker {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(36, 48, 71, 0.7);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.node-model-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 6px;
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+}
+
+.node-select-row {
+  display: grid;
+  grid-template-columns: 0.9fr 1.35fr 0.75fr;
+  gap: 4px;
+}
+
+.node-select {
+  background: rgba(11, 15, 23, 0.85);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 2px 4px;
+  font-size: 10px;
+  width: 100%;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.node-select:hover:not(:disabled) {
+  border-color: var(--running);
+}
+
+.node-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .pr-role-head {
