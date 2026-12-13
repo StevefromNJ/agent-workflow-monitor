@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,35 @@ import urllib.error
 import urllib.request
 
 APP_DIR = Path(__file__).resolve().parent
-CSRF_TOKEN = secrets.token_hex(24)
+
+
+def _load_or_create_csrf_token() -> str:
+    """Persist CSRF token per user cache dir (0600) so monitor restarts don't break open browser tabs."""
+    explicit = os.environ.get("WORKFLOW_CSRF_TOKEN_FILE", "").strip()
+    if explicit:
+        tok_path = Path(explicit).expanduser()
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        base = Path(xdg).expanduser() if xdg else (Path.home() / ".cache")
+        tok_path = base / "agent-workflow-monitor" / "csrf.token"
+    try:
+        if tok_path.is_file():
+            existing = tok_path.read_text(encoding="utf-8").strip()
+            if len(existing) >= 32:
+                return existing
+    except OSError:
+        pass
+    token = secrets.token_hex(24)
+    try:
+        tok_path.parent.mkdir(parents=True, exist_ok=True)
+        tok_path.write_text(token + "\n", encoding="utf-8")
+        os.chmod(tok_path, 0o600)
+    except OSError:
+        pass
+    return token
+
+
+CSRF_TOKEN = _load_or_create_csrf_token()
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -1704,6 +1733,91 @@ def save_run_overrides(
     return HTTPStatus.OK, {"saved": True, "version": version, "updated": updated_keys, "roles": roles_map, "sources": sources_map}
 
 
+def _terminate_pgid_or_pid(pgid: Any, pid: Any) -> bool:
+    """Terminate a child process group (SIGTERM -> brief wait -> SIGKILL)."""
+    pgid_i = pgid if isinstance(pgid, int) and pgid > 0 else None
+    pid_i = pid if isinstance(pid, int) and pid > 0 else None
+    if pgid_i is None and pid_i is None:
+        return False
+    my_pid = os.getpid()
+    if pid_i == my_pid or pgid_i == os.getpgid(my_pid):
+        return False
+
+    sent = False
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        alive_now = False
+        if pgid_i is not None:
+            try:
+                os.killpg(pgid_i, sig)
+                sent = True
+                alive_now = True
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if pid_i is not None and pid_alive(pid_i):
+            try:
+                os.kill(pid_i, sig)
+                sent = True
+                alive_now = True
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if not alive_now or sig == signal.SIGKILL:
+            break
+        for _ in range(10):
+            if pid_i is not None and not pid_alive(pid_i):
+                break
+            time.sleep(0.15)
+    return sent
+
+
+def _terminate_active_files(orch_dir: Path, stage_ids: set[str] | None = None) -> list[str]:
+    """Ensure active/<tid>.json processes are terminated and replaced with .exit.json markers."""
+    active_dir = orch_dir / "active"
+    stopped_ids: list[str] = []
+    if not active_dir.is_dir():
+        return stopped_ids
+    done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for mf in sorted(active_dir.glob("*.json")):
+        if mf.name.endswith(".exit.json"):
+            continue
+        meta = safe_read_json(mf)
+        if not isinstance(meta, dict):
+            continue
+        tid = str(meta.get("ticket_id") or mf.stem)
+        if stage_ids is not None and tid not in stage_ids and mf.stem not in stage_ids:
+            continue
+        _terminate_pgid_or_pid(meta.get("pgid"), meta.get("pid"))
+        log_file = str(meta.get("log_file") or "")
+        if log_file and Path(log_file).is_file():
+            try:
+                with Path(log_file).open("a", encoding="utf-8") as fh:
+                    fh.write(f"\n=== ORCHESTRATOR CHILD EXIT code=-15 utc={done_utc} ===\n")
+            except OSError:
+                pass
+        exit_path = active_dir / f"{tid}.exit.json"
+        try:
+            tmp = exit_path.with_suffix(".json.tmp." + str(os.getpid()))
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "run_id": str(meta.get("run_id") or tid),
+                        "exit_code": -15,
+                        "completed_utc": done_utc,
+                        "log_file": log_file,
+                        "stopped_by_user": True,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, exit_path)
+            mf.unlink(missing_ok=True)
+        except OSError:
+            pass
+        stopped_ids.append(tid)
+    return stopped_ids
+
+
 def _find_live_stage_pid(orch_dir: Path, version: str, stage_id: str) -> int | None:
     """Return a live PID if `stage_id` (or its nested cold review / active pipeline runner) is already running."""
     check_ids = [stage_id]
@@ -1790,6 +1904,18 @@ def run_stage_action(
             data = json.loads(proc.stdout)
         except json.JSONDecodeError:
             data = {"stopped": True, "version": version, "stage": stage_id}
+        # Safety net: guarantee active/<stage_id>.json (and nested cold review) is terminated even on older branches
+        cleanup_ids = {stage_id}
+        if stage_id == "PRODUCT-MANAGER":
+            cleanup_ids.add("PM-COLD-REVIEW")
+        elif stage_id == "SOFTWARE-ARCHITECT":
+            cleanup_ids.add("ARCHITECT-COLD-REVIEW")
+        extra_stopped = _terminate_active_files(orch_dir, stage_ids=cleanup_ids)
+        if extra_stopped:
+            data["stopped"] = True
+            data["cleaned_active"] = extra_stopped
+        with _CACHE_LOCK:
+            _CACHE.clear()
         data["action"] = "stop"
         return HTTPStatus.OK, data
 
@@ -2700,8 +2826,8 @@ def _automation_watcher_loop(config: MonitorConfig, stop_event: threading.Event)
             continue
 
 
-def stop_pipeline_run(project_dir: Path, version: str) -> tuple[int, dict[str, Any]]:
-    """Invoke `tools/orchestrator/pipeline.py stop` to halt an active pipeline."""
+def stop_pipeline_run(project_dir: Path, version: str, orch_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Invoke `tools/orchestrator/pipeline.py stop` to halt an active pipeline and all active ticket workers."""
     pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
     if not pipeline_script.is_file():
         return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found: {pipeline_script}"}
@@ -2718,14 +2844,19 @@ def stop_pipeline_run(project_dir: Path, version: str) -> tuple[int, dict[str, A
         timeout=20,
         check=False,
     )
+    eff_orch_dir = orch_dir or resolve_orch_dir(project_dir, None)
+    extra_stopped = _terminate_active_files(eff_orch_dir, stage_ids=None)
     with _CACHE_LOCK:
         _CACHE.clear()
-    if proc.returncode != 0:
+    if proc.returncode != 0 and not extra_stopped:
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": proc.stderr.strip() or proc.stdout.strip() or "Failed to stop pipeline"}
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
         data = {"stopped": True, "version": version}
+    if extra_stopped:
+        data["stopped"] = True
+        data["stopped_workers"] = extra_stopped
     return HTTPStatus.OK, data
 
 
@@ -4154,7 +4285,18 @@ def collect_state(
 
     combined_tickets = spec_tickets + extra_tickets
     wt_by_branch = {w.get("branch", ""): w for w in worktrees}
-    status_tickets = status_json.get("tickets", {}) if isinstance(status_json, dict) else {}
+    raw_status_tickets = status_json.get("tickets", {}) if isinstance(status_json, dict) else {}
+    status_tickets: dict[str, Any] = {}
+    if isinstance(raw_status_tickets, dict):
+        for st_tid, st_val in raw_status_tickets.items():
+            if not isinstance(st_val, dict):
+                continue
+            # Ignore stale watchdog snapshots for tickets that were already stopped/exited
+            if st_tid not in active_meta:
+                st_pid = st_val.get("pid")
+                if not (isinstance(st_pid, int) and st_pid > 0 and pid_alive(st_pid)):
+                    continue
+            status_tickets[st_tid] = st_val
 
     nodes: list[dict[str, Any]] = []
     node_status_map: dict[str, str] = {}
@@ -5497,7 +5639,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/pipeline/stop":
             version = str(body.get("version") or "").strip()
-            status_code, resp = stop_pipeline_run(project_dir=project_dir, version=version)
+            status_code, resp = stop_pipeline_run(project_dir=project_dir, version=version, orch_dir=orch_dir)
             self.send_json(resp, status=status_code)
             return
 

@@ -1580,6 +1580,72 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
 
+    def test_csrf_persists_stop_cleans_workers_and_stale_watchdog_status_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tok_file = Path(td) / "csrf.token"
+            with mock.patch.dict(server.os.environ, {"WORKFLOW_CSRF_TOKEN_FILE": str(tok_file)}):
+                tok1 = server._load_or_create_csrf_token()
+                tok2 = server._load_or_create_csrf_token()
+            self.assertEqual(tok1, tok2)
+            self.assertTrue(tok_file.is_file())
+
+            repo = Path(td) / "stop-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.9.3"
+            active = orch / "active"
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            # Stub pipeline.py that doesn't touch active/ARCH-001.json (simulating older branch checkout)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text(
+                'import json; print(json.dumps({"stopped": True}))\n', encoding="utf-8"
+            )
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v0.9.3.md").write_text("# Spec\n", encoding="utf-8")
+            (repo / "docs" / "specs" / "v0.9.3-technical-spec.md").write_text(
+                "# Tech\n\n## Implementation Tickets\n"
+                "| Ticket ID | Title | Owner | Owns | Shared edits | Depends On | Verification |\n"
+                "| --- | --- | --- | --- | --- | --- | --- |\n"
+                "| ARCH-001 | Core | Implementer | `a.py` | — | — | `pytest` |\n",
+                encoding="utf-8",
+            )
+            ver.mkdir(parents=True)
+            active.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            (active / "ARCH-001.json").write_text(
+                json.dumps({"ticket_id": "ARCH-001", "pid": 999991, "pgid": 999991, "run_id": "arch1-run"}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(server, "_terminate_pgid_or_pid") as mock_term:
+                code, resp = server.stop_pipeline_run(repo, "v0.9.3", orch_dir=orch)
+            self.assertEqual(code, 200)
+            self.assertTrue(resp["stopped"])
+            self.assertIn("ARCH-001", resp.get("stopped_workers", []))
+            mock_term.assert_called_once_with(999991, 999991)
+            self.assertFalse((active / "ARCH-001.json").exists())
+            self.assertTrue((active / "ARCH-001.exit.json").is_file())
+
+            # Stale watchdog status.json with dead PID must NOT make ARCH-001 or ORCHESTRATOR look running
+            (orch / "status.json").write_text(
+                json.dumps(
+                    {
+                        "version": "5.1.0",
+                        "state": "RUNNING",
+                        "watchdog_pid": server.os.getpid(),
+                        "updated_utc": server.datetime.datetime.now(server.datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "tickets": {
+                            "ORCHESTRATOR": {"pid": 999990, "elapsed_sec": 30},
+                            "ARCH-001": {"pid": 999991, "elapsed_sec": 20},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            server._CACHE.clear()
+            st = server.collect_state(repo, orch, "v0.9.3")
+            by_id = {n["id"]: n for n in st["nodes"]}
+            self.assertNotEqual(by_id["ORCHESTRATOR"]["status"], "running")
+            self.assertNotEqual(by_id["ARCH-001"]["status"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()
