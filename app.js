@@ -3292,12 +3292,32 @@
     const alerts = d.alerts || [];
     const wdh = d.watchdog_health || {};
     const overlaps = (d.dag_plan && d.dag_plan.spec_same_group_overlaps) || [];
+    const sameGroupPairs = new Set(overlaps.map((o) => [...(o.tickets || [])].sort().join("|")));
+    const dagOverlaps = ((d.dag_plan && d.dag_plan.spec_dag_incomparable_overlaps) || []).filter(
+      (o) => !sameGroupPairs.has([...(o.tickets || [])].sort().join("|"))
+    );
     const pipe = d.pipeline || {};
-    const overlapHtml = overlaps.length
-      ? `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Spec same-group overlaps: ${overlaps
+    const overlapLines = [];
+    if (overlaps.length) {
+      overlapLines.push(
+        `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Spec same-group overlaps: ${overlaps
           .map((o) => `${esc(o.group)}: ${esc((o.tickets || []).join(" vs "))}`)
           .join("; ")}</div>`
-      : "";
+      );
+    }
+    if (dagOverlaps.length) {
+      const fmtGrp = (g) => (/^\d+$/.test(String(g)) ? `G${g}` : String(g));
+      overlapLines.push(
+        `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Spec DAG-incomparable overlaps: ${dagOverlaps
+          .map((o) => {
+            const grpLabel = (o.groups || []).filter(Boolean).map(fmtGrp).join("/");
+            const pairLabel = (o.tickets || []).join(" vs ");
+            return grpLabel ? `${esc(grpLabel)}: ${esc(pairLabel)}` : esc(pairLabel);
+          })
+          .join("; ")}</div>`
+      );
+    }
+    const overlapHtml = overlapLines.join("");
 
     els.tabWatchdog.innerHTML = `
       <div class="watchdog-grid">

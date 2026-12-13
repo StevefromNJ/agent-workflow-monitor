@@ -198,7 +198,7 @@ _MODELS_CACHE: tuple[float, dict[str, Any]] | None = None
 MODELS_CACHE_TTL_SEC = 300.0
 
 _ORCH_MODS_LOCK = threading.Lock()
-_ORCH_MODS_CACHE: dict[str, dict[str, Any] | None] = {}
+_ORCH_MODS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...] | None, dict[str, Any] | None]] = {}
 
 SPEC_PR_BRANCH_RE = re.compile(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)-spec$")
 GITHUB_PR_VERSION_RE = re.compile(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)-(?:spec|impl)$")
@@ -625,16 +625,30 @@ def discover_projects(
 
 
 def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
-    """Dynamically load a project's tools/orchestrator/{common,build_ticket_brief,dispatch}.py in isolation."""
-    key = str(project_dir.resolve())
-    with _ORCH_MODS_LOCK:
-        if key in _ORCH_MODS_CACHE:
-            return _ORCH_MODS_CACHE[key]
+    """Dynamically load a project's tools/orchestrator/{common,build_ticket_brief,dispatch}.py in isolation.
 
-        orch_tools = project_dir / "tools" / "orchestrator"
-        required = ("common.py", "build_ticket_brief.py", "dispatch.py")
-        if not all((orch_tools / name).is_file() for name in required):
-            _ORCH_MODS_CACHE[key] = None
+    Automatically reloads cached modules whenever any required toolkit file's mtime or size changes on disk.
+    """
+    key = str(project_dir.resolve())
+    orch_tools = project_dir / "tools" / "orchestrator"
+    required = ("common.py", "build_ticket_brief.py", "dispatch.py")
+    sig_items: list[tuple[str, int, int]] = []
+    for name in required:
+        try:
+            st = (orch_tools / name).stat()
+        except OSError:
+            sig_items = []
+            break
+        sig_items.append((name, st.st_mtime_ns, st.st_size))
+    sig: tuple[tuple[str, int, int], ...] | None = tuple(sig_items) if len(sig_items) == len(required) else None
+
+    with _ORCH_MODS_LOCK:
+        cached = _ORCH_MODS_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+        if sig is None:
+            _ORCH_MODS_CACHE[key] = (None, None)
             return None
 
         # Temporarily prepend orch_tools so intra-toolkit imports resolve for this project
@@ -661,10 +675,10 @@ def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
                 "brief": loaded["build_ticket_brief"],
                 "dispatch": loaded["dispatch"],
             }
-            _ORCH_MODS_CACHE[key] = result
+            _ORCH_MODS_CACHE[key] = (sig, result)
             return result
         except Exception:
-            _ORCH_MODS_CACHE[key] = None
+            _ORCH_MODS_CACHE[key] = (sig, None)
             return None
         finally:
             sys.path[:] = saved_sys_path
@@ -5036,6 +5050,7 @@ def collect_state(
     dag_plan: dict[str, Any] = {
         "next_wave": [],
         "spec_same_group_overlaps": [],
+        "spec_dag_incomparable_overlaps": [],
         "active_hardware_busy": False,
         "ready": [],
         "blocked": [],
@@ -5772,6 +5787,7 @@ def collect_state(
         "dag_plan": {
             "next_wave": [w.get("ticket_id") for w in dag_plan.get("next_wave", [])],
             "spec_same_group_overlaps": dag_plan.get("spec_same_group_overlaps", []),
+            "spec_dag_incomparable_overlaps": dag_plan.get("spec_dag_incomparable_overlaps", []),
             "active_hardware_busy": dag_plan.get("active_hardware_busy", False),
         },
         "ticks": ticks,
