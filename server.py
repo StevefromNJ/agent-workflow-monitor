@@ -89,6 +89,12 @@ PIPELINE_ROLE_ALIASES: dict[str, str] = {
     "software architect": "software-architect",
     "software-architect": "software-architect",
     "architect": "software-architect",
+    "architect cold review": "architect-cold-review",
+    "architect-cold-review": "architect-cold-review",
+    "cold review": "architect-cold-review",
+    "cold-review": "architect-cold-review",
+    "cold reviewer": "architect-cold-review",
+    "cold-reviewer": "architect-cold-review",
     "orchestrator": "orchestrator",
     "implementer": "implementer",
     "technical artist": "technical-artist",
@@ -103,6 +109,7 @@ PIPELINE_ROLE_ALIASES: dict[str, str] = {
 }
 FALLBACK_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
     "software-architect": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "architect-cold-review": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "orchestrator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "implementer": {"provider": "antigravity", "model": "gemini-4-hydrogen", "thinking": "high"},
     "technical-artist": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
@@ -1381,8 +1388,19 @@ def start_pipeline_run(
     if existing.get("status") == "running" and isinstance(rpid, int) and pid_alive(rpid):
         return HTTPStatus.CONFLICT, {"error": f"Pipeline already running for {version} (pid={rpid})."}
 
+    existing_ov = safe_read_json(ver_dir / "run-overrides.json") or {}
+    merged_roles: dict[str, Any] = {}
+    if isinstance(existing_ov, dict) and isinstance(existing_ov.get("roles"), dict):
+        for rk, rv in existing_ov["roles"].items():
+            if isinstance(rv, dict):
+                merged_roles[rk] = dict(rv)
+    if isinstance(overrides, dict):
+        for rk, rv in overrides.items():
+            if isinstance(rv, dict):
+                merged_roles[rk] = dict(rv)
+
     ov_path = ver_dir / "ui-overrides.json"
-    ov_path.write_text(json.dumps({"roles": overrides or {}}, indent=2) + "\n", encoding="utf-8")
+    ov_path.write_text(json.dumps({"roles": merged_roles}, indent=2) + "\n", encoding="utf-8")
 
     cmd = [
         sys.executable,
@@ -3320,9 +3338,13 @@ def parse_architect_substeps(
     arch_status: str,
     spec_text: str,
     spec_tickets: list[dict[str, Any]],
+    cold_runs: list[dict[str, Any]] | None = None,
+    cold_stage_running: bool = False,
 ) -> dict[str, Any]:
     """Extract live Draft, Quality Gates, Cold Review, and Approve/Push telemetry for Software Architect."""
     log_text = _read_latest_run_log(orch_dir, arch_runs)
+    cold_log_text = _read_latest_run_log(orch_dir, cold_runs or [])
+    combined_cold_log = f"{log_text}\n{cold_log_text}" if cold_log_text else log_text
 
     # 1. Draft Technical Spec
     has_spec = bool(spec_text and spec_text.strip())
@@ -3376,7 +3398,7 @@ def parse_architect_substeps(
     cold_findings: int | None = None
     cold_summary = ""
     cold_verdict = ""
-    for cm in ARCH_STEP_COLD_RE.finditer(log_text):
+    for cm in ARCH_STEP_COLD_RE.finditer(combined_cold_log):
         cold_passes = max(cold_passes, int(cm.group(1)))
         cold_verdict = cm.group(2).upper()
         if cm.group(3) is not None:
@@ -3385,9 +3407,13 @@ def parse_architect_substeps(
             cold_summary = cm.group(4).strip()[:220]
 
     raw_cold_mentions = bool(
-        re.search(r"(?:readOnly\s*[:=]\s*true|cold\s+(?:sub-?agent|independent)\s+review|subagent)", log_text, re.I)
+        re.search(r"(?:readOnly\s*[:=]\s*true|cold\s+(?:sub-?agent|independent)\s+review|subagent)", combined_cold_log, re.I)
     )
-    if cold_verdict:
+    if cold_stage_running:
+        cold_status = "running"
+        cold_detail = "Independent cold review running..."
+        cold_passes = max(cold_passes, 1)
+    elif cold_verdict:
         if cold_verdict in ("PASS", "RESOLVED", "APPROVED", "CLEAN"):
             cold_status = "completed"
         elif arch_status == "running":
@@ -4008,6 +4034,14 @@ def collect_state(
             fallback_completed=bool(spec_tickets and not arch_state),
             prereq_done=(pr_status == "completed"),
         )
+        cold_state = stages_state.get("ARCHITECT-COLD-REVIEW") or {}
+        cold_runs = runs_by_ticket.get("ARCHITECT-COLD-REVIEW", [])
+        cold_active = active_meta.get("ARCHITECT-COLD-REVIEW")
+        cold_pid = cold_state.get("pid")
+        cold_stage_running = bool(
+            cold_active
+            or (str(cold_state.get("status") or "") == "running" and isinstance(cold_pid, int) and pid_alive(cold_pid))
+        )
         arch_telemetry = parse_architect_substeps(
             orch_dir=orch_dir,
             arch_runs=runs_by_ticket.get("SOFTWARE-ARCHITECT", []),
@@ -4015,9 +4049,42 @@ def collect_state(
             arch_status=arch_node["status"],
             spec_text=spec_text,
             spec_tickets=spec_tickets,
+            cold_runs=cold_runs,
+            cold_stage_running=cold_stage_running,
         )
         arch_node["substeps"] = arch_telemetry["substeps"]
         arch_node["architect_details"] = arch_telemetry
+        cold_prov, cold_mod, cold_think, cold_src = resolve_stage_routing("architect-cold-review")
+        cold_st = (
+            "running"
+            if cold_stage_running
+            else (
+                str(cold_state.get("status") or "")
+                if str(cold_state.get("status") or "") in ("completed", "failed")
+                else (
+                    arch_telemetry["cold_review"]["status"]
+                    if arch_telemetry["cold_review"]["status"] in ("completed", "failed")
+                    else ("ready" if (spec_text and spec_text.strip()) else "pending")
+                )
+            )
+        )
+        arch_node["cold_review_stage"] = {
+            "id": "ARCHITECT-COLD-REVIEW",
+            "role_key": "architect-cold-review",
+            "label": "Independent Cold Review",
+            "status": cold_st,
+            "provider": cold_prov,
+            "model": cold_mod,
+            "thinking": cold_think,
+            "model_source": cold_src,
+            "runs": cold_runs,
+            "active_meta": cold_active,
+        }
+        if cold_runs:
+            arch_node["runs"] = sorted(
+                (arch_node.get("runs") or []) + cold_runs,
+                key=lambda r: str(r.get("dispatch_utc") or r.get("run_id") or ""),
+            )
         any_ticket_activity = any(n["status"] in ("running", "completed", "merged", "failed") for n in nodes)
         all_tickets_done = bool(spec_tickets) and all(node_status_map.get(t["id"]) in done_states for t in spec_tickets)
         orch_node = build_pre_stage(

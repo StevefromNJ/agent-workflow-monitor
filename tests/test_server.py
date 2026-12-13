@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -695,6 +697,169 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             st_def = server.get_agent_chat_state("remote-only", "default", None, None)
             self.assertTrue(st_def["available"])
             self.assertEqual(st_def["label"], "Default Assistant")
+
+    def test_pipeline_model_overrides_propagate_through_http_state_and_stage_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "demo-proj"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (orch / "v0.9.0").mkdir(parents=True)
+
+            # Minimal product + technical spec with one implementer ticket
+            (repo / "docs" / "specs" / "v0.9.0.md").write_text("# v0.9.0 Product Spec\n", encoding="utf-8")
+            (repo / "docs" / "specs" / "v0.9.0-technical-spec.md").write_text(
+                "# v0.9.0 Technical Spec\n\n"
+                "## Implementation Tickets\n\n"
+                "| Ticket ID | Title | Owner | Owns | Shared edits | Depends On | Verification |\n"
+                "| --- | --- | --- | --- | --- | --- | --- |\n"
+                "| ARCH-001 | Build Core | Implementer | `src/core.py` | — | — | `pytest` |\n",
+                encoding="utf-8",
+            )
+
+            # Fake pipeline.py that captures every invoked CLI command + overrides JSON contents
+            capture_path = root / "pipeline-invocations.jsonl"
+            fake_pipeline = repo / "tools" / "orchestrator" / "pipeline.py"
+            fake_pipeline.write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"cap = Path({str(capture_path)!r})\n"
+                "argv = sys.argv[1:]\n"
+                "ov_json = None\n"
+                "if '--overrides-json' in argv:\n"
+                "    idx = argv.index('--overrides-json')\n"
+                "    p = Path(argv[idx + 1])\n"
+                "    if p.is_file():\n"
+                "        ov_json = json.loads(p.read_text(encoding='utf-8'))\n"
+                "rec = {'argv': argv, 'overrides_json': ov_json}\n"
+                "with cap.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps(rec) + '\\n')\n",
+                encoding="utf-8",
+            )
+
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = server.MonitorConfig([repo], [])
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                index_html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+                m = re.search(r'<meta name="csrf-token" content="([^"]+)"', index_html)
+                self.assertIsNotNone(m)
+                csrf = m.group(1)
+
+                def post_json(path: str, payload: dict) -> dict:
+                    req = urllib.request.Request(
+                        f"{base}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req) as resp:
+                        self.assertEqual(resp.status, 200)
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # 1. Verify default for architect-cold-review is antigravity / gemini-4-neon / high
+                models_resp = json.loads(urllib.request.urlopen(f"{base}/api/models?project=demo-proj").read().decode("utf-8"))
+                self.assertEqual(
+                    models_resp["defaults"]["architect-cold-review"],
+                    {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+                )
+
+                # 2. Configure custom models via POST /api/pipeline/overrides for every key stage
+                configured = {
+                    "software-architect": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"},
+                    "architect-cold-review": {"provider": "antigravity", "model": "gemini-4-hydrogen", "thinking": "xhigh"},
+                    "orchestrator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "low"},
+                    "implementer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
+                }
+                for role_key, rcfg in configured.items():
+                    res = post_json(
+                        "/api/pipeline/overrides",
+                        {"project": "demo-proj", "version": "v0.9.0", "role": role_key, **rcfg},
+                    )
+                    self.assertTrue(res["saved"])
+
+                # 3. Verify GET /api/state reflects every configured provider/model/thinking
+                st = json.loads(
+                    urllib.request.urlopen(f"{base}/api/state?project=demo-proj&version=v0.9.0&refresh=1").read().decode("utf-8")
+                )
+                nodes_by_id = {n["id"]: n for n in st["nodes"]}
+                arch = nodes_by_id["SOFTWARE-ARCHITECT"]
+                self.assertEqual((arch["provider"], arch["model"], arch["thinking"]), ("openai-codex", "gpt-6.3-astra", "medium"))
+                self.assertEqual(arch["model_source"], "custom")
+                cr = arch["cold_review_stage"]
+                self.assertEqual((cr["provider"], cr["model"], cr["thinking"]), ("antigravity", "gemini-4-hydrogen", "xhigh"))
+                self.assertEqual(cr["model_source"], "custom")
+                orch_n = nodes_by_id["ORCHESTRATOR"]
+                self.assertEqual((orch_n["provider"], orch_n["model"], orch_n["thinking"]), ("antigravity", "gemini-4-neon", "low"))
+                impl_n = nodes_by_id["ARCH-001"]
+                self.assertEqual((impl_n["provider"], impl_n["model"], impl_n["thinking"]), ("openai-codex", "gpt-6.3-astra", "high"))
+
+                # 4. Trigger stage-action Start for ARCHITECT-COLD-REVIEW with a fresh override & verify executed CLI args
+                act_res = post_json(
+                    "/api/stage/action",
+                    {
+                        "project": "demo-proj",
+                        "version": "v0.9.0",
+                        "stage_id": "ARCHITECT-COLD-REVIEW",
+                        "action": "start",
+                        "branch": "v0.9.0-spec",
+                        "role": "architect-cold-review",
+                        "provider": "openai-codex",
+                        "model": "gpt-6.3-astra",
+                        "thinking": "low",
+                    },
+                )
+                self.assertTrue(act_res["ok"])
+
+                # 5. Trigger pipeline/start with empty overrides={} and verify saved run-overrides.json roles are preserved
+                start_res = post_json(
+                    "/api/pipeline/start",
+                    {
+                        "project": "demo-proj",
+                        "version": "v0.9.0",
+                        "branch": "v0.9.0-spec",
+                        "overrides": {},
+                    },
+                )
+                self.assertTrue(start_res["started"])
+
+                # Wait briefly for the two detached fake pipeline.py invocations to finish writing
+                deadline = time.time() + 5.0
+                records = []
+                while time.time() < deadline:
+                    if capture_path.is_file():
+                        lines = [ln for ln in capture_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                        if len(lines) >= 2:
+                            records = [json.loads(ln) for ln in lines]
+                            break
+                    time.sleep(0.05)
+                self.assertEqual(len(records), 2, f"Expected 2 captured pipeline invocations, got {records}")
+
+                stage_rec = next(r for r in records if r["argv"][0] == "stage-start")
+                self.assertIn("--stage", stage_rec["argv"])
+                self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--stage") + 1], "ARCHITECT-COLD-REVIEW")
+                self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--role") + 1], "architect-cold-review")
+                self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--provider") + 1], "openai-codex")
+                self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--model") + 1], "gpt-6.3-astra")
+                self.assertEqual(stage_rec["argv"][stage_rec["argv"].index("--thinking") + 1], "low")
+
+                run_rec = next(r for r in records if r["argv"][0] == "run")
+                self.assertIsInstance(run_rec["overrides_json"], dict)
+                merged_roles = run_rec["overrides_json"]["roles"]
+                self.assertEqual(merged_roles["software-architect"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"})
+                self.assertEqual(merged_roles["architect-cold-review"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"})
+                self.assertEqual(merged_roles["orchestrator"], {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "low"})
+                self.assertEqual(merged_roles["implementer"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"})
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
 
 
 if __name__ == "__main__":

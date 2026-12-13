@@ -5,6 +5,7 @@
 
   const ALL_PIPELINE_ROLES = [
     { key: "software-architect", label: "Software Architect" },
+    { key: "architect-cold-review", label: "Cold Review (Architect)" },
     { key: "orchestrator", label: "Orchestrator" },
     { key: "implementer", label: "Implementer" },
     { key: "technical-artist", label: "Technical Artist" },
@@ -782,7 +783,14 @@
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) return;
       state.modelCatalog = await res.json();
-      renderPrLaunchBar();
+      if (!isUserEditingSelect()) {
+        renderPrLaunchBar();
+        if (state.data) {
+          renderDelegationView(state.data);
+          renderDAG(state.data);
+          renderInspector(state.data);
+        }
+      }
       syncPmModelSelectors();
       syncHubModelSelectors();
     } catch {
@@ -855,6 +863,19 @@
     const editKey = `${version || "default"}:${roleKey}`;
     state.uiModelEdits[editKey] = { provider: cfg.provider, model: cfg.model, thinking: cfg.thinking };
 
+    const syncAllViews = () => {
+      // Re-render all model pickers immediately (even if a select still held focus)
+      renderPrLaunchBar(true);
+      if (state.data) {
+        renderDelegationView(state.data);
+        renderDAG(state.data);
+        renderInspector(state.data);
+      }
+    };
+
+    // Optimistically update all sibling dropdowns (Provider -> Model list, badges, HUD pill) right away
+    syncAllViews();
+
     if (version && state.projectId) {
       try {
         const res = await fetch("/api/pipeline/overrides", {
@@ -889,11 +910,7 @@
       }
     }
 
-    renderPrLaunchBar();
-    if (state.data) {
-      renderDAG(state.data);
-      renderInspector(state.data);
-    }
+    syncAllViews();
   }
 
   function buildSelectOptionsHtml(sel) {
@@ -1020,11 +1037,16 @@
       selEl.addEventListener("mousedown", (ev) => ev.stopPropagation());
       selEl.addEventListener("change", (ev) => {
         ev.stopPropagation();
-        const roleKey = selEl.dataset.role;
-        const box = selEl.closest("[data-role]");
-        const prov = box.querySelector(".pr-sel-provider").value;
-        let mod = box.querySelector(".pr-sel-model").value;
-        const think = box.querySelector(".pr-sel-thinking").value;
+        const box = selEl.closest(".node-model-picker, .pr-role-box");
+        const roleKey = (box && box.dataset.role) || selEl.dataset.role;
+        if (!box || !roleKey) return;
+        const provEl = box.querySelector(".pr-sel-provider");
+        const modEl = box.querySelector(".pr-sel-model");
+        const thinkEl = box.querySelector(".pr-sel-thinking");
+        if (!provEl || !modEl || !thinkEl) return;
+        const prov = provEl.value;
+        let mod = modEl.value;
+        const think = thinkEl.value;
         if (selEl.classList.contains("pr-sel-provider")) {
           const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
           if (provModels.length && !provModels.includes(mod)) {
@@ -1036,8 +1058,8 @@
     });
   }
 
-  function renderPrLaunchBar() {
-    if (!els.prLaunchBar || isUserEditingSelect()) return;
+  function renderPrLaunchBar(force = false) {
+    if (!els.prLaunchBar || (!force && isUserEditingSelect())) return;
     const prs = state.githubPrs || [];
     const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
     if (!prs.length) {
@@ -1576,7 +1598,9 @@
       const targetNode = pickHudTargetNode(nodes);
       if (els.glassHudModelLabel) {
         if (targetNode) {
-          const ml = formatModelLabel(targetNode.model, targetNode.thinking, targetNode.provider);
+          const activePr = (state.githubPrs || []).find((p) => p.version === (d.project && d.project.version)) || null;
+          const eff = targetNode.role_key ? resolveRoleSelection(activePr, targetNode.role_key) : targetNode;
+          const ml = formatModelLabel(eff.model || targetNode.model, eff.thinking || targetNode.thinking, eff.provider || targetNode.provider);
           els.glassHudModelLabel.textContent = ml ? `Model: ${ml}` : `Model: ${targetNode.id}`;
         } else {
           els.glassHudModelLabel.textContent = "Model: Auto";
@@ -1589,6 +1613,7 @@
 
       const indexMap = new Map(nodes.map((n, i) => [n.id, i]));
       const ver = d.project && d.project.version ? d.project.version : "";
+      const prevHudScroll = els.glassHudBody.scrollTop;
 
       if (!nodes.length) {
         els.glassHudBody.innerHTML = `<div class="kanban-empty">NO OPEN PR STAGES YET</div>`;
@@ -1638,6 +1663,7 @@
                   ${renderNodeModelPicker(n)}
                   ${renderStageActionsHtml(n, "node-stage-actions")}
                 </div>
+                ${renderColdReviewControls(n)}
               </div>
             `;
           })
@@ -1652,6 +1678,7 @@
           selectStageNode(el.dataset.id);
         });
       });
+      els.glassHudBody.scrollTop = prevHudScroll;
     }
   }
 
@@ -1951,6 +1978,33 @@
     `;
   }
 
+  function renderColdReviewControls(n) {
+    if (!n || (n.id !== "SOFTWARE-ARCHITECT" && !n.cold_review_stage)) return "";
+    const crStage = n.cold_review_stage || {
+      id: "ARCHITECT-COLD-REVIEW",
+      role_key: "architect-cold-review",
+      label: "Independent Cold Review",
+      status: (n.architect_details && n.architect_details.cold_review && n.architect_details.cold_review.status) || "pending",
+    };
+    const crNodeLike = {
+      id: crStage.id || "ARCHITECT-COLD-REVIEW",
+      role_key: crStage.role_key || "architect-cold-review",
+      status: crStage.status || "pending",
+    };
+    return `
+      <div class="cold-review-subpanel" data-stage-sub="ARCHITECT-COLD-REVIEW">
+        <div class="cold-review-subpanel-head">
+          <span class="cold-review-subpanel-title">🔍 Independent Cold Review</span>
+          <span class="status-pill ${esc(crNodeLike.status)}">${esc(crNodeLike.status.toUpperCase())}</span>
+        </div>
+        <div class="cold-review-subpanel-controls">
+          ${renderNodeModelPicker(crNodeLike)}
+          ${renderStageActionsHtml(crNodeLike, "node-stage-actions")}
+        </div>
+      </div>
+    `;
+  }
+
   function renderNodeSubsteps(n) {
     if (!n.substeps || !n.substeps.length) return "";
     const rows = n.substeps
@@ -2050,6 +2104,7 @@
         ${renderNodeSubsteps(n)}
         ${renderNodeModelPicker(n)}
         ${renderStageActionsHtml(n, "node-stage-actions")}
+        ${renderColdReviewControls(n)}
         <div class="node-footer">${footerHtml}</div>
       </div>
     `;
@@ -2200,6 +2255,7 @@
           </div>
           ${crSummaryHtml}
           ${handoffHtml}
+          ${renderColdReviewControls(n)}
         </div>
       `;
     } else if (n.stage_details) {
@@ -2410,7 +2466,9 @@
       `;
     }
 
+    const prevInspScroll = els.inspBody.scrollTop;
     els.inspBody.innerHTML = sections;
+    els.inspBody.scrollTop = prevInspScroll;
     const openPmBtn = document.getElementById("btn-insp-open-pm");
     if (openPmBtn) {
       openPmBtn.addEventListener("click", () => {
