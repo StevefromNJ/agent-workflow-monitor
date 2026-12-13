@@ -1737,6 +1737,67 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(by_id["ORCHESTRATOR"]["status"], "ready")
             self.assertEqual(by_id["ORCHESTRATOR"]["runs"], [])
 
+    def test_parse_tech_spec_numeric_execution_plan_groups(self) -> None:
+        spec_text = """
+## Implementation Tickets
+
+| ID | Title | Owner | Scope | Depends On |
+|---|---|---|---|---|
+| ARCH-001 | Core ABI | Implementer | Base types | None |
+| ARCH-002 | Playtest | Implementer | Tests | ARCH-001 |
+| ARCH-003 | Art Kit | Technical Artist | Meshes | ARCH-001 |
+| ARCH-004 | Assembly | Implementer | Merge | ARCH-002, ARCH-003 |
+
+### Execution Plan
+
+| Group | Tickets | Parallel | Notes |
+|---|---|---|---|
+| 1 | ARCH-001 | No | Foundation |
+| 2 | ARCH-002, ARCH-003 | Yes | Parallel track |
+| 3 | ARCH-004 | No | Final join |
+"""
+        tickets, groups = server.parse_tech_spec(spec_text)
+        self.assertEqual(len(tickets), 4)
+        self.assertEqual(len(groups), 3)
+        self.assertEqual([g["name"] for g in groups], ["Group 1", "Group 2", "Group 3"])
+        self.assertEqual(groups[0]["tickets"], ["ARCH-001"])
+        self.assertFalse(groups[0]["parallel"])
+        self.assertEqual(groups[1]["tickets"], ["ARCH-002", "ARCH-003"])
+        self.assertTrue(groups[1]["parallel"])
+        self.assertEqual(groups[2]["tickets"], ["ARCH-004"])
+
+    def test_topological_wave_fallback_for_ungrouped_tickets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "demo-repo"
+            orch = repo / ".orchestrator"
+            (orch / "v0.3.0").mkdir(parents=True)
+            spec_dir = repo / "docs" / "specs"
+            spec_dir.mkdir(parents=True)
+            # No ### Execution Plan section at all — should still layer into Wave 1/2/3 by depends_on
+            (spec_dir / "v0.3.0-technical-spec.md").write_text(
+                "\n".join(
+                    [
+                        "## Implementation Tickets",
+                        "| ID | Title | Owner | Scope | Depends On |",
+                        "|---|---|---|---|---|",
+                        "| TASK-001 | Root | Implementer | Base | None |",
+                        "| TASK-002 | Branch A | Implementer | A | TASK-001 |",
+                        "| TASK-003 | Branch B | Designer | B | TASK-001 |",
+                        "| TASK-004 | Join | Implementer | Join | TASK-002, TASK-003 |",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            server._CACHE.clear()
+            st = server.collect_state(repo, orch, "v0.3.0")
+            by_id = {n["id"]: n for n in st["nodes"]}
+            self.assertLess(by_id["TASK-001"]["group_index"], by_id["TASK-002"]["group_index"])
+            self.assertEqual(by_id["TASK-002"]["group_index"], by_id["TASK-003"]["group_index"])
+            self.assertLess(by_id["TASK-002"]["group_index"], by_id["TASK-004"]["group_index"])
+            self.assertTrue(by_id["TASK-002"]["parallel"])
+            self.assertFalse(by_id["TASK-001"]["parallel"])
+
 
 if __name__ == "__main__":
     unittest.main()

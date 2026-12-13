@@ -23,6 +23,7 @@
     version: initialParams.get("version") || null,
     requestedPr: initialParams.get("pr") ? Number(initialParams.get("pr")) : null,
     selectedId: null,
+    hoveredId: null,
     selectedLogFile: null,
     selectedBriefFile: null,
     inspDocMode: "log",
@@ -1967,7 +1968,7 @@
     if (els.canvasHint) {
       els.canvasHint.textContent = isDeleg
         ? "Drag to orbit 3D office · Click any agent or floating HUD row to inspect & control"
-        : "Click any agent card to inspect live file edits, commits & logs";
+        : "Hover a card to trace lines (cyan = upstream · amber = downstream) · Click to inspect";
     }
     if (state.data) {
       if (isDeleg) {
@@ -2204,13 +2205,48 @@
 
     els.dagColumns.querySelectorAll(".node-card").forEach((card) => {
       card.addEventListener("click", () => selectStageNode(card.dataset.id));
+      card.addEventListener("mouseenter", () => {
+        if (state.hoveredId === card.dataset.id) return;
+        state.hoveredId = card.dataset.id;
+        syncDagCardFocus(d);
+        drawEdges(d);
+      });
+      card.addEventListener("mouseleave", () => {
+        if (state.hoveredId !== card.dataset.id) return;
+        state.hoveredId = null;
+        syncDagCardFocus(d);
+        drawEdges(d);
+      });
     });
 
     bindModelSelectContainer(els.dagColumns, d.project && d.project.version ? d.project.version : "");
     bindStageActionButtons(els.dagColumns);
     bindStageAutoStartToggles(els.dagColumns);
 
+    syncDagCardFocus(d);
     requestAnimationFrame(() => drawEdges(d));
+  }
+
+  function syncDagCardFocus(d) {
+    if (!els.dagColumns) return;
+    const focusId = state.hoveredId || state.selectedId || null;
+    const upstream = new Set();
+    const downstream = new Set();
+    if (focusId && d && Array.isArray(d.edges)) {
+      for (const e of d.edges) {
+        if (e.to === focusId) upstream.add(e.from);
+        if (e.from === focusId) downstream.add(e.to);
+      }
+    }
+    els.dagColumns.querySelectorAll(".node-card").forEach((card) => {
+      const id = card.dataset.id;
+      const isFocus = Boolean(focusId && id === focusId);
+      const isUp = Boolean(focusId && upstream.has(id));
+      const isDown = Boolean(focusId && downstream.has(id));
+      card.classList.toggle("edge-upstream", isUp && !isFocus);
+      card.classList.toggle("edge-downstream", isDown && !isFocus);
+      card.classList.toggle("edge-dim", Boolean(focusId && !isFocus && !isUp && !isDown));
+    });
   }
 
   function renderNodeModelPicker(n) {
@@ -2386,44 +2422,436 @@
     svg.setAttribute("width", String(els.dagStage.scrollWidth));
     svg.setAttribute("height", String(els.dagStage.scrollHeight));
 
+    const f = (n) => (Number.isFinite(n) ? Number(n.toFixed(1)) : 0);
+
     const posMap = new Map();
-    els.dagColumns.querySelectorAll(".node-card").forEach((el) => {
-      const r = el.getBoundingClientRect();
-      posMap.set(el.dataset.id, {
-        left: r.left - stageRect.left,
-        right: r.right - stageRect.left,
-        cy: r.top - stageRect.top + r.height / 2,
+    const colBounds = [];
+    const colEls = Array.from(els.dagColumns.querySelectorAll(".dag-col"));
+    colEls.forEach((colEl, colOrd) => {
+      const cr = colEl.getBoundingClientRect();
+      let minTop = Infinity;
+      let maxBottom = -Infinity;
+      const cards = Array.from(colEl.querySelectorAll(".node-card"));
+      cards.forEach((el, rowIdx) => {
+        const r = el.getBoundingClientRect();
+        const left = r.left - stageRect.left;
+        const right = r.right - stageRect.left;
+        const top = r.top - stageRect.top;
+        const bottom = r.bottom - stageRect.top;
+        if (top < minTop) minTop = top;
+        if (bottom > maxBottom) maxBottom = bottom;
+        posMap.set(el.dataset.id, {
+          id: el.dataset.id,
+          colOrd,
+          rowIdx,
+          left,
+          right,
+          top,
+          bottom,
+          cx: left + r.width / 2,
+          cy: top + r.height / 2,
+          width: r.width,
+          height: r.height,
+        });
+      });
+      colBounds.push({
+        colOrd,
+        left: cr.left - stageRect.left,
+        right: cr.right - stageRect.left,
+        top: Number.isFinite(minTop) ? minTop : cr.top - stageRect.top,
+        bottom: Number.isFinite(maxBottom) ? maxBottom : cr.bottom - stageRect.top,
       });
     });
 
-    const selected = state.selectedId;
-    const paths = [];
+    const focusId = state.hoveredId || state.selectedId || null;
 
-    for (const e of d.edges || []) {
+    const defs = `
+      <defs>
+        <marker id="dag-arrow-default" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" markerUnits="userSpaceOnUse" orient="auto">
+          <path d="M 0 1 L 7 4 L 0 7 z" fill="#475569" />
+        </marker>
+        <marker id="dag-arrow-done" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" markerUnits="userSpaceOnUse" orient="auto">
+          <path d="M 0 1 L 7 4 L 0 7 z" fill="#34d399" />
+        </marker>
+        <marker id="dag-arrow-active" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto">
+          <path d="M 0 1 L 7 4 L 0 7 z" fill="#22d3ee" />
+        </marker>
+        <marker id="dag-arrow-up" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7.5" markerHeight="7.5" markerUnits="userSpaceOnUse" orient="auto">
+          <path d="M 0 1 L 7 4 L 0 7 z" fill="#38bdf8" />
+        </marker>
+        <marker id="dag-arrow-down" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7.5" markerHeight="7.5" markerUnits="userSpaceOnUse" orient="auto">
+          <path d="M 0 1 L 7 4 L 0 7 z" fill="#f59e0b" />
+        </marker>
+        <marker id="dag-arrow-dim" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" markerUnits="userSpaceOnUse" orient="auto">
+          <path d="M 0 1 L 7 4 L 0 7 z" fill="#334155" fill-opacity="0.35" />
+        </marker>
+      </defs>
+    `;
+
+    const arrowFor = (classes) => {
+      if (classes.includes("focus-up")) return "url(#dag-arrow-up)";
+      if (classes.includes("focus-down")) return "url(#dag-arrow-down)";
+      if (classes.includes("dim")) return "url(#dag-arrow-dim)";
+      if (classes.includes("active")) return "url(#dag-arrow-active)";
+      if (classes.includes("done")) return "url(#dag-arrow-done)";
+      return "url(#dag-arrow-default)";
+    };
+
+    const layerDim = [];
+    const layerBase = [];
+    const layerFocus = [];
+    const pushSvg = (classes, markup) => {
+      if (classes.includes("focus-up") || classes.includes("focus-down") || classes.includes("highlight")) {
+        layerFocus.push(markup);
+      } else if (classes.includes("dim")) {
+        layerDim.push(markup);
+      } else {
+        layerBase.push(markup);
+      }
+    };
+
+    const roundedElbowPath = (x1, y1, xMid, x2, y2, r = 11) => {
+      if (Math.abs(y2 - y1) < 1.5) {
+        return `M ${f(x1)} ${f(y1)} L ${f(x2)} ${f(y2)}`;
+      }
+      const dirY = y2 > y1 ? 1 : -1;
+      const dirX1 = xMid >= x1 ? 1 : -1;
+      const dirX2 = x2 >= xMid ? 1 : -1;
+      const rad = Math.min(r, Math.abs(y2 - y1) / 2, Math.abs(xMid - x1), Math.abs(x2 - xMid));
+      if (rad < 1.5) {
+        return `M ${f(x1)} ${f(y1)} L ${f(xMid)} ${f(y1)} L ${f(xMid)} ${f(y2)} L ${f(x2)} ${f(y2)}`;
+      }
+      return (
+        `M ${f(x1)} ${f(y1)} ` +
+        `L ${f(xMid - dirX1 * rad)} ${f(y1)} ` +
+        `Q ${f(xMid)} ${f(y1)} ${f(xMid)} ${f(y1 + dirY * rad)} ` +
+        `L ${f(xMid)} ${f(y2 - dirY * rad)} ` +
+        `Q ${f(xMid)} ${f(y2)} ${f(xMid + dirX2 * rad)} ${f(y2)} ` +
+        `L ${f(x2)} ${f(y2)}`
+      );
+    };
+
+    const roundedCornerPolyline = (pts, r = 10) => {
+      if (pts.length < 2) return "";
+      let out = `M ${f(pts[0][0])} ${f(pts[0][1])}`;
+      for (let i = 1; i < pts.length - 1; i++) {
+        const [px, py] = pts[i - 1];
+        const [cx, cy] = pts[i];
+        const [nx, ny] = pts[i + 1];
+        const v1x = cx - px;
+        const v1y = cy - py;
+        const v2x = nx - cx;
+        const v2y = ny - cy;
+        const l1 = Math.hypot(v1x, v1y);
+        const l2 = Math.hypot(v2x, v2y);
+        const rad = Math.min(r, l1 / 2, l2 / 2);
+        if (rad < 1.5 || l1 < 1 || l2 < 1) {
+          out += ` L ${f(cx)} ${f(cy)}`;
+        } else {
+          const sx = cx - (v1x / l1) * rad;
+          const sy = cy - (v1y / l1) * rad;
+          const ex = cx + (v2x / l2) * rad;
+          const ey = cy + (v2y / l2) * rad;
+          out += ` L ${f(sx)} ${f(sy)} Q ${f(cx)} ${f(cy)} ${f(ex)} ${f(ey)}`;
+        }
+      }
+      const last = pts[pts.length - 1];
+      out += ` L ${f(last[0])} ${f(last[1])}`;
+      return out;
+    };
+
+    const validEdges = (d.edges || []).filter((e) => posMap.has(e.from) && posMap.has(e.to));
+
+    // Bucket edges by routing category: adjacent forward, same-column, or skip/non-adjacent
+    const adjacentByGutter = new Map();
+    const sameColEdges = [];
+    const skipEdges = [];
+
+    for (const e of validEdges) {
       const a = posMap.get(e.from);
       const b = posMap.get(e.to);
-      if (!a || !b) continue;
-
-      const x1 = a.right;
-      const y1 = a.cy;
-      const x2 = b.left;
-      const y2 = b.cy;
-      const dx = Math.max(36, (x2 - x1) * 0.48);
-
-      const classes = ["dag-edge"];
-      if (e.active) classes.push("active");
-      else if (e.done) classes.push("done");
-
-      if (selected) {
-        if (e.from === selected || e.to === selected) classes.push("highlight");
-        else classes.push("dim");
+      if (b.colOrd === a.colOrd + 1) {
+        const key = a.colOrd;
+        if (!adjacentByGutter.has(key)) adjacentByGutter.set(key, []);
+        adjacentByGutter.get(key).push(e);
+      } else if (b.colOrd === a.colOrd) {
+        sameColEdges.push(e);
+      } else {
+        skipEdges.push(e);
       }
-
-      const dAttr = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-      paths.push(`<path class="${classes.join(" ")}" d="${dAttr}" />`);
     }
 
-    svg.innerHTML = paths.join("");
+    const baseEdgeClasses = (e, extra = []) => {
+      const classes = ["dag-edge", ...extra];
+      if (e.active) classes.push("active");
+      else if (e.done) classes.push("done");
+      if (focusId) {
+        if (e.to === focusId) classes.push("focus-up");
+        else if (e.from === focusId) classes.push("focus-down");
+        else classes.push("dim");
+      }
+      return classes;
+    };
+
+    // 1. Adjacent-column edges: detect complete bipartite barrier bundles (Sync Bus) first
+    for (const [colOrd, gutterEdges] of adjacentByGutter.entries()) {
+      const edgeLookup = new Map();
+      const srcToTargets = new Map();
+      for (const e of gutterEdges) {
+        edgeLookup.set(`${e.from}->${e.to}`, e);
+        if (!srcToTargets.has(e.from)) srcToTargets.set(e.from, new Set());
+        srcToTargets.get(e.from).add(e.to);
+      }
+
+      // Group sources sharing the exact same target set of size >= 2
+      const sigToSources = new Map();
+      for (const [src, tgtSet] of srcToTargets.entries()) {
+        if (tgtSet.size < 2) continue;
+        const targets = Array.from(tgtSet).sort((x, y) => posMap.get(x).cy - posMap.get(y).cy);
+        const sig = targets.join("\0");
+        if (!sigToSources.has(sig)) sigToSources.set(sig, { sources: [], targets });
+        sigToSources.get(sig).sources.push(src);
+      }
+
+      const bundles = [];
+      const bundledKeys = new Set();
+      for (const grp of sigToSources.values()) {
+        if (grp.sources.length >= 2 && grp.targets.length >= 2) {
+          grp.sources.sort((x, y) => posMap.get(x).cy - posMap.get(y).cy);
+          bundles.push(grp);
+          for (const s of grp.sources) {
+            for (const t of grp.targets) bundledKeys.add(`${s}->${t}`);
+          }
+        }
+      }
+
+      const remaining = gutterEdges.filter((e) => !bundledKeys.has(`${e.from}->${e.to}`));
+
+      // Render complete bipartite Sync Buses (eliminates SxT crossing webs)
+      const busCount = bundles.length;
+      bundles.forEach((bundle, bIdx) => {
+        const srcBoxes = bundle.sources.map((id) => posMap.get(id));
+        const tgtBoxes = bundle.targets.map((id) => posMap.get(id));
+        const xStart = Math.max(...srcBoxes.map((b) => b.right));
+        const xEnd = Math.min(...tgtBoxes.map((b) => b.left));
+        const xBus = xStart + (xEnd - xStart) * ((bIdx + 1) / (busCount + 1));
+
+        const allYs = [...srcBoxes.map((b) => b.cy), ...tgtBoxes.map((b) => b.cy)];
+        const minAllY = Math.min(...allYs);
+        const maxAllY = Math.max(...allYs);
+        const minSrcY = Math.min(...srcBoxes.map((b) => b.cy));
+        const maxSrcY = Math.max(...srcBoxes.map((b) => b.cy));
+        const minTgtY = Math.min(...tgtBoxes.map((b) => b.cy));
+        const maxTgtY = Math.max(...tgtBoxes.map((b) => b.cy));
+
+        const bundleEdges = [];
+        for (const s of bundle.sources) {
+          for (const t of bundle.targets) bundleEdges.push(edgeLookup.get(`${s}->${t}`));
+        }
+        const anyActive = bundleEdges.some((e) => e && e.active);
+        const allDone = bundleEdges.length > 0 && bundleEdges.every((e) => e && e.done);
+
+        const srcFocused = Boolean(focusId && bundle.sources.includes(focusId));
+        const tgtFocused = Boolean(focusId && bundle.targets.includes(focusId));
+        const unrelatedFocus = Boolean(focusId && !srcFocused && !tgtFocused);
+
+        // Base spine
+        const spineClasses = ["dag-edge", "bus-spine"];
+        if (anyActive) spineClasses.push("active");
+        else if (allDone) spineClasses.push("done");
+        if (focusId) spineClasses.push("dim");
+        pushSvg(
+          spineClasses,
+          `<path class="${spineClasses.join(" ")}" data-bus="spine" d="M ${f(xBus)} ${f(minAllY)} L ${f(xBus)} ${f(maxAllY)}" />`
+        );
+
+        // Highlighted overlay spine span for focused node inside this barrier
+        if (srcFocused) {
+          const fb = posMap.get(focusId);
+          const hiMin = Math.min(fb.cy, minTgtY);
+          const hiMax = Math.max(fb.cy, maxTgtY);
+          const hiCls = ["dag-edge", "bus-spine", "focus-down"];
+          pushSvg(hiCls, `<path class="${hiCls.join(" ")}" data-bus="spine-focus" d="M ${f(xBus)} ${f(hiMin)} L ${f(xBus)} ${f(hiMax)}" />`);
+        } else if (tgtFocused) {
+          const fb = posMap.get(focusId);
+          const hiMin = Math.min(minSrcY, fb.cy);
+          const hiMax = Math.max(maxSrcY, fb.cy);
+          const hiCls = ["dag-edge", "bus-spine", "focus-up"];
+          pushSvg(hiCls, `<path class="${hiCls.join(" ")}" data-bus="spine-focus" d="M ${f(xBus)} ${f(hiMin)} L ${f(xBus)} ${f(hiMax)}" />`);
+        }
+
+        // Source trunks entering the vertical sync bus
+        for (const sb of srcBoxes) {
+          const sEdges = bundle.targets.map((t) => edgeLookup.get(`${sb.id}->${t}`)).filter(Boolean);
+          const sActive = sEdges.some((e) => e.active);
+          const sDone = sEdges.length > 0 && sEdges.every((e) => e.done);
+          const cls = ["dag-edge", "bus-in"];
+          if (sActive) cls.push("active");
+          else if (sDone) cls.push("done");
+          if (srcFocused) {
+            cls.push(sb.id === focusId ? "focus-down" : "dim");
+          } else if (tgtFocused) {
+            cls.push("focus-up");
+          } else if (unrelatedFocus) {
+            cls.push("dim");
+          }
+          pushSvg(
+            cls,
+            `<path class="${cls.join(" ")}" data-from="${esc(sb.id)}" d="M ${f(sb.right)} ${f(sb.cy)} L ${f(xBus)} ${f(sb.cy)}" />`
+          );
+          const dotCls = ["dag-bus-dot", ...cls.filter((c) => c !== "dag-edge" && c !== "bus-in")];
+          pushSvg(cls, `<circle class="${dotCls.join(" ")}" cx="${f(xBus)}" cy="${f(sb.cy)}" r="2.8" />`);
+        }
+
+        // Target branches exiting the vertical sync bus with directional arrowheads
+        for (const tb of tgtBoxes) {
+          const tEdges = bundle.sources.map((s) => edgeLookup.get(`${s}->${tb.id}`)).filter(Boolean);
+          const tActive = tEdges.some((e) => e.active);
+          const tDone = tEdges.length > 0 && tEdges.every((e) => e.done);
+          const cls = ["dag-edge", "bus-out"];
+          if (tActive) cls.push("active");
+          else if (tDone) cls.push("done");
+          if (srcFocused) {
+            cls.push("focus-down");
+          } else if (tgtFocused) {
+            cls.push(tb.id === focusId ? "focus-up" : "dim");
+          } else if (unrelatedFocus) {
+            cls.push("dim");
+          }
+          pushSvg(
+            cls,
+            `<path class="${cls.join(" ")}" data-to="${esc(tb.id)}" marker-end="${arrowFor(cls)}" d="M ${f(xBus)} ${f(tb.cy)} L ${f(tb.left - 2)} ${f(tb.cy)}" />`
+          );
+          const dotCls = ["dag-bus-dot", ...cls.filter((c) => c !== "dag-edge" && c !== "bus-out")];
+          pushSvg(cls, `<circle class="${dotCls.join(" ")}" cx="${f(xBus)}" cy="${f(tb.cy)}" r="2.8" />`);
+        }
+      });
+
+      // Render remaining (non-bundled) adjacent edges in this gutter
+      if (remaining.length) {
+        const distinctSrcs = Array.from(new Set(remaining.map((e) => e.from))).sort(
+          (x, y) => posMap.get(x).cy - posMap.get(y).cy
+        );
+        const distinctTgts = Array.from(new Set(remaining.map((e) => e.to))).sort(
+          (x, y) => posMap.get(x).cy - posMap.get(y).cy
+        );
+        const isPureTree = distinctSrcs.length === 1 || distinctTgts.length === 1;
+
+        // Distribute vertical anchor ports only when multiple sources & targets share a gutter
+        const outPortY = new Map();
+        const inPortY = new Map();
+        if (!isPureTree) {
+          const outBySrc = new Map();
+          const inByTgt = new Map();
+          for (const e of remaining) {
+            if (!outBySrc.has(e.from)) outBySrc.set(e.from, []);
+            outBySrc.get(e.from).push(e);
+            if (!inByTgt.has(e.to)) inByTgt.set(e.to, []);
+            inByTgt.get(e.to).push(e);
+          }
+          for (const [sid, list] of outBySrc.entries()) {
+            const box = posMap.get(sid);
+            list.sort((e1, e2) => posMap.get(e1.to).cy - posMap.get(e2.to).cy);
+            const spread = Math.min(10, list.length > 1 ? (box.height * 0.42) / (list.length - 1) : 0);
+            list.forEach((e, idx) => {
+              const offset = (idx - (list.length - 1) / 2) * spread;
+              outPortY.set(`${e.from}->${e.to}`, box.cy + offset);
+            });
+          }
+          for (const [tid, list] of inByTgt.entries()) {
+            const box = posMap.get(tid);
+            list.sort((e1, e2) => posMap.get(e1.from).cy - posMap.get(e2.from).cy);
+            const spread = Math.min(10, list.length > 1 ? (box.height * 0.42) / (list.length - 1) : 0);
+            list.forEach((e, idx) => {
+              const offset = (idx - (list.length - 1) / 2) * spread;
+              inPortY.set(`${e.from}->${e.to}`, box.cy + offset);
+            });
+          }
+        }
+
+        const srcLaneIndex = new Map(distinctSrcs.map((s, i) => [s, i]));
+        const totalLanes = Math.max(1, distinctSrcs.length + busCount);
+
+        for (const e of remaining) {
+          const a = posMap.get(e.from);
+          const b = posMap.get(e.to);
+          const key = `${e.from}->${e.to}`;
+          const y1 = outPortY.has(key) ? outPortY.get(key) : a.cy;
+          const y2 = inPortY.has(key) ? inPortY.get(key) : b.cy;
+          const span = b.left - a.right;
+          let xMid;
+          if (isPureTree && busCount === 0) {
+            xMid = a.right + span * 0.5;
+          } else {
+            const lane = busCount + (srcLaneIndex.get(e.from) || 0);
+            const t = 0.24 + ((lane + 0.5) / totalLanes) * 0.52;
+            xMid = a.right + span * t;
+          }
+          const classes = baseEdgeClasses(e);
+          const dAttr = roundedElbowPath(a.right, y1, xMid, b.left - 2, y2, 11);
+          pushSvg(
+            classes,
+            `<path class="${classes.join(" ")}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" marker-end="${arrowFor(classes)}" d="${dAttr}" />`
+          );
+        }
+      }
+    }
+
+    // 2. Same-column edges: direct vertical drop if consecutive, otherwise clean right-side gutter bracket
+    const sameColLaneMap = new Map();
+    for (const e of sameColEdges) {
+      const a = posMap.get(e.from);
+      const b = posMap.get(e.to);
+      const classes = baseEdgeClasses(e);
+      let dAttr;
+      if (b.rowIdx === a.rowIdx + 1) {
+        dAttr = `M ${f(a.cx)} ${f(a.bottom)} L ${f(b.cx)} ${f(b.top - 2)}`;
+      } else {
+        const lane = sameColLaneMap.get(a.colOrd) || 0;
+        sameColLaneMap.set(a.colOrd, lane + 1);
+        const xOut = Math.max(a.right, b.right) + 14 + lane * 10;
+        dAttr = roundedCornerPolyline(
+          [
+            [a.right, a.cy],
+            [xOut, a.cy],
+            [xOut, b.cy],
+            [b.right + 2, b.cy],
+          ],
+          9
+        );
+      }
+      pushSvg(
+        classes,
+        `<path class="${classes.join(" ")}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" marker-end="${arrowFor(classes)}" d="${dAttr}" />`
+      );
+    }
+
+    // 3. Skip-column / non-adjacent edges: route along clean top bypass corridor above intermediate columns
+    skipEdges.forEach((e, idx) => {
+      const a = posMap.get(e.from);
+      const b = posMap.get(e.to);
+      const classes = baseEdgeClasses(e, ["skip-edge"]);
+      const xExit = a.right + 16 + (idx % 3) * 7;
+      const xEnter = b.left - 18 - (idx % 3) * 7;
+      const yLane = -6 - (idx % 3) * 8;
+      const dAttr = roundedCornerPolyline(
+        [
+          [a.right, a.cy],
+          [xExit, a.cy],
+          [xExit, yLane],
+          [xEnter, yLane],
+          [xEnter, b.cy],
+          [b.left - 2, b.cy],
+        ],
+        10
+      );
+      pushSvg(
+        classes,
+        `<path class="${classes.join(" ")}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" marker-end="${arrowFor(classes)}" d="${dAttr}" />`
+      );
+    });
+
+    svg.innerHTML = defs + layerDim.join("") + layerBase.join("") + layerFocus.join("");
   }
 
   function renderInspector(d) {
@@ -3156,6 +3584,16 @@
       if (state.data) renderDelegationView(state.data);
     }
   });
+
+  if (els.dagColumns) {
+    els.dagColumns.addEventListener("mouseleave", () => {
+      if (state.hoveredId && state.data) {
+        state.hoveredId = null;
+        syncDagCardFocus(state.data);
+        drawEdges(state.data);
+      }
+    });
+  }
 
   window.addEventListener("resize", () => {
     if (state.data) drawEdges(state.data);

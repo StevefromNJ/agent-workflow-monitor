@@ -1424,3 +1424,74 @@ test("All stages render a Reset button that posts action=reset to /api/stage/act
   const resetPost = apiCalls.find((c) => c.url === "/api/stage/action" && c.body?.stage_id === "ARCH-001" && c.body?.action === "reset");
   assert.ok(resetPost, "Expected POST /api/stage/action with action=reset for ARCH-001");
 });
+
+test("Classic DAG bundles bipartite barriers into a Sync Bus, adds arrowheads, and highlights upstream/downstream on hover", async () => {
+  const mkNode = (id, col, grp, deps = [], parallel = false) => ({
+    id,
+    kind: "ticket",
+    title: id,
+    owner: "Implementer",
+    role_key: "implementer",
+    group_index: col,
+    group_name: grp,
+    parallel,
+    status: "pending",
+    depends_on: deps,
+    runs: [],
+    git: { exists: false, dirty_count: 0, commits: [] },
+  });
+
+  const nodes = [
+    mkNode("ARCH-001", 1, "Group 1", [], false),
+    mkNode("ARCH-002", 2, "Group 2", ["ARCH-001"], true),
+    mkNode("ARCH-003", 2, "Group 2", ["ARCH-001"], true),
+    mkNode("ARCH-005", 3, "Group 3", ["ARCH-002", "ARCH-003"], true),
+    mkNode("ARCH-006", 3, "Group 3", ["ARCH-002", "ARCH-003"], true),
+    mkNode("ARCH-008", 4, "Group 4", ["ARCH-005", "ARCH-006"], false),
+  ];
+  const edges = [
+    { from: "ARCH-001", to: "ARCH-002", active: false, done: true },
+    { from: "ARCH-001", to: "ARCH-003", active: false, done: true },
+    { from: "ARCH-002", to: "ARCH-005", active: true, done: false },
+    { from: "ARCH-002", to: "ARCH-006", active: true, done: false },
+    { from: "ARCH-003", to: "ARCH-005", active: true, done: false },
+    { from: "ARCH-003", to: "ARCH-006", active: true, done: false },
+    { from: "ARCH-005", to: "ARCH-008", active: false, done: false },
+    { from: "ARCH-006", to: "ARCH-008", active: false, done: false },
+  ];
+
+  const { doc, flush } = createMockRuntime({ nodes, edges });
+  await flush();
+
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  const svgHtml = doc.getElementById("dag-edges").innerHTML;
+
+  // Arrowhead markers + complete bipartite Sync Bus spine & junction dots
+  assert.match(svgHtml, /id="dag-arrow-default"/);
+  assert.match(svgHtml, /id="dag-arrow-up"/);
+  assert.match(svgHtml, /id="dag-arrow-down"/);
+  assert.match(svgHtml, /data-bus="spine"/);
+  assert.match(svgHtml, /class="dag-bus-dot /);
+  assert.match(svgHtml, /marker-end="url\(#dag-arrow-/);
+
+  // Hover ARCH-002 -> upstream ARCH-001 highlighted cyan (focus-up), downstream ARCH-005/006 amber (focus-down), ARCH-008 dimmed
+  const dag = doc.getElementById("dag-columns");
+  const card2 = dag.querySelector('.node-card[data-id="ARCH-002"]');
+  card2.dispatchEvent({ type: "mouseenter" });
+
+  const hoverSvg = doc.getElementById("dag-edges").innerHTML;
+  assert.match(hoverSvg, /focus-up/);
+  assert.match(hoverSvg, /focus-down/);
+  assert.match(hoverSvg, /data-bus="spine-focus"/);
+  assert.ok(dag.querySelector('.node-card[data-id="ARCH-001"]').classList.contains("edge-upstream"));
+  assert.ok(dag.querySelector('.node-card[data-id="ARCH-005"]').classList.contains("edge-downstream"));
+  assert.ok(dag.querySelector('.node-card[data-id="ARCH-006"]').classList.contains("edge-downstream"));
+  assert.ok(dag.querySelector('.node-card[data-id="ARCH-008"]').classList.contains("edge-dim"));
+
+  // Mouseleave clears hover focus cleanly
+  card2.dispatchEvent({ type: "mouseleave" });
+  const clearedSvg = doc.getElementById("dag-edges").innerHTML;
+  assert.doesNotMatch(clearedSvg, /focus-up/);
+  assert.doesNotMatch(clearedSvg, /focus-down/);
+  assert.ok(!dag.querySelector('.node-card[data-id="ARCH-008"]').classList.contains("edge-dim"));
+});

@@ -3141,7 +3141,7 @@ def parse_tech_spec(spec_text: str) -> tuple[list[dict[str, Any]], list[dict[str
             in_tickets = True
             in_exec_plan = False
             continue
-        if in_tickets and re.match(r"^###\s+Execution Plan\b", stripped, re.I):
+        if re.match(r"^#{2,3}\s+Execution Plan\b", stripped, re.I):
             in_tickets = False
             in_exec_plan = True
             continue
@@ -3183,17 +3183,19 @@ def parse_tech_spec(spec_text: str) -> tuple[list[dict[str, Any]], list[dict[str
         if in_exec_plan and stripped.startswith("|"):
             cells = [c.strip() for c in stripped.strip("|").split("|")]
             if len(cells) >= 3:
-                gname = strip_md_links(cells[0])
-                if re.match(r"^(?:Group|Stage|Wave|Phase)\s+\d+", gname, re.I):
+                gname_raw = strip_md_links(cells[0]).strip("`* ")
+                if re.match(r"^(?:(?:Group|Stage|Wave|Phase)\s*#?\s*\d+|\d+)(?:\b|$)", gname_raw, re.I):
                     gtickets = re.findall(r"\b[A-Z]{2,10}-\d+\b", cells[1])
-                    parallel = cells[2].strip().lower() in ("yes", "true", "parallel")
-                    notes = strip_md_links(cells[3]) if len(cells) > 3 else ""
-                    groups.append({
-                        "name": gname,
-                        "tickets": gtickets,
-                        "parallel": parallel,
-                        "notes": notes[:280] + ("..." if len(notes) > 280 else ""),
-                    })
+                    if gtickets:
+                        gname = f"Group {gname_raw}" if re.fullmatch(r"\d+", gname_raw) else gname_raw
+                        parallel = cells[2].strip().lower() in ("yes", "true", "parallel")
+                        notes = strip_md_links(cells[3]) if len(cells) > 3 else ""
+                        groups.append({
+                            "name": gname,
+                            "tickets": gtickets,
+                            "parallel": parallel,
+                            "notes": notes[:280] + ("..." if len(notes) > 280 else ""),
+                        })
 
     return tickets, groups
 
@@ -4507,6 +4509,56 @@ def collect_state(
         })
 
     combined_tickets = spec_tickets + extra_tickets
+
+    # Compute topological wave fallback for tickets not placed in an explicit Execution Plan group
+    # so dependent tasks flow cleanly left-to-right instead of stacking in a single column.
+    ungrouped_ids = [t["id"] for t in combined_tickets if t["id"] not in ticket_group_map]
+    if ungrouped_ids:
+        deps_by_id = {t["id"]: list(t.get("depends_on") or []) for t in combined_tickets}
+        base_col = len(spec_groups) + 1
+        computed_col: dict[str, int] = {}
+        visiting: set[str] = set()
+
+        def resolve_col(tid: str) -> int:
+            if tid in ticket_group_map:
+                return int(ticket_group_map[tid]["index"])
+            if tid in computed_col:
+                return computed_col[tid]
+            if tid in visiting:
+                return base_col
+            visiting.add(tid)
+            col_idx = base_col
+            for dep in deps_by_id.get(tid, []):
+                if dep in deps_by_id or dep in ticket_group_map:
+                    col_idx = max(col_idx, resolve_col(dep) + 1)
+            visiting.discard(tid)
+            computed_col[tid] = col_idx
+            return col_idx
+
+        for tid in ungrouped_ids:
+            resolve_col(tid)
+
+        col_counts: dict[int, int] = {}
+        for tid in ungrouped_ids:
+            c = computed_col[tid]
+            col_counts[c] = col_counts.get(c, 0) + 1
+        distinct_cols = sorted(col_counts.keys())
+        multi_wave = len(distinct_cols) > 1
+        for tid in ungrouped_ids:
+            c = computed_col[tid]
+            wave_num = distinct_cols.index(c) + 1
+            if not spec_groups and multi_wave:
+                glabel = f"Wave {wave_num}"
+            elif multi_wave:
+                glabel = f"Tasks / Wave {wave_num}"
+            else:
+                glabel = "Tasks / Remediation"
+            ticket_group_map[tid] = {
+                "index": c,
+                "name": glabel,
+                "parallel": col_counts[c] > 1,
+            }
+
     wt_by_branch = {w.get("branch", ""): w for w in worktrees}
     raw_status_tickets = status_json.get("tickets", {}) if isinstance(status_json, dict) else {}
     status_tickets: dict[str, Any] = {}

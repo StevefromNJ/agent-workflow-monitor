@@ -312,7 +312,7 @@ html, body {
 .dag-scroll {
   flex: 1;
   overflow: auto;
-  padding: 24px 28px 36px;
+  padding: 30px 28px 36px;
 }
 
 .dag-stage {
@@ -332,30 +332,88 @@ html, body {
 
 .dag-edge {
   fill: none;
-  stroke: #334155;
-  stroke-width: 2;
-  transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
+  stroke: #475569;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.78;
+  transition: stroke 0.16s ease, stroke-width 0.16s ease, opacity 0.16s ease;
 }
 
 .dag-edge.done {
-  stroke: rgba(52, 211, 153, 0.55);
+  stroke: rgba(52, 211, 153, 0.68);
+  opacity: 0.9;
 }
 
 .dag-edge.active {
   stroke: var(--running);
-  stroke-width: 2.4;
+  stroke-width: 2.3;
   stroke-dasharray: 6 4;
+  opacity: 1;
   animation: dash-flow 1.2s linear infinite;
+}
+
+.dag-edge.skip-edge {
+  stroke-dasharray: 4 4;
+  opacity: 0.55;
+}
+
+.dag-edge.bus-spine {
+  stroke-width: 2.4;
+}
+
+.dag-edge.focus-up {
+  stroke: #38bdf8 !important;
+  stroke-width: 2.75 !important;
+  opacity: 1 !important;
+  filter: drop-shadow(0 0 4px rgba(56, 189, 248, 0.35));
+}
+
+.dag-edge.focus-down {
+  stroke: #f59e0b !important;
+  stroke-width: 2.75 !important;
+  opacity: 1 !important;
+  filter: drop-shadow(0 0 4px rgba(245, 158, 11, 0.35));
 }
 
 .dag-edge.highlight {
   stroke: #f8fafc !important;
-  stroke-width: 2.8 !important;
+  stroke-width: 2.75 !important;
   opacity: 1 !important;
 }
 
 .dag-edge.dim {
-  opacity: 0.2;
+  opacity: 0.13 !important;
+  filter: none !important;
+}
+
+.dag-bus-dot {
+  fill: #0f172a;
+  stroke: #64748b;
+  stroke-width: 1.75;
+  transition: stroke 0.16s ease, fill 0.16s ease, opacity 0.16s ease;
+}
+
+.dag-bus-dot.done {
+  stroke: #34d399;
+}
+
+.dag-bus-dot.active {
+  stroke: var(--running);
+}
+
+.dag-bus-dot.focus-up {
+  fill: #38bdf8;
+  stroke: #e0f2fe;
+}
+
+.dag-bus-dot.focus-down {
+  fill: #f59e0b;
+  stroke: #fef3c7;
+}
+
+.dag-bus-dot.dim {
+  opacity: 0.14;
 }
 
 @keyframes dash-flow {
@@ -367,7 +425,7 @@ html, body {
   z-index: 2;
   display: flex;
   align-items: flex-start;
-  gap: 56px;
+  gap: 78px;
 }
 
 .dag-col {
@@ -427,7 +485,7 @@ html, body {
   border-radius: 10px;
   padding: 12px 13px;
   cursor: pointer;
-  transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+  transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease, opacity 0.16s ease;
   position: relative;
 }
 
@@ -440,6 +498,20 @@ html, body {
 .node-card.selected {
   border-color: #f8fafc !important;
   box-shadow: 0 0 0 2px rgba(248, 250, 252, 0.2);
+}
+
+.node-card.edge-upstream {
+  border-color: rgba(56, 189, 248, 0.85) !important;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.28), 0 0 14px rgba(56, 189, 248, 0.16);
+}
+
+.node-card.edge-downstream {
+  border-color: rgba(245, 158, 11, 0.85) !important;
+  box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.28), 0 0 14px rgba(245, 158, 11, 0.16);
+}
+
+.node-card.edge-dim {
+  opacity: 0.45;
 }
 
 .node-card.status-running {
