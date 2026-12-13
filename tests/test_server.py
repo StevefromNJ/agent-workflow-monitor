@@ -7,8 +7,13 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -149,6 +154,128 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(state["nodes"][0]["id"], "ENG-001")
             # No quality-gates or agents/*.md in this minimal repo -> no forced art/code review stages
             self.assertEqual(len(state["nodes"]), 1)
+
+    def test_parse_spec_model_overrides_table(self) -> None:
+        md = """
+# v0.3.0 Spec
+## Workflow Model Overrides
+| Role | Provider | Model | Thinking |
+| :--- | :--- | :--- | :--- |
+| Software Architect | openai-codex | gpt-6.3-astra | high |
+| Orchestrator | antigravity | gemini-4-neon | default |
+| Implementer | antigravity | claude-opus-5-5 | medium |
+"""
+        parsed = server.parse_spec_model_overrides(md)
+        self.assertEqual(parsed["software-architect"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"})
+        self.assertEqual(parsed["orchestrator"], {"provider": "antigravity", "model": "gemini-4-neon"})
+        self.assertEqual(parsed["implementer"], {"provider": "antigravity", "model": "claude-opus-5-5", "thinking": "medium"})
+
+    def test_pre_execution_pipeline_nodes_and_edges(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "murim-demo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# stub\n", encoding="utf-8")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v0.3.0.md").write_text("# v0.3.0\n**Status:** Approved\n", encoding="utf-8")
+            (repo / "docs" / "specs" / "v0.3.0-technical-spec.md").write_text(
+                """
+## Implementation Tickets
+
+| ID | Title | Owner | Scope | Depends On | ACs | Checks |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| ARCH-001 | Core | Implementer | Core rules | None | AC-01 | T-CORE-01 |
+
+### Execution Plan
+
+| Group | Tickets | Parallel | Notes |
+| :--- | :--- | :--- | :--- |
+| Group 1 | ARCH-001 | No | Core |
+""",
+                encoding="utf-8",
+            )
+            orch = repo / "Saved" / "Logs" / "orchestrator" / "v0.3.0"
+            orch.mkdir(parents=True)
+            (orch / "pipeline-state.json").write_text(
+                json.dumps(
+                    {
+                        "version": "v0.3.0",
+                        "status": "running",
+                        "phase": "architect",
+                        "stages": {
+                            "SOFTWARE-ARCHITECT": {
+                                "status": "completed",
+                                "provider": "antigravity",
+                                "model": "gemini-4-neon",
+                                "thinking": "high",
+                            },
+                            "ORCHESTRATOR": {
+                                "status": "pending",
+                                "provider": "antigravity",
+                                "model": "gemini-4-neon",
+                                "thinking": "high",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            projects = server.discover_projects([repo], [])
+            state = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.3.0")
+            ids = [n["id"] for n in state["nodes"]]
+            self.assertEqual(ids[:4], ["PR-SPEC", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "ARCH-001"])
+            by_id = {n["id"]: n for n in state["nodes"]}
+            self.assertEqual(by_id["SOFTWARE-ARCHITECT"]["status"], "completed")
+            self.assertEqual(by_id["ORCHESTRATOR"]["status"], "ready")
+            edge_pairs = {(e["from"], e["to"]) for e in state["edges"]}
+            self.assertIn(("PR-SPEC", "SOFTWARE-ARCHITECT"), edge_pairs)
+            self.assertIn(("SOFTWARE-ARCHITECT", "ORCHESTRATOR"), edge_pairs)
+            self.assertIn(("ORCHESTRATOR", "ARCH-001"), edge_pairs)
+
+    def test_http_csrf_protection_and_index_token_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "csrf-repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".orchestrator").mkdir()
+
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = server.MonitorConfig([repo], [])
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3) as resp:
+                    html_body = resp.read().decode("utf-8")
+                    self.assertIn(f'name="csrf-token" content="{server.CSRF_TOKEN}"', html_body)
+
+                # POST without CSRF token must be 403 Forbidden
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/pipeline/start",
+                    data=json.dumps({"version": "v0.3.0"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req_bad, timeout=3)
+                self.assertEqual(ctx.exception.code, 403)
+
+                # POST with valid CSRF token reaches handler (400 because pipeline.py is absent)
+                req_ok = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/pipeline/start",
+                    data=json.dumps({"project": "csrf-repo", "version": "v0.3.0"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(req_ok, timeout=3)
+                self.assertEqual(ctx2.exception.code, 400)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
 
 
 if __name__ == "__main__":

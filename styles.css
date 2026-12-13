@@ -962,3 +962,197 @@ html, body {
   gap: 4px;
   color: #fca5a5;
 }
+
+/* Pre-execution role colors */
+.role-software-architect { color: #a78bfa; background: rgba(167, 139, 250, 0.14); border-color: rgba(167, 139, 250, 0.35); }
+.role-product-manager { color: #2dd4bf; background: rgba(45, 212, 191, 0.14); border-color: rgba(45, 212, 191, 0.35); }
+
+/* GitHub Spec PR Launch Bar */
+.pr-launch-bar {
+  background: linear-gradient(90deg, rgba(14, 116, 144, 0.16), rgba(30, 41, 59, 0.92));
+  border-bottom: 1px solid rgba(34, 211, 238, 0.32);
+  padding: 10px 18px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pr-launch-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pr-launch-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: rgba(34, 211, 238, 0.18);
+  color: var(--running);
+  border: 1px solid rgba(34, 211, 238, 0.45);
+}
+
+.pr-pill.pr-running { background: var(--running-bg); color: var(--running); }
+.pr-pill.pr-completed { background: var(--completed-bg); color: var(--completed); border-color: rgba(52, 211, 153, 0.4); }
+.pr-pill.pr-failed { background: var(--failed-bg); color: var(--failed); border-color: rgba(251, 113, 133, 0.4); }
+
+.pr-link {
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.pr-link:hover {
+  color: var(--running);
+  text-decoration: underline;
+}
+
+.pr-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.pr-launch-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-primary {
+  background: linear-gradient(135deg, #0891b2, #0284c7);
+  color: #ffffff;
+  border: 1px solid rgba(56, 189, 248, 0.6);
+  border-radius: 6px;
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  letter-spacing: 0.01em;
+}
+
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-danger {
+  background: rgba(251, 113, 133, 0.16);
+  color: #fda4af;
+  border: 1px solid rgba(251, 113, 133, 0.45);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-danger:hover {
+  background: rgba(251, 113, 133, 0.28);
+}
+
+.pr-model-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 10px;
+}
+
+.pr-role-box {
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pr-role-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pr-role-name {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.src-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 4px;
+  letter-spacing: 0.04em;
+}
+
+.src-default { background: rgba(100, 116, 139, 0.22); color: var(--text-muted); }
+.src-spec { background: rgba(52, 211, 153, 0.18); color: var(--completed); border: 1px solid rgba(52, 211, 153, 0.35); }
+.src-custom { background: rgba(251, 191, 36, 0.18); color: var(--ready); border: 1px solid rgba(251, 191, 36, 0.35); }
+
+.pr-select-row {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr 0.75fr;
+  gap: 6px;
+}
+
+.pr-select {
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  padding: 4px 6px;
+  font-size: 11px;
+  width: 100%;
+}
+
+.pr-feedback {
+  font-size: 11.5px;
+  color: var(--ready);
+}
+
+.pr-feedback.err {
+  color: var(--failed);
+}
+
+.pr-feedback.ok {
+  color: var(--completed);
+}
+
+.pr-adv-toggle {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+  padding: 0;
+  width: fit-content;
+}
+
+.pr-adv-toggle:hover {
+  color: var(--running);
+}
+

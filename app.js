@@ -1,8 +1,26 @@
 (() => {
+  const initialParams = new URLSearchParams(window.location.search);
+  const csrfMeta = document.querySelector('meta[name="csrf-token"]');
+  const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
+
+  const PRIMARY_PIPELINE_ROLES = [
+    { key: "software-architect", label: "Software Architect" },
+    { key: "orchestrator", label: "Orchestrator" },
+  ];
+  const DOWNSTREAM_PIPELINE_ROLES = [
+    { key: "implementer", label: "Implementer" },
+    { key: "technical-artist", label: "Technical Artist" },
+    { key: "character-artist", label: "Character Artist" },
+    { key: "designer", label: "Designer" },
+    { key: "art-reviewer", label: "Art Reviewer" },
+    { key: "code-reviewer", label: "Code Reviewer" },
+  ];
+
   const state = {
     data: null,
-    projectId: null,
-    version: null,
+    projectId: initialParams.get("project") || null,
+    version: initialParams.get("version") || null,
+    requestedPr: initialParams.get("pr") ? Number(initialParams.get("pr")) : null,
     selectedId: null,
     selectedLogFile: null,
     selectedBriefFile: null,
@@ -13,6 +31,16 @@
     timer: null,
     lastUpdatedAt: null,
     bottomCollapsed: false,
+    githubPrs: [],
+    githubRepo: null,
+    githubCheckedUtc: null,
+    selectedPrNumber: null,
+    modelCatalog: null,
+    uiModelEdits: {},
+    showAdvancedRoles: false,
+    prFeedback: "",
+    prFeedbackType: "",
+    pipelineBusy: false,
   };
 
   const els = {
@@ -24,7 +52,9 @@
     summaryPills: document.getElementById("summary-pills"),
     updatedLabel: document.getElementById("updated-label"),
     autoRefresh: document.getElementById("auto-refresh"),
+    btnCheckPrs: document.getElementById("btn-check-prs"),
     btnRefresh: document.getElementById("btn-refresh"),
+    prLaunchBar: document.getElementById("pr-launch-bar"),
     hubWatchdog: document.getElementById("hub-watchdog"),
     hubActive: document.getElementById("hub-active"),
     hubWin: document.getElementById("hub-win"),
@@ -73,6 +103,8 @@
 
   function roleClass(role) {
     const r = (role || "").toLowerCase();
+    if (r.includes("architect")) return "role-software-architect";
+    if (r.includes("product")) return "role-product-manager";
     if (r.includes("implementer") || r.includes("engineer") || r.includes("dev")) return "role-implementer";
     if (r.includes("designer")) return "role-designer";
     if (r.includes("character")) return "role-character-artist";
@@ -96,6 +128,319 @@
     }
     const str = qs.toString();
     return str ? `?${str}` : "";
+  }
+
+  async function fetchModels() {
+    try {
+      const url = `/api/models${buildQuery({ project: state.projectId })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      state.modelCatalog = await res.json();
+      renderPrLaunchBar();
+    } catch {
+      // ignore transient model fetch errors
+    }
+  }
+
+  async function fetchGithubPrs(forceRefresh = false) {
+    try {
+      const url = `/api/github/prs${buildQuery({ project: state.projectId, refresh: forceRefresh ? 1 : 0 })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.githubPrs = data.prs || [];
+      state.githubRepo = data.repo || null;
+      state.githubCheckedUtc = data.checked_utc || null;
+
+      if (state.githubPrs.length) {
+        const exists = state.githubPrs.some((p) => p.number === state.selectedPrNumber);
+        if (!exists) {
+          const reqMatch = state.requestedPr ? state.githubPrs.find((p) => p.number === state.requestedPr) : null;
+          const newMatch = state.githubPrs.find((p) => p.is_new);
+          const pick = reqMatch || newMatch || state.githubPrs[0];
+          state.selectedPrNumber = pick.number;
+          if (state.requestedPr && pick.version && !state.version) {
+            state.version = pick.version;
+          }
+        }
+      } else {
+        state.selectedPrNumber = null;
+      }
+
+      renderPrLaunchBar();
+    } catch {
+      // ignore transient gh poll errors
+    }
+  }
+
+  function resolveRoleSelection(pr, roleKey) {
+    const defaults = (state.modelCatalog && state.modelCatalog.defaults) || {};
+    const defCfg = defaults[roleKey] || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+    const specOv = (pr && pr.spec_overrides && pr.spec_overrides[roleKey]) || null;
+    const customKey = pr ? `${pr.number}:${roleKey}` : roleKey;
+    const customOv = state.uiModelEdits[customKey] || null;
+
+    const provider = (customOv && customOv.provider) || (specOv && specOv.provider) || defCfg.provider;
+    const model = (customOv && customOv.model) || (specOv && specOv.model) || defCfg.model;
+    const thinking = (customOv && customOv.thinking) || (specOv && specOv.thinking) || defCfg.thinking;
+    const source = customOv ? "custom" : specOv ? "spec" : "default";
+    return { provider, model, thinking, source };
+  }
+
+  function buildRolePickerHtml(pr, roleDef) {
+    const sel = resolveRoleSelection(pr, roleDef.key);
+    const providersMap = (state.modelCatalog && state.modelCatalog.providers) || {};
+    const providerNames = Object.keys(providersMap);
+    if (!providerNames.includes(sel.provider)) providerNames.unshift(sel.provider);
+
+    const modelsForProv = [...(providersMap[sel.provider] || [])];
+    if (!modelsForProv.includes(sel.model)) modelsForProv.unshift(sel.model);
+
+    const thinkingLevels = (state.modelCatalog && state.modelCatalog.thinking_levels) || ["off", "minimal", "low", "medium", "high", "xhigh"];
+    const srcLabel = sel.source === "custom" ? "Custom" : sel.source === "spec" ? "From Spec" : "Default";
+    const srcClass = `src-${sel.source}`;
+
+    return `
+      <div class="pr-role-box" data-role="${esc(roleDef.key)}">
+        <div class="pr-role-head">
+          <span class="pr-role-name">${esc(roleDef.label)}</span>
+          <span class="src-badge ${srcClass}">${esc(srcLabel)}</span>
+        </div>
+        <div class="pr-select-row">
+          <select class="pr-select pr-sel-provider" data-role="${esc(roleDef.key)}" title="Provider">
+            ${providerNames.map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
+          </select>
+          <select class="pr-select pr-sel-model" data-role="${esc(roleDef.key)}" title="Model">
+            ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
+          </select>
+          <select class="pr-select pr-sel-thinking" data-role="${esc(roleDef.key)}" title="Thinking level">
+            ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
+          </select>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPrLaunchBar() {
+    if (!els.prLaunchBar) return;
+    const prs = state.githubPrs || [];
+    const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
+    if (!prs.length) {
+      els.prLaunchBar.style.display = "none";
+      return;
+    }
+
+    const pr = prs.find((p) => p.number === state.selectedPrNumber) || prs[0];
+    state.selectedPrNumber = pr.number;
+    const pStatus = pr.pipeline_status || "idle";
+    const isRunning = pStatus === "running";
+    const pillClass =
+      pStatus === "running"
+        ? "pr-running"
+        : pStatus === "completed"
+          ? "pr-completed"
+          : pStatus === "failed"
+            ? "pr-failed"
+            : "";
+    const pillText =
+      pStatus === "running"
+        ? `Pipeline Running (${pr.pipeline_phase || "active"})`
+        : pStatus === "completed"
+          ? "Pipeline Completed"
+          : pStatus === "failed"
+            ? "Pipeline Failed"
+            : pr.is_new
+              ? "New Spec PR Detected"
+              : "Spec PR Ready";
+
+    const specCount = Object.keys(pr.spec_overrides || {}).length;
+    const specHint = specCount
+      ? `${specCount} model selection${specCount === 1 ? "" : "s"} loaded from product spec`
+      : "No overrides in product spec — using defaults";
+
+    const prSelectorHtml =
+      prs.length > 1
+        ? `<select id="pr-picker-select" class="pr-select" style="width:auto;">
+            ${prs.map((item) => `<option value="${item.number}" ${item.number === pr.number ? "selected" : ""}>PR #${item.number} (${esc(item.version)})</option>`).join("")}
+          </select>`
+        : "";
+
+    const primaryBoxes = PRIMARY_PIPELINE_ROLES.map((r) => buildRolePickerHtml(pr, r)).join("");
+    const downstreamSpecRoles = DOWNSTREAM_PIPELINE_ROLES.filter((r) => pr.spec_overrides && pr.spec_overrides[r.key]);
+    const showDownstream = state.showAdvancedRoles || downstreamSpecRoles.length > 0;
+    const downstreamList = state.showAdvancedRoles ? DOWNSTREAM_PIPELINE_ROLES : downstreamSpecRoles;
+    const downstreamBoxes = showDownstream ? downstreamList.map((r) => buildRolePickerHtml(pr, r)).join("") : "";
+
+    const feedbackHtml = state.prFeedback
+      ? `<div class="pr-feedback ${esc(state.prFeedbackType)}">${esc(state.prFeedback)}</div>`
+      : pr.pipeline_error
+        ? `<div class="pr-feedback err">${esc(pr.pipeline_error)}</div>`
+        : "";
+
+    els.prLaunchBar.style.display = "flex";
+    els.prLaunchBar.innerHTML = `
+      <div class="pr-launch-header">
+        <div class="pr-launch-title-group">
+          <span class="pr-pill ${pillClass}">${esc(pillText)}</span>
+          ${prSelectorHtml}
+          <a class="pr-link" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer">PR #${pr.number}: ${esc(pr.title)}</a>
+          <span class="pr-meta">branch <code>${esc(pr.branch)}</code> • ${esc(specHint)}</span>
+        </div>
+        <div class="pr-launch-actions">
+          ${
+            isRunning
+              ? `<button id="btn-stop-pipeline" class="btn-danger" ${state.pipelineBusy ? "disabled" : ""}>Stop Pipeline</button>`
+              : `<button id="btn-start-pipeline" class="btn-primary" ${!hasRunner || state.pipelineBusy ? "disabled" : ""} title="${hasRunner ? "Start Software Architect -> Orchestrator -> Execution Pipeline" : "tools/orchestrator/pipeline.py not present in this repo"}">Start Pipeline (${esc(pr.version)})</button>`
+          }
+        </div>
+      </div>
+
+      <div class="pr-model-grid">${primaryBoxes}${downstreamBoxes}</div>
+
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+        <button id="btn-toggle-adv-roles" class="pr-adv-toggle">
+          ${state.showAdvancedRoles ? "▾ Hide downstream role overrides" : "▸ Customize downstream execution roles (Implementer, Technical Artist, Character Artist, Designer, Reviewers)"}
+        </button>
+        ${feedbackHtml}
+      </div>
+    `;
+
+    const prSel = document.getElementById("pr-picker-select");
+    if (prSel) {
+      prSel.addEventListener("change", () => {
+        state.selectedPrNumber = Number(prSel.value);
+        state.prFeedback = "";
+        const picked = state.githubPrs.find((p) => p.number === state.selectedPrNumber);
+        if (picked && picked.version) {
+          state.version = picked.version;
+          fetchState();
+        }
+        renderPrLaunchBar();
+      });
+    }
+
+    const advBtn = document.getElementById("btn-toggle-adv-roles");
+    if (advBtn) {
+      advBtn.addEventListener("click", () => {
+        state.showAdvancedRoles = !state.showAdvancedRoles;
+        renderPrLaunchBar();
+      });
+    }
+
+    els.prLaunchBar.querySelectorAll(".pr-sel-provider, .pr-sel-model, .pr-sel-thinking").forEach((selEl) => {
+      selEl.addEventListener("change", () => {
+        const roleKey = selEl.dataset.role;
+        const box = selEl.closest(".pr-role-box");
+        const prov = box.querySelector(".pr-sel-provider").value;
+        let mod = box.querySelector(".pr-sel-model").value;
+        const think = box.querySelector(".pr-sel-thinking").value;
+        if (selEl.classList.contains("pr-sel-provider")) {
+          const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
+          if (provModels.length && !provModels.includes(mod)) {
+            mod = provModels[0];
+          }
+        }
+        state.uiModelEdits[`${pr.number}:${roleKey}`] = { provider: prov, model: mod, thinking: think };
+        renderPrLaunchBar();
+      });
+    });
+
+    const startBtn = document.getElementById("btn-start-pipeline");
+    if (startBtn) {
+      startBtn.addEventListener("click", () => startPipelineForPr(pr));
+    }
+    const stopBtn = document.getElementById("btn-stop-pipeline");
+    if (stopBtn) {
+      stopBtn.addEventListener("click", () => stopPipelineForPr(pr));
+    }
+  }
+
+  async function startPipelineForPr(pr) {
+    state.pipelineBusy = true;
+    state.prFeedback = `Starting Software Architect -> Orchestrator pipeline for ${pr.version}...`;
+    state.prFeedbackType = "";
+    renderPrLaunchBar();
+
+    const overrides = {};
+    for (const r of [...PRIMARY_PIPELINE_ROLES, ...DOWNSTREAM_PIPELINE_ROLES]) {
+      const sel = resolveRoleSelection(pr, r.key);
+      if (sel.source === "custom" || sel.source === "spec") {
+        overrides[r.key] = { provider: sel.provider, model: sel.model, thinking: sel.thinking };
+      }
+    }
+
+    try {
+      const res = await fetch("/api/pipeline/start", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": CSRF_TOKEN,
+        },
+        body: JSON.stringify({
+          project: state.projectId,
+          pr_number: pr.number,
+          version: pr.version,
+          branch: pr.branch,
+          head_sha: pr.head_sha,
+          overrides,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        state.prFeedback = data.error || `Failed to start pipeline (HTTP ${res.status})`;
+        state.prFeedbackType = "err";
+      } else {
+        state.version = pr.version;
+        state.selectedId = "SOFTWARE-ARCHITECT";
+        state.prFeedback = `Pipeline launched (PID ${data.pid}) — starting Software Architect for ${pr.version}.`;
+        state.prFeedbackType = "ok";
+        await fetchGithubPrs(false);
+        await fetchState();
+      }
+    } catch (err) {
+      state.prFeedback = `Error starting pipeline: ${err.message}`;
+      state.prFeedbackType = "err";
+    } finally {
+      state.pipelineBusy = false;
+      renderPrLaunchBar();
+    }
+  }
+
+  async function stopPipelineForPr(pr) {
+    state.pipelineBusy = true;
+    state.prFeedback = `Stopping pipeline for ${pr.version}...`;
+    state.prFeedbackType = "";
+    renderPrLaunchBar();
+
+    try {
+      const res = await fetch("/api/pipeline/stop", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": CSRF_TOKEN,
+        },
+        body: JSON.stringify({
+          project: state.projectId,
+          version: pr.version,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        state.prFeedback = data.error || `Failed to stop pipeline (HTTP ${res.status})`;
+        state.prFeedbackType = "err";
+      } else {
+        state.prFeedback = `Pipeline stopped for ${pr.version}.`;
+        state.prFeedbackType = "ok";
+        await fetchGithubPrs(false);
+        await fetchState();
+      }
+    } catch (err) {
+      state.prFeedback = `Error stopping pipeline: ${err.message}`;
+      state.prFeedbackType = "err";
+    } finally {
+      state.pipelineBusy = false;
+      renderPrLaunchBar();
+    }
   }
 
   async function fetchState() {
@@ -298,6 +643,7 @@
     const buildGb = buildKey ? `${disk[buildKey]} GB build` : "";
     els.hubDisk.textContent = [repoGb, buildGb].filter(Boolean).join("  •  ") || "--";
 
+    renderPrLaunchBar();
     renderDAG(d);
     renderInspector(d);
     renderBottomTabs(d);
@@ -791,7 +1137,11 @@
     state.selectedId = null;
     state.selectedLogFile = null;
     state.selectedBriefFile = null;
+    state.selectedPrNumber = null;
+    state.prFeedback = "";
     fetchState();
+    fetchModels();
+    fetchGithubPrs(true);
   });
 
   els.versionSelect.addEventListener("change", () => {
@@ -802,7 +1152,14 @@
     fetchState();
   });
 
-  els.btnRefresh.addEventListener("click", () => fetchState());
+  if (els.btnCheckPrs) {
+    els.btnCheckPrs.addEventListener("click", () => fetchGithubPrs(true));
+  }
+
+  els.btnRefresh.addEventListener("click", () => {
+    fetchState();
+    fetchGithubPrs(false);
+  });
 
   els.autoRefresh.addEventListener("change", () => {
     state.autoRefresh = els.autoRefresh.checked;
@@ -838,10 +1195,16 @@
     if (state.data) drawEdges(state.data);
   });
 
-  fetchState();
+  fetchState().then(() => {
+    fetchModels();
+    fetchGithubPrs(true);
+  });
   setInterval(() => {
     updateClock();
     if (state.autoRefresh) fetchState();
   }, 3000);
+  setInterval(() => {
+    if (state.autoRefresh) fetchGithubPrs(false);
+  }, 30000);
   setInterval(updateClock, 1000);
 })();

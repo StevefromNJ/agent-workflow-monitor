@@ -1,13 +1,14 @@
 # Agent Workflow Monitor
 
-A zero-dependency, read-only local web dashboard for monitoring multi-agent orchestrator workflows across any Git repository.
+A zero-dependency local web dashboard and autonomous pipeline control plane for multi-agent orchestrator workflows across any Git repository.
 
 ## Features
 - **Project-Agnostic & Multi-Repo:** Auto-discovers Git repositories under `--scan-root` (or watches explicit `--project` paths) with a live project switcher in the top bar.
-- **DAG & Execution Graph:** Parses `## Implementation Tickets` and `### Execution Plan` tables from technical specs (supporting `ARCH-NNN`, `TASK-NNN`, `ENG-NNN`, etc.) and integrates with a repo's `tools/orchestrator/{build_ticket_brief,dispatch}.py` toolkit when present for `Owns`/`Shared edits`, `NEXT WAVE` scheduling, and overlap detection.
+- **GitHub Spec PR Watcher & Model Picker:** Continuously polls GitHub (`gh pr list`) for open `vX.Y.Z-spec` pull requests, reads any `## Workflow Model Overrides` table from `docs/specs/vX.Y.Z.md` (reverting unset roles to repo defaults), populates live provider/model/thinking dropdowns from `pi --list-models`, and provides one-click **Start Pipeline** / **Stop Pipeline** controls.
+- **Unified End-to-End Pipeline Graph:** Visualizes `Spec PR → Software Architect → Orchestrator → Execution Pipeline (ARCH-NNN / TASK-NNN DAG) → Stage 1 Gates & Visual Review → Stage 2 Code Review → Release Gate`.
 - **Watchdog v5.0 / v5.1 Telemetry:** Displays watchdog health, heartbeat latency sparkline, live per-agent elapsed/idle/FS-idle metrics, process tree counts, bridge rescues, and alerts.
 - **Live Inspector:** Inspect uncommitted worktree file edits, recent commits, run attempts, live log tails (`/api/log`), and compiled Ticket Context Packets (`/api/brief`).
-- **Adaptive Review Stages & Pipeline Status:** Automatically adapts post-implementation milestones (Quality Gates, Visual/Art Review, Code Review, Release Gate) and optional build mirror / DDC indicators to each repository's capabilities.
+- **Localhost & CSRF Hardened:** Binds `127.0.0.1` by default and protects mutating `POST` pipeline endpoints with per-process CSRF tokens and `Origin` checks.
 
 ## Quick Start
 
@@ -33,7 +34,11 @@ Then open **http://localhost:8765** in your browser.
 
 ## API Endpoints
 - `GET /api/projects` — List discovered/configured projects and their live watchdog/active counts.
-- `GET /api/state?project=<id>&version=<ver>` — Full dashboard snapshot for a project and version.
+- `GET /api/state?project=<id>&version=<ver>` — Full dashboard snapshot for a project and version (including pre-execution `Spec PR → Software Architect → Orchestrator` stages when enabled).
+- `GET /api/github/prs?project=<id>&refresh=0|1` — Poll GitHub for open `vX.Y.Z-spec` PRs and parse product-spec model overrides.
+- `GET /api/models?project=<id>` — Live provider/model catalog (`pi --list-models`) and per-role defaults.
+- `POST /api/pipeline/start` *(requires `X-CSRF-Token`)* — Launch `tools/orchestrator/pipeline.py run` (`Software Architect → Orchestrator`).
+- `POST /api/pipeline/stop` *(requires `X-CSRF-Token`)* — Stop an active pipeline run cleanly.
 - `GET /api/log?project=<id>&file=<rel>&tail=220` — Tail of a child agent log inside the project's orchestrator runtime directory.
 - `GET /api/brief?project=<id>&file=<rel>` — Compiled Ticket Context Packet markdown.
 

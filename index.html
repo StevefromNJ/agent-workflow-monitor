@@ -32,6 +32,7 @@
           <input type="checkbox" id="auto-refresh" checked />
           <span>Live (3s)</span>
         </label>
+        <button id="btn-check-prs" class="btn-secondary" title="Check GitHub for open vX.Y.Z-spec pull requests">Check PRs</button>
         <button id="btn-refresh" class="btn-secondary">Refresh</button>
       </div>
     </header>
@@ -66,6 +67,9 @@
         <span class="legend-item"><i class="dot dot-failed"></i>Failed</span>
       </div>
     </section>
+
+    <!-- GitHub Spec PR Watcher & Autonomous Pipeline Launcher -->
+    <section class="pr-launch-bar" id="pr-launch-bar" style="display:none;"></section>
 
     <!-- Main Workspace: DAG Canvas + Inspector Drawer -->
     <main class="workspace">

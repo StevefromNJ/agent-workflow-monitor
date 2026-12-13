@@ -14,6 +14,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import hashlib
 import importlib.util
@@ -21,6 +22,8 @@ import json
 import mimetypes
 import os
 import re
+import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,13 +36,55 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 APP_DIR = Path(__file__).resolve().parent
+CSRF_TOKEN = secrets.token_hex(24)
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 CACHE_TTL_SEC = 1.5
 
+_PR_CACHE_LOCK = threading.Lock()
+_PR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+PR_CACHE_TTL_SEC = 25.0
+
+_MODELS_CACHE_LOCK = threading.Lock()
+_MODELS_CACHE: tuple[float, dict[str, Any]] | None = None
+MODELS_CACHE_TTL_SEC = 300.0
+
 _ORCH_MODS_LOCK = threading.Lock()
 _ORCH_MODS_CACHE: dict[str, dict[str, Any] | None] = {}
+
+SPEC_PR_BRANCH_RE = re.compile(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)-spec$")
+MODEL_OVERRIDE_HEADING_RE = re.compile(
+    r"^#{2,3}\s+(?:Workflow\s+Model\s+Overrides|Agent\s+Model\s+Overrides|Model\s+Overrides|Model\s+Routing)\b",
+    re.IGNORECASE,
+)
+VALID_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh")
+PIPELINE_ROLE_ALIASES: dict[str, str] = {
+    "software architect": "software-architect",
+    "software-architect": "software-architect",
+    "architect": "software-architect",
+    "orchestrator": "orchestrator",
+    "implementer": "implementer",
+    "technical artist": "technical-artist",
+    "technical-artist": "technical-artist",
+    "character artist": "character-artist",
+    "character-artist": "character-artist",
+    "designer": "designer",
+    "art reviewer": "art-reviewer",
+    "art-reviewer": "art-reviewer",
+    "code reviewer": "code-reviewer",
+    "code-reviewer": "code-reviewer",
+}
+FALLBACK_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
+    "software-architect": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "orchestrator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "implementer": {"provider": "antigravity", "model": "gemini-4-hydrogen", "thinking": "high"},
+    "technical-artist": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
+    "character-artist": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "designer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
+    "art-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "code-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+}
 
 DEFAULT_ORCH_REL_CANDIDATES: tuple[str, ...] = (
     "Saved/Logs/orchestrator",
@@ -375,6 +420,7 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
 
     return {
         "orchestrator_toolkit": (project_dir / "tools" / "orchestrator" / "watchdog.py").is_file(),
+        "has_pipeline_runner": (project_dir / "tools" / "orchestrator" / "pipeline.py").is_file(),
         "has_uproject": has_uproject,
         "has_quality_gates": has_quality_gates,
         "has_art_review": has_art_review,
@@ -421,20 +467,35 @@ def get_worktrees(project_dir: Path) -> list[dict[str, str]]:
     return worktrees
 
 
-def detect_versions(project_dir: Path, orch_dir: Path, worktrees: list[dict[str, str]]) -> list[str]:
+def detect_versions(
+    project_dir: Path,
+    orch_dir: Path,
+    worktrees: list[dict[str, str]],
+    extra_versions: list[str] | None = None,
+) -> list[str]:
     versions: set[str] = set()
+    if extra_versions:
+        for v in extra_versions:
+            if VERSION_DIR_RE.match(v):
+                versions.add(v)
     if orch_dir.is_dir():
         for entry in orch_dir.iterdir():
             if entry.is_dir() and VERSION_DIR_RE.match(entry.name):
                 versions.add(entry.name)
     for wt in worktrees:
-        m = re.match(r"^(v\d+\.\d+\.\d+)-", wt.get("branch", ""))
+        m = re.match(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)-", wt.get("branch", ""))
         if m:
             versions.add(m.group(1))
     specs_dir = project_dir / "docs" / "specs"
     if specs_dir.is_dir():
         for f in specs_dir.glob("v*-technical-spec.md"):
-            m = re.match(r"^(v\d+\.\d+\.\d+)-technical-spec\.md$", f.name)
+            m = re.match(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)-technical-spec\.md$", f.name)
+            if m:
+                versions.add(m.group(1))
+        for f in specs_dir.glob("v*.md"):
+            if f.name.endswith("-technical-spec.md"):
+                continue
+            m = re.match(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)\.md$", f.name)
             if m:
                 versions.add(m.group(1))
 
@@ -443,6 +504,418 @@ def detect_versions(project_dir: Path, orch_dir: Path, worktrees: list[dict[str,
         return tuple(int(x) for x in nums) if nums else (0,)
 
     return sorted(versions, key=ver_key, reverse=True)
+
+
+def parse_spec_model_overrides(spec_text: str) -> dict[str, dict[str, str]]:
+    """Parse optional `## Workflow Model Overrides` table from a product spec."""
+    if not spec_text:
+        return {}
+
+    overrides: dict[str, dict[str, str]] = {}
+    in_section = False
+    header_cols: list[str] | None = None
+
+    for raw_line in spec_text.splitlines():
+        stripped = raw_line.strip()
+        if MODEL_OVERRIDE_HEADING_RE.match(stripped):
+            in_section = True
+            header_cols = None
+            continue
+        if in_section and re.match(r"^#{1,3}\s+", stripped):
+            in_section = False
+            header_cols = None
+            continue
+        if not in_section or not stripped.startswith("|"):
+            continue
+
+        cells = [re.sub(r"\s+", " ", c.strip().strip("`*_")).strip() for c in stripped.strip("|").split("|")]
+        if not cells or all(re.fullmatch(r":?-+:?", c or "-") for c in cells):
+            continue
+
+        lower_cells = [c.lower() for c in cells]
+        if header_cols is None and "role" in lower_cells:
+            header_cols = lower_cells
+            continue
+
+        if header_cols:
+            col_map = {header_cols[i]: (cells[i] if i < len(cells) else "") for i in range(len(header_cols))}
+            raw_role = col_map.get("role", "")
+            provider = col_map.get("provider", "")
+            model = col_map.get("model", "")
+            thinking = col_map.get("thinking", "") or col_map.get("thinking level", "")
+        else:
+            raw_role = cells[0] if len(cells) > 0 else ""
+            provider = cells[1] if len(cells) > 1 else ""
+            model = cells[2] if len(cells) > 2 else ""
+            thinking = cells[3] if len(cells) > 3 else ""
+
+        role_key = PIPELINE_ROLE_ALIASES.get(raw_role.lower())
+        if not role_key:
+            continue
+
+        def _norm(val: str) -> str:
+            v = val.strip()
+            return "" if (not v or v.lower() in ("default", "none", "-", "—", "n/a")) else v
+
+        entry: dict[str, str] = {}
+        p_val = _norm(provider)
+        m_val = _norm(model)
+        t_val = _norm(thinking).lower()
+        if p_val:
+            entry["provider"] = p_val
+        if m_val:
+            entry["model"] = m_val
+        if t_val in VALID_THINKING_LEVELS:
+            entry["thinking"] = t_val
+        if entry:
+            overrides[role_key] = entry
+
+    return overrides
+
+
+def get_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
+    """Resolve role defaults from project toolkit / .pi/profiles/*.json with safe fallbacks."""
+    defaults = {k: dict(v) for k, v in FALLBACK_ROLE_DEFAULTS.items()}
+    mods = load_orchestrator_modules(project_dir)
+    if mods and hasattr(mods["common"], "ROLE_ROUTES"):
+        for rk, route in mods["common"].ROLE_ROUTES.items():
+            defaults[rk] = {
+                "provider": getattr(route, "pi_provider", "antigravity"),
+                "model": getattr(route, "pi_model", "gemini-4-neon"),
+                "thinking": getattr(route, "pi_thinking", "high"),
+            }
+    profiles_dir = project_dir / ".pi" / "profiles"
+    if profiles_dir.is_dir():
+        for rk in list(defaults.keys()):
+            pf = profiles_dir / f"{rk}.json"
+            if not pf.is_file():
+                continue
+            data = safe_read_json(pf)
+            if isinstance(data, dict):
+                if data.get("defaultProvider"):
+                    defaults[rk]["provider"] = str(data["defaultProvider"])
+                if data.get("defaultModel"):
+                    defaults[rk]["model"] = str(data["defaultModel"])
+                if data.get("defaultThinkingLevel"):
+                    defaults[rk]["thinking"] = str(data["defaultThinkingLevel"])
+    return defaults
+
+
+def list_available_models(project_dir: Path) -> dict[str, Any]:
+    """Return available providers/models from `pi --list-models` + project role defaults."""
+    global _MODELS_CACHE
+    now = time.time()
+    catalog: dict[str, Any] | None = None
+    with _MODELS_CACHE_LOCK:
+        if _MODELS_CACHE and (now - _MODELS_CACHE[0]) < MODELS_CACHE_TTL_SEC:
+            catalog = _MODELS_CACHE[1]
+
+    if catalog is None:
+        providers: dict[str, list[str]] = {}
+        models_list: list[dict[str, Any]] = []
+        pi_bin = shutil.which("pi")
+        if pi_bin:
+            out = run_cmd([pi_bin, "--list-models"], timeout=8.0)
+            for line in out.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.lower().startswith("provider "):
+                    continue
+                parts = stripped.split()
+                if len(parts) >= 2:
+                    prov, mod = parts[0], parts[1]
+                    providers.setdefault(prov, [])
+                    if mod not in providers[prov]:
+                        providers[prov].append(mod)
+                    models_list.append({
+                        "provider": prov,
+                        "model": mod,
+                        "thinking": (parts[4].lower() == "yes") if len(parts) >= 5 else True,
+                    })
+        catalog = {"providers": providers, "models": models_list}
+        with _MODELS_CACHE_LOCK:
+            _MODELS_CACHE = (now, catalog)
+
+    defaults = get_role_defaults(project_dir)
+    # Ensure every default provider/model appears in the catalog even if pi CLI wasn't found
+    providers_merged: dict[str, list[str]] = {k: list(v) for k, v in catalog["providers"].items()}
+    for cfg in defaults.values():
+        p, m = cfg["provider"], cfg["model"]
+        providers_merged.setdefault(p, [])
+        if m not in providers_merged[p]:
+            providers_merged[p].append(m)
+
+    return {
+        "providers": providers_merged,
+        "models": catalog["models"],
+        "thinking_levels": list(VALID_THINKING_LEVELS),
+        "defaults": defaults,
+    }
+
+
+def _parse_github_slug(project_dir: Path) -> str | None:
+    remote = run_cmd(["git", "-C", str(project_dir), "remote", "get-url", "origin"], timeout=3.0).strip()
+    if not remote:
+        return None
+    m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", remote)
+    return m.group(1) if m else None
+
+
+def _fetch_pr_product_spec_text(
+    project_dir: Path,
+    slug: str | None,
+    version: str,
+    branch: str,
+    head_sha: str,
+) -> str:
+    rel = f"docs/specs/{version}.md"
+    if slug and shutil.which("gh"):
+        ref = head_sha or branch
+        raw_b64 = run_cmd(
+            ["gh", "api", f"repos/{slug}/contents/{rel}?ref={ref}", "--jq", ".content"],
+            timeout=6.0,
+        ).strip()
+        if raw_b64:
+            try:
+                return base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+    for ref in (head_sha, f"origin/{branch}", branch):
+        if not ref:
+            continue
+        out = run_cmd(["git", "-C", str(project_dir), "show", f"{ref}:{rel}"], timeout=3.0)
+        if out.strip():
+            return out
+    local_p = project_dir / rel
+    if local_p.is_file():
+        return local_p.read_text(encoding="utf-8", errors="replace")
+    return ""
+
+
+def fetch_github_spec_prs(
+    project_dir: Path,
+    orch_dir: Path,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Poll GitHub via `gh pr list` for open `vX.Y.Z-spec` PRs and parse spec model overrides."""
+    now = time.time()
+    key = str(project_dir.resolve())
+    if not force_refresh:
+        with _PR_CACHE_LOCK:
+            cached = _PR_CACHE.get(key)
+            if cached and (now - cached[0]) < PR_CACHE_TTL_SEC:
+                return _annotate_prs_with_pipeline_state(cached[1], orch_dir)
+
+    slug = _parse_github_slug(project_dir)
+    if not slug:
+        res = {"checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "repo": None, "prs": [], "error": "No GitHub origin remote"}
+        with _PR_CACHE_LOCK:
+            _PR_CACHE[key] = (now, res)
+        return res
+
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        res = {"checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "repo": slug, "prs": [], "error": "gh CLI not found"}
+        with _PR_CACHE_LOCK:
+            _PR_CACHE[key] = (now, res)
+        return res
+
+    raw = run_cmd(
+        [
+            gh_bin,
+            "pr",
+            "list",
+            "--repo",
+            slug,
+            "--state",
+            "open",
+            "--limit",
+            "20",
+            "--json",
+            "number,title,headRefName,headRefOid,url,updatedAt,author,isDraft",
+        ],
+        timeout=8.0,
+    )
+    prs: list[dict[str, Any]] = []
+    err = ""
+    if raw.strip():
+        try:
+            items = json.loads(raw)
+        except json.JSONDecodeError:
+            items = []
+            err = "Failed to parse gh pr list output"
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            head_ref = str(item.get("headRefName") or "")
+            m = SPEC_PR_BRANCH_RE.match(head_ref)
+            if not m:
+                continue
+            version = m.group(1)
+            head_sha = str(item.get("headRefOid") or "")
+            spec_text = _fetch_pr_product_spec_text(project_dir, slug, version, head_ref, head_sha)
+            spec_overrides = parse_spec_model_overrides(spec_text)
+            author = item.get("author") or {}
+            prs.append({
+                "number": int(item.get("number") or 0),
+                "title": str(item.get("title") or ""),
+                "version": version,
+                "branch": head_ref,
+                "head_sha": head_sha,
+                "url": str(item.get("url") or ""),
+                "updated_at": str(item.get("updatedAt") or ""),
+                "author": str(author.get("login") or "") if isinstance(author, dict) else "",
+                "is_draft": bool(item.get("isDraft")),
+                "has_product_spec": bool(spec_text.strip()),
+                "spec_overrides": spec_overrides,
+            })
+
+    res = {
+        "checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "repo": slug,
+        "prs": prs,
+        "error": err,
+    }
+    with _PR_CACHE_LOCK:
+        _PR_CACHE[key] = (now, res)
+    return _annotate_prs_with_pipeline_state(res, orch_dir)
+
+
+def _annotate_prs_with_pipeline_state(payload: dict[str, Any], orch_dir: Path) -> dict[str, Any]:
+    out = dict(payload)
+    annotated: list[dict[str, Any]] = []
+    for pr in payload.get("prs", []):
+        p = dict(pr)
+        pstate = safe_read_json(orch_dir / p["version"] / "pipeline-state.json") or {}
+        runner_pid = pstate.get("runner_pid")
+        runner_alive = bool(isinstance(runner_pid, int) and pid_alive(runner_pid))
+        status = str(pstate.get("status") or "idle")
+        if status == "running" and not runner_alive:
+            # Check if stage pids are still alive before calling it stopped
+            stages = pstate.get("stages") or {}
+            any_stage_alive = any(
+                isinstance(s, dict) and isinstance(s.get("pid"), int) and pid_alive(s["pid"])
+                for s in stages.values()
+            )
+            if not any_stage_alive:
+                status = "stopped"
+        p["pipeline_status"] = status
+        p["pipeline_phase"] = str(pstate.get("phase") or "")
+        p["pipeline_head_sha"] = str(pstate.get("head_sha") or "")
+        p["pipeline_error"] = str(pstate.get("error") or "")
+        p["is_new"] = (status == "idle") or (bool(p["head_sha"]) and p["pipeline_head_sha"] != p["head_sha"] and status != "running")
+        annotated.append(p)
+    out["prs"] = annotated
+    return out
+
+
+def _get_cached_github_prs(project_dir: Path, orch_dir: Path) -> dict[str, Any]:
+    key = str(project_dir.resolve())
+    with _PR_CACHE_LOCK:
+        cached = _PR_CACHE.get(key)
+    if cached:
+        return _annotate_prs_with_pipeline_state(cached[1], orch_dir)
+    return {"checked_utc": None, "repo": _parse_github_slug(project_dir), "prs": [], "error": ""}
+
+
+def start_pipeline_run(
+    project_dir: Path,
+    orch_dir: Path,
+    version: str,
+    branch: str,
+    pr_number: int | None,
+    head_sha: str,
+    overrides: dict[str, Any] | None,
+    skip_architect: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Spawn detached `tools/orchestrator/pipeline.py run` for the given spec PR."""
+    pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
+    if not pipeline_script.is_file():
+        return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found: {pipeline_script}"}
+    if not VERSION_DIR_RE.match(version):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
+
+    ver_dir = orch_dir / version
+    ver_dir.mkdir(parents=True, exist_ok=True)
+    existing = safe_read_json(ver_dir / "pipeline-state.json") or {}
+    rpid = existing.get("runner_pid")
+    if existing.get("status") == "running" and isinstance(rpid, int) and pid_alive(rpid):
+        return HTTPStatus.CONFLICT, {"error": f"Pipeline already running for {version} (pid={rpid})."}
+
+    ov_path = ver_dir / "ui-overrides.json"
+    ov_path.write_text(json.dumps({"roles": overrides or {}}, indent=2) + "\n", encoding="utf-8")
+
+    cmd = [
+        sys.executable,
+        str(pipeline_script),
+        "run",
+        "--repo-root",
+        str(project_dir),
+        "--version",
+        version,
+        "--branch",
+        branch or f"{version}-spec",
+        "--overrides-json",
+        str(ov_path),
+    ]
+    if pr_number:
+        cmd.extend(["--pr", str(pr_number)])
+    if head_sha:
+        cmd.extend(["--head-sha", head_sha])
+    if skip_architect:
+        cmd.append("--skip-architect")
+
+    runner_log = ver_dir / "pipeline-runner.log"
+    fh = runner_log.open("a", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(project_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+    fh.close()
+
+    with _CACHE_LOCK:
+        _CACHE.clear()
+    return HTTPStatus.OK, {
+        "started": True,
+        "pid": proc.pid,
+        "version": version,
+        "branch": branch or f"{version}-spec",
+        "pr_number": pr_number,
+        "log_file": str(runner_log),
+    }
+
+
+def stop_pipeline_run(project_dir: Path, version: str) -> tuple[int, dict[str, Any]]:
+    """Invoke `tools/orchestrator/pipeline.py stop` to halt an active pipeline."""
+    pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
+    if not pipeline_script.is_file():
+        return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found: {pipeline_script}"}
+    if not VERSION_DIR_RE.match(version):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
+
+    proc = subprocess.run(
+        [sys.executable, str(pipeline_script), "stop", "--repo-root", str(project_dir), "--version", version],
+        cwd=str(project_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    with _CACHE_LOCK:
+        _CACHE.clear()
+    if proc.returncode != 0:
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": proc.stderr.strip() or proc.stdout.strip() or "Failed to stop pipeline"}
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        data = {"stopped": True, "version": version}
+    return HTTPStatus.OK, data
 
 
 def read_tech_spec_text(project_dir: Path, worktrees: list[dict[str, str]], version: str) -> tuple[str | None, str]:
@@ -966,8 +1439,21 @@ def collect_state(
 
     orch_dir = resolve_orch_dir(project_dir, explicit_orch_rel)
     worktrees = get_worktrees(project_dir)
-    versions = detect_versions(project_dir, orch_dir, worktrees)
+    gh_snapshot = _get_cached_github_prs(project_dir, orch_dir)
+    gh_versions = [p["version"] for p in gh_snapshot.get("prs", []) if p.get("version")]
+    versions = detect_versions(project_dir, orch_dir, worktrees, extra_versions=gh_versions)
     version = requested_version if (requested_version in versions) else (versions[0] if versions else "default")
+
+    pipeline_state = safe_read_json(orch_dir / version / "pipeline-state.json") or {}
+    if pipeline_state.get("status") == "running":
+        rpid = pipeline_state.get("runner_pid")
+        if isinstance(rpid, int) and not pid_alive(rpid):
+            any_stage_alive = any(
+                isinstance(s, dict) and isinstance(s.get("pid"), int) and pid_alive(s["pid"])
+                for s in (pipeline_state.get("stages") or {}).values()
+            )
+            if not any_stage_alive:
+                pipeline_state["status"] = "stopped"
 
     status_json = safe_read_json(orch_dir / "status.json") or {}
     watchdog_health = evaluate_watchdog_health(orch_dir, status_json, now)
@@ -992,7 +1478,7 @@ def collect_state(
     all_runs: list[dict[str, Any]] = []
     if ver_log_dir.is_dir():
         for log_file in sorted(ver_log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime):
-            if log_file.name in ("health.log", "alerts.log"):
+            if log_file.name in ("health.log", "alerts.log", "pipeline-runner.log", "monitor.log"):
                 continue
             meta = parse_log_metadata(log_file, orch_dir, exit_markers=exit_markers)
             runs_by_ticket.setdefault(meta["ticket_id"], []).append(meta)
@@ -1028,11 +1514,12 @@ def collect_state(
                 impl_merged_branches.add(b)
 
     spec_ids = {t["id"] for t in spec_tickets}
+    pre_exec_ids = {"SOFTWARE-ARCHITECT", "ORCHESTRATOR"}
     stage_ticket_map: dict[str, str] = {}
     extra_tickets: list[dict[str, Any]] = []
     seen_extra: set[str] = set()
     for tid in list(runs_by_ticket.keys()) + list(active_meta.keys()):
-        if tid in spec_ids or tid in seen_extra:
+        if tid in spec_ids or tid in pre_exec_ids or tid in seen_extra:
             continue
         stage_key = match_post_impl_stage(tid, version)
         if stage_key:
@@ -1222,6 +1709,216 @@ def collect_state(
 
     pipeline = inspect_pipeline_config(project_dir, list(active_meta.values()))
 
+    # Pre-execution pipeline stages (Spec PR -> Software Architect -> Orchestrator)
+    matching_pr = next((p for p in gh_snapshot.get("prs", []) if p.get("version") == version), None)
+    has_pre_exec = bool(
+        pipeline.get("has_pipeline_runner")
+        or pipeline_state
+        or "SOFTWARE-ARCHITECT" in runs_by_ticket
+        or "ORCHESTRATOR" in runs_by_ticket
+        or "SOFTWARE-ARCHITECT" in active_meta
+        or "ORCHESTRATOR" in active_meta
+        or matching_pr
+    )
+    if has_pre_exec:
+        group_shift = 3
+        for n in nodes:
+            n["group_index"] = int(n.get("group_index") or 1) + group_shift
+
+        role_defaults = get_role_defaults(project_dir)
+        stages_state = pipeline_state.get("stages") or {}
+        arch_state = stages_state.get("SOFTWARE-ARCHITECT") or {}
+        orch_state = stages_state.get("ORCHESTRATOR") or {}
+
+        has_prod_spec_file = bool(
+            (project_dir / "docs" / "specs" / f"{version}.md").is_file()
+            or (matching_pr and matching_pr.get("has_product_spec"))
+            or spec_path
+        )
+        pr_status = "completed" if (matching_pr or has_prod_spec_file or pipeline_state) else "pending"
+        pr_title = (
+            f"PR #{matching_pr['number']}: {matching_pr['title']}"
+            if matching_pr
+            else (f"Product Spec ({version}-spec)" if has_prod_spec_file else f"Awaiting {version}-spec PR")
+        )
+        pr_node = {
+            "id": "PR-SPEC",
+            "kind": "pipeline",
+            "title": pr_title,
+            "owner": "Product Manager",
+            "provider": "",
+            "model": "",
+            "thinking": "",
+            "runtime": "github",
+            "scope": (
+                f"GitHub PR #{matching_pr['number']} ({matching_pr['branch']}) — {matching_pr['url']}"
+                if matching_pr
+                else f"Product specification on {version}-spec branch."
+            ),
+            "depends_on": [],
+            "checks": [],
+            "acs_count": 0,
+            "owns": [f"docs/specs/{version}.md"],
+            "shared_edits": [],
+            "hardware_flag": "",
+            "needs_hardware": False,
+            "next_wave": False,
+            "block_reason": "",
+            "mirror_dir": "",
+            "brief_rel_path": None,
+            "brief_bytes": 0,
+            "group_index": 0,
+            "group_name": "Spec PR",
+            "parallel": False,
+            "status": pr_status,
+            "branch": (matching_pr or {}).get("branch") or pipeline_state.get("branch") or f"{version}-spec",
+            "worktree": "",
+            "live": None,
+            "active_meta": None,
+            "runs": [],
+            "git": {"exists": False},
+        }
+        node_status_map["PR-SPEC"] = pr_status
+
+        def build_pre_stage(
+            sid: str,
+            title: str,
+            owner: str,
+            role_key: str,
+            scope: str,
+            deps: list[str],
+            gidx: int,
+            gname: str,
+            stage_meta: dict[str, Any],
+            default_branch: str,
+            fallback_completed: bool,
+            prereq_done: bool,
+        ) -> dict[str, Any]:
+            runs = runs_by_ticket.get(sid, [])
+            latest = runs[-1] if runs else None
+            act = active_meta.get(sid)
+            live_stat = status_tickets.get(sid) if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None
+            st_meta = str(stage_meta.get("status") or "")
+            stage_pid = stage_meta.get("pid")
+            stage_running = bool(act or live_stat or (st_meta == "running" and isinstance(stage_pid, int) and pid_alive(stage_pid)))
+
+            if stage_running:
+                st = "running"
+            elif st_meta in ("completed", "skipped") or (latest and latest.get("exit_code") == 0) or fallback_completed:
+                st = "completed"
+            elif st_meta == "failed" or (latest and (latest.get("exit_code") is None or latest.get("exit_code") != 0)):
+                st = "failed"
+            elif prereq_done:
+                st = "ready"
+            else:
+                st = "blocked"
+
+            node_status_map[sid] = st
+            def_cfg = role_defaults.get(role_key, {})
+            prov = (latest or {}).get("provider") or stage_meta.get("provider") or def_cfg.get("provider", "")
+            mod = (latest or {}).get("model") or stage_meta.get("model") or def_cfg.get("model", "")
+            think = (latest or {}).get("thinking") or stage_meta.get("thinking") or def_cfg.get("thinking", "")
+            br = (act or {}).get("branch") or (latest or {}).get("branch") or default_branch
+            wt = wt_by_branch.get(br)
+            wt_path = Path(wt["path"]) if wt else (Path(act["worktree"]) if act and act.get("worktree") else None)
+            git_info = get_worktree_git_info(project_dir, wt_path, br, (act or {}).get("base_sha")) if (runs or act or wt) else {"exists": False}
+
+            return {
+                "id": sid,
+                "kind": "pipeline",
+                "title": title,
+                "owner": owner,
+                "provider": prov,
+                "model": mod,
+                "thinking": think,
+                "runtime": (latest or {}).get("runtime") or "pi-profile",
+                "scope": scope,
+                "depends_on": deps,
+                "checks": [],
+                "acs_count": 0,
+                "owns": [f"docs/specs/{version}-technical-spec.md"] if sid == "SOFTWARE-ARCHITECT" else [],
+                "shared_edits": [],
+                "hardware_flag": "",
+                "needs_hardware": False,
+                "next_wave": False,
+                "block_reason": "",
+                "mirror_dir": "",
+                "brief_rel_path": None,
+                "brief_bytes": 0,
+                "group_index": gidx,
+                "group_name": gname,
+                "parallel": False,
+                "status": st,
+                "branch": br,
+                "worktree": str(wt_path) if wt_path else "",
+                "live": live_stat,
+                "active_meta": act,
+                "runs": runs,
+                "git": git_info,
+            }
+
+        arch_node = build_pre_stage(
+            "SOFTWARE-ARCHITECT",
+            f"Technical Spec, Gates & Cold Review ({version})",
+            "Software Architect",
+            "software-architect",
+            f"Drafts docs/specs/{version}-technical-spec.md from {version}-spec PR, runs requirements-architecture & security-privacy gates + cold read-only sub-agent review, resolves findings, approves & pushes.",
+            ["PR-SPEC"],
+            1,
+            "Software Architect",
+            arch_state,
+            f"{version}-spec",
+            fallback_completed=bool(spec_tickets and not arch_state),
+            prereq_done=(pr_status == "completed"),
+        )
+        any_ticket_activity = any(n["status"] in ("running", "completed", "merged", "failed") for n in nodes)
+        all_tickets_done = bool(spec_tickets) and all(node_status_map.get(t["id"]) in done_states for t in spec_tickets)
+        orch_node = build_pre_stage(
+            "ORCHESTRATOR",
+            f"Execution Pipeline Handoff ({version})",
+            "Orchestrator",
+            "orchestrator",
+            f"Executes approved docs/specs/{version}-technical-spec.md on {version}-impl: DAG streaming, quality gates, visual & code review, Stage 3 merge & Win64 release.",
+            ["SOFTWARE-ARCHITECT"],
+            2,
+            "Orchestrator",
+            orch_state,
+            f"{version}-impl",
+            fallback_completed=all_tickets_done and not orch_state,
+            prereq_done=(node_status_map.get("SOFTWARE-ARCHITECT") in done_states),
+        )
+        if orch_node["status"] == "ready" and any_ticket_activity and not orch_state:
+            orch_node["status"] = "running"
+            node_status_map["ORCHESTRATOR"] = "running"
+
+        pre_nodes = [pr_node, arch_node, orch_node]
+        pre_edges = [
+            {
+                "from": "PR-SPEC",
+                "to": "SOFTWARE-ARCHITECT",
+                "active": arch_node["status"] in ("running", "ready") and pr_status == "completed",
+                "done": arch_node["status"] in done_states and pr_status == "completed",
+            },
+            {
+                "from": "SOFTWARE-ARCHITECT",
+                "to": "ORCHESTRATOR",
+                "active": orch_node["status"] in ("running", "ready") and arch_node["status"] in done_states,
+                "done": orch_node["status"] in done_states and arch_node["status"] in done_states,
+            },
+        ]
+        # Connect Orchestrator to root execution tickets
+        for n in nodes:
+            if not n.get("depends_on"):
+                pre_edges.append({
+                    "from": "ORCHESTRATOR",
+                    "to": n["id"],
+                    "active": n["status"] in ("running", "ready") and orch_node["status"] in ("running", "completed", "merged"),
+                    "done": n["status"] in done_states and orch_node["status"] in ("running", "completed", "merged"),
+                })
+
+        nodes = pre_nodes + nodes
+        edges = pre_edges + edges
+
     # Post-implementation review milestones (adapted dynamically to project capabilities)
     if nodes and spec_tickets and (
         pipeline["has_quality_gates"]
@@ -1308,7 +2005,7 @@ def collect_state(
                 "git": git_info,
             }
 
-        next_group_idx = len(spec_groups) + 1
+        next_group_idx = max((int(n.get("group_index") or 0) for n in nodes), default=len(spec_groups)) + 1
         review_nodes: list[dict[str, Any]] = []
         stage1_ids: list[str] = []
 
@@ -1487,6 +2184,8 @@ def collect_state(
         "watchdog": status_json,
         "watchdog_health": watchdog_health,
         "pipeline": pipeline,
+        "pipeline_state": pipeline_state,
+        "github_prs": gh_snapshot,
         "dag_plan": {
             "next_wave": [w.get("ticket_id") for w in dag_plan.get("next_wave", [])],
             "spec_same_group_overlaps": dag_plan.get("spec_same_group_overlaps", []),
@@ -1552,6 +2251,12 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             return
         mime, _ = mimetypes.guess_type(str(path))
         raw = path.read_bytes()
+        if path.name == "index.html":
+            html_str = raw.decode("utf-8", errors="replace")
+            meta_tag = f'<meta name="csrf-token" content="{CSRF_TOKEN}" />'
+            if "</head>" in html_str:
+                html_str = html_str.replace("</head>", f"  {meta_tag}\n</head>", 1)
+            raw = html_str.encode("utf-8")
         self.send_response(HTTPStatus.OK)
         self.send_header(
             "Content-Type",
@@ -1563,6 +2268,31 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(raw)
+
+    def _verify_post_security(self) -> tuple[bool, str]:
+        token = (self.headers.get("X-CSRF-Token") or "").strip()
+        if not token or not secrets.compare_digest(token, CSRF_TOKEN):
+            return False, "Missing or invalid X-CSRF-Token"
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            parsed_o = urlparse(origin)
+            if parsed_o.hostname not in ("localhost", "127.0.0.1", "::1"):
+                return False, f"Forbidden Origin: {origin}"
+        return True, ""
+
+    def _read_json_body(self) -> dict[str, Any] | None:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            return None
+        if length <= 0 or length > 262144:
+            return None
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
 
     def _resolve_orch_file(self, project_id: str | None, rel: str) -> Path | None:
         if not rel:
@@ -1582,6 +2312,18 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/projects":
             self.send_json({"projects": self.config.get_projects()})
+            return
+
+        if path == "/api/github/prs":
+            proj, _ = self.config.resolve_project(project_id)
+            refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+            data = fetch_github_spec_prs(Path(proj["path"]), Path(proj["orch_dir"]), force_refresh=refresh)
+            self.send_json(data)
+            return
+
+        if path == "/api/models":
+            proj, _ = self.config.resolve_project(project_id)
+            self.send_json(list_available_models(Path(proj["path"])))
             return
 
         if path == "/api/state":
@@ -1637,6 +2379,53 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
+    def do_POST(self) -> None:
+        ok, err = self._verify_post_security()
+        if not ok:
+            self.send_json({"error": err}, status=HTTPStatus.FORBIDDEN)
+            return
+
+        parsed = urlparse(self.path)
+        path = parsed.path
+        body = self._read_json_body()
+        if body is None:
+            self.send_json({"error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        project_id = body.get("project")
+        proj, _ = self.config.resolve_project(str(project_id) if project_id else None)
+        project_dir = Path(proj["path"])
+        orch_dir = Path(proj["orch_dir"])
+
+        if path == "/api/pipeline/start":
+            version = str(body.get("version") or "").strip()
+            branch = str(body.get("branch") or f"{version}-spec").strip()
+            pr_num = body.get("pr_number")
+            pr_int = int(pr_num) if pr_num not in (None, "") else None
+            head_sha = str(body.get("head_sha") or "").strip()
+            overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
+            skip_arch = bool(body.get("skip_architect"))
+            status_code, resp = start_pipeline_run(
+                project_dir=project_dir,
+                orch_dir=orch_dir,
+                version=version,
+                branch=branch,
+                pr_number=pr_int,
+                head_sha=head_sha,
+                overrides=overrides,
+                skip_architect=skip_arch,
+            )
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/pipeline/stop":
+            version = str(body.get("version") or "").strip()
+            status_code, resp = stop_pipeline_run(project_dir=project_dir, version=version)
+            self.send_json(resp, status=status_code)
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Project-Agnostic Agent Workflow Monitor")
@@ -1657,7 +2446,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=os.environ.get("WORKFLOW_ORCH_DIR") or None,
         help="Optional relative or absolute path override for the orchestrator runtime directory.",
     )
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     return parser
 
