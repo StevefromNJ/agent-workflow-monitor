@@ -1851,6 +1851,144 @@ def _find_live_stage_pid(orch_dir: Path, version: str, stage_id: str) -> int | N
     return None
 
 
+def _stage_reset_id_set(stage_id: str, version: str) -> list[str]:
+    ids = [stage_id]
+    if stage_id == "PRODUCT-MANAGER":
+        ids.append("PM-COLD-REVIEW")
+    elif stage_id == "SOFTWARE-ARCHITECT":
+        ids.append("ARCHITECT-COLD-REVIEW")
+    elif stage_id == "REVIEW-DESIGN":
+        ids.extend([f"DESIGN-REVIEW-{version}", f"REVIEW-DESIGN-{version}"])
+    elif stage_id == "REVIEW-ART":
+        ids.extend([f"ART-REVIEW-{version}", f"REVIEW-ART-{version}"])
+    elif stage_id == "CODE-REVIEW":
+        ids.append(f"CODE-REVIEW-{version}")
+    elif stage_id == "STAGE1-GATES":
+        ids.extend([f"QUALITY-GATES-{version}", f"STAGE1-GATES-{version}"])
+    return ids
+
+
+def _reset_stage_fallback(project_dir: Path, orch_dir: Path, version: str, stage_id: str) -> dict[str, Any]:
+    """Server-side fallback to reset a stage/ticket to pre-run state even on older repo branches."""
+    ids = _stage_reset_id_set(stage_id, version)
+    id_set = set(ids)
+    removed_files: list[str] = []
+    removed_worktrees: list[str] = []
+
+    # 1. Stop active processes & remove active/<id>.json + active/<id>.exit.json
+    _terminate_active_files(orch_dir, stage_ids=id_set)
+    active_dir = orch_dir / "active"
+    if active_dir.is_dir():
+        for sid in ids:
+            for fname in (f"{sid}.json", f"{sid}.exit.json"):
+                fp = active_dir / fname
+                if fp.is_file():
+                    fp.unlink(missing_ok=True)
+                    removed_files.append(f"active/{fname}")
+
+    # 2. Reset pipeline-state.json entry if present
+    ver_dir = orch_dir / version
+    sp = ver_dir / "pipeline-state.json"
+    if sp.is_file():
+        state = safe_read_json(sp)
+        if isinstance(state, dict) and isinstance(state.get("stages"), dict):
+            stages = state["stages"]
+            stage_was_running = any(
+                isinstance(stages.get(sid), dict) and stages[sid].get("status") == "running" for sid in ids
+            )
+            for sid in ids:
+                st_obj = stages.get(sid)
+                if isinstance(st_obj, dict):
+                    _terminate_pgid_or_pid(st_obj.get("pgid"), st_obj.get("pid"))
+                    st_obj["status"] = "pending"
+                    st_obj["pid"] = None
+                    st_obj["pgid"] = None
+                    st_obj["log_file"] = ""
+                    st_obj["exit_code"] = None
+                    if "handoff_note" in st_obj:
+                        st_obj["handoff_note"] = ""
+                    if "run_id" in st_obj:
+                        st_obj["run_id"] = ""
+            if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
+                rpid = state.get("runner_pid")
+                if stage_was_running and isinstance(rpid, int) and rpid > 0 and pid_alive(rpid):
+                    _terminate_pgid_or_pid(None, rpid)
+                any_progressed = any(
+                    isinstance(v, dict) and v.get("status") not in ("pending", "skipped", "", None)
+                    for v in stages.values()
+                )
+                if not any_progressed:
+                    sp.unlink(missing_ok=True)
+                    removed_files.append(sp.name)
+                else:
+                    if state.get("status") in ("failed", "stopped") or stage_was_running:
+                        state["status"] = "completed"
+                        state["error"] = ""
+                    state["updated_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    tmp = sp.with_suffix(".json.tmp." + str(os.getpid()))
+                    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+                    os.replace(tmp, sp)
+
+    # 3. Remove stage logs, prompts, briefs
+    if ver_dir.is_dir():
+        for sid in ids:
+            for pat in (f"{sid}-*.log", f"{sid}.log", f"stage-action-{sid}.log"):
+                for fp in ver_dir.glob(pat):
+                    if fp.is_file():
+                        fp.unlink(missing_ok=True)
+                        removed_files.append(fp.name)
+            prompts_dir = ver_dir / "prompts"
+            if prompts_dir.is_dir():
+                for fp in prompts_dir.glob(f"{sid}-*"):
+                    if fp.is_file():
+                        fp.unlink(missing_ok=True)
+                        removed_files.append(f"prompts/{fp.name}")
+            briefs_dir = ver_dir / "briefs"
+            if briefs_dir.is_dir():
+                for fp in briefs_dir.glob(f"{sid}.*"):
+                    if fp.is_file():
+                        fp.unlink(missing_ok=True)
+                        removed_files.append(f"briefs/{fp.name}")
+
+    # 4. Clean up isolated ticket/spec worktree & unmerged ticket branch
+    if is_git_repo(project_dir):
+        if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT"):
+            other = "SOFTWARE-ARCHITECT" if stage_id == "PRODUCT-MANAGER" else "PRODUCT-MANAGER"
+            if _find_live_stage_pid(orch_dir, version, other) is None:
+                spec_wt = (project_dir.parent / f"twom-{version}-spec").resolve()
+                if spec_wt.exists() and spec_wt != project_dir.resolve():
+                    run_cmd(["git", "-C", str(project_dir), "worktree", "remove", "--force", str(spec_wt)], timeout=30.0)
+                    if spec_wt.exists():
+                        shutil.rmtree(spec_wt, ignore_errors=True)
+                    run_cmd(["git", "-C", str(project_dir), "worktree", "prune"], timeout=15.0)
+                    removed_worktrees.append(str(spec_wt))
+        elif stage_id != "ORCHESTRATOR":
+            branch_name = f"{version}-impl-{stage_id}"
+            wt_cands = [(project_dir.parent / f"twom-{stage_id}").resolve()]
+            for wt in get_worktrees(project_dir):
+                if wt.get("branch") == branch_name and wt.get("path"):
+                    wp = Path(wt["path"]).resolve()
+                    if wp != project_dir.resolve() and wp not in wt_cands:
+                        wt_cands.append(wp)
+            for wp in wt_cands:
+                if wp.exists() and wp != project_dir.resolve():
+                    run_cmd(["git", "-C", str(project_dir), "worktree", "remove", "--force", str(wp)], timeout=30.0)
+                    if wp.exists():
+                        shutil.rmtree(wp, ignore_errors=True)
+                    removed_worktrees.append(str(wp))
+            run_cmd(["git", "-C", str(project_dir), "worktree", "prune"], timeout=15.0)
+            if branch_name not in ("main", f"{version}-spec", f"{version}-impl"):
+                run_cmd(["git", "-C", str(project_dir), "branch", "-D", branch_name], timeout=15.0)
+
+    return {
+        "reset": True,
+        "version": version,
+        "stage": stage_id,
+        "removed_files": removed_files,
+        "removed_worktrees": removed_worktrees,
+    }
+
+
 def run_stage_action(
     project_dir: Path,
     orch_dir: Path,
@@ -1870,10 +2008,52 @@ def run_stage_action(
         return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found: {pipeline_script}"}
     if not version or not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
-    if action not in ("start", "stop", "resume"):
+    if action not in ("start", "stop", "resume", "reset"):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid stage action: {action}"}
     if not stage_id or not re.fullmatch(r"[A-Za-z0-9._-]+", stage_id):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid stage_id: {stage_id}"}
+
+    if action == "reset":
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(pipeline_script),
+                "stage-reset",
+                "--repo-root",
+                str(project_dir),
+                "--version",
+                version,
+                "--stage",
+                stage_id,
+            ],
+            cwd=str(project_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        data: dict[str, Any] = {}
+        if proc.returncode == 0:
+            try:
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except json.JSONDecodeError:
+                pass
+        # Always run server-side fallback sweep to guarantee clean reset even on older branches
+        fb = _reset_stage_fallback(project_dir, orch_dir, version, stage_id)
+        if not data:
+            data = fb
+        else:
+            data["removed_files"] = sorted(set((data.get("removed_files") or []) + (fb.get("removed_files") or [])))
+            data["removed_worktrees"] = sorted(set((data.get("removed_worktrees") or []) + (fb.get("removed_worktrees") or [])))
+        data["reset"] = True
+        data["action"] = "reset"
+        with _CACHE_LOCK:
+            _CACHE.clear()
+        return HTTPStatus.OK, data
 
     if action == "stop":
         proc = subprocess.run(
@@ -1991,7 +2171,7 @@ def run_stage_action(
 
 
 SHARED_IMAGE_EXTS: set[str] = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg"}
-SHARED_IMAGE_MIMES: dict[str, str] = {
+SHARED_FILE_MIMES: dict[str, str] = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -2000,13 +2180,27 @@ SHARED_IMAGE_MIMES: dict[str, str] = {
     ".avif": "image/avif",
     ".bmp": "image/bmp",
     ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".zip": "application/zip",
 }
+SHARED_SANDBOX_CSP_EXTS: set[str] = {".svg", ".html", ".htm", ".xml"}
 
 
-def shared_images_dir() -> Path:
-    """Return the shared drop-in folder where AI agents save images for remote viewing."""
-    explicit = os.environ.get("WORKFLOW_IMAGES_DIR", "").strip()
-    target = Path(explicit).expanduser() if explicit else (Path.home() / "agent-images")
+def shared_files_dir() -> Path:
+    """Return the shared drop-in folder where AI agents save files (images, PDFs, docs, etc.) for remote access."""
+    explicit = os.environ.get("WORKFLOW_FILES_DIR", "").strip() or os.environ.get("WORKFLOW_IMAGES_DIR", "").strip()
+    target = Path(explicit).expanduser() if explicit else (Path.home() / "agent-files")
     try:
         target.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -2014,54 +2208,75 @@ def shared_images_dir() -> Path:
     return target
 
 
-def resolve_shared_image_path(rel_path: str) -> Path | None:
-    """Safely resolve a relative image path inside shared_images_dir(), blocking traversal & non-images."""
+def _classify_shared_file_kind(ext: str) -> str:
+    e = ext.lower()
+    if e in SHARED_IMAGE_EXTS:
+        return "image"
+    if e == ".pdf":
+        return "pdf"
+    if e in (".mp4", ".webm", ".mov", ".mkv", ".avi"):
+        return "video"
+    if e in (".mp3", ".wav", ".ogg", ".flac", ".m4a"):
+        return "audio"
+    if e in (".zip", ".tar", ".gz", ".tgz", ".7z", ".rar"):
+        return "archive"
+    if e in (".md", ".txt", ".log", ".json", ".yaml", ".yml", ".csv", ".tsv", ".html", ".htm", ".py", ".js", ".ts", ".cpp", ".h"):
+        return "text"
+    return "file"
+
+
+def resolve_shared_file_path(rel_path: str) -> Path | None:
+    """Safely resolve a relative file path inside shared_files_dir(), blocking traversal & hidden dotfiles."""
     clean = str(rel_path or "").replace("\\", "/").lstrip("/")
     if not clean or "\x00" in clean:
         return None
     parts = [p for p in clean.split("/") if p]
     if not parts or any(p in (".", "..") or p.startswith(".") for p in parts):
         return None
-    root = shared_images_dir().resolve()
+    root = shared_files_dir().resolve()
     try:
         candidate = (root / "/".join(parts)).resolve()
         candidate.relative_to(root)
     except (OSError, ValueError):
         return None
-    if candidate.suffix.lower() not in SHARED_IMAGE_EXTS or not candidate.is_file():
+    if not candidate.is_file():
         return None
     return candidate
 
 
-def list_shared_images() -> dict[str, Any]:
-    """List all shared AI images recursively (newest first) with direct /images/<rel_path> URLs."""
-    root = shared_images_dir().resolve()
+def list_shared_files() -> dict[str, Any]:
+    """List all shared AI files recursively (newest first) with direct /files/<rel_path> URLs."""
+    root = shared_files_dir().resolve()
     items: list[dict[str, Any]] = []
     if root.is_dir():
         for dirpath, dirnames, filenames in os.walk(root):
-            # Skip hidden subdirectories
             dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".")]
             base = Path(dirpath)
             for fname in filenames:
                 if fname.startswith("."):
                     continue
                 fpath = base / fname
-                if fpath.suffix.lower() not in SHARED_IMAGE_EXTS:
-                    continue
                 try:
                     resolved = fpath.resolve()
                     rel = resolved.relative_to(root).as_posix()
                     st = resolved.stat()
                 except (OSError, ValueError):
                     continue
+                if not resolved.is_file():
+                    continue
                 folder = str(Path(rel).parent.as_posix())
                 if folder == ".":
                     folder = ""
+                ext = fpath.suffix.lower()
+                kind = _classify_shared_file_kind(ext)
                 items.append({
                     "name": fname,
                     "rel_path": rel,
                     "folder": folder,
-                    "url": "/images/" + "/".join(quote(seg, safe="") for seg in rel.split("/")),
+                    "ext": ext.lstrip("."),
+                    "kind": kind,
+                    "is_image": kind == "image",
+                    "url": "/files/" + "/".join(quote(seg, safe="") for seg in rel.split("/")),
                     "size_bytes": int(st.st_size),
                     "mtime": float(st.st_mtime),
                     "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -2070,23 +2285,31 @@ def list_shared_images() -> dict[str, Any]:
     return {
         "dir": str(root),
         "count": len(items),
-        "images": items,
+        "files": items,
+        "images": [i for i in items if i["is_image"]],
     }
 
 
-def delete_shared_image(rel_path: str) -> tuple[int, dict[str, Any]]:
-    """Delete one image inside shared_images_dir() and return the refreshed gallery listing."""
-    target = resolve_shared_image_path(rel_path)
+def delete_shared_file(rel_path: str) -> tuple[int, dict[str, Any]]:
+    """Delete one file inside shared_files_dir() and return the refreshed listing."""
+    target = resolve_shared_file_path(rel_path)
     if target is None:
-        return HTTPStatus.NOT_FOUND, {"error": "Image not found"}
+        return HTTPStatus.NOT_FOUND, {"error": "File not found"}
     try:
         target.unlink()
     except OSError as exc:
-        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to delete image: {exc}"}
-    listing = list_shared_images()
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to delete file: {exc}"}
+    listing = list_shared_files()
     listing["ok"] = True
     listing["deleted"] = rel_path
     return HTTPStatus.OK, listing
+
+
+# Backwards-compatible aliases
+shared_images_dir = shared_files_dir
+resolve_shared_image_path = resolve_shared_file_path
+list_shared_images = list_shared_files
+delete_shared_image = delete_shared_file
 
 
 ALLOWED_MEDIA_PREFIXES: tuple[str, ...] = (
@@ -5264,18 +5487,18 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def send_shared_image(self, raw_rel: str, head_only: bool = False) -> None:
+    def send_shared_file(self, raw_rel: str, head_only: bool = False) -> None:
         rel = unquote(raw_rel)
-        target = resolve_shared_image_path(rel)
+        target = resolve_shared_file_path(rel)
         if target is None:
-            self.send_error(HTTPStatus.NOT_FOUND, "Image not found")
+            self.send_error(HTTPStatus.NOT_FOUND, "File not found")
             return
         ext = target.suffix.lower()
-        mime = SHARED_IMAGE_MIMES.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        mime = SHARED_FILE_MIMES.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         try:
             raw = target.read_bytes()
         except OSError:
-            self.send_error(HTTPStatus.NOT_FOUND, "Image unreadable")
+            self.send_error(HTTPStatus.NOT_FOUND, "File unreadable")
             return
         try:
             self.send_response(HTTPStatus.OK)
@@ -5283,7 +5506,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Content-Disposition", "inline")
             self.send_header("X-Content-Type-Options", "nosniff")
-            if ext == ".svg":
+            if ext in SHARED_SANDBOX_CSP_EXTS:
                 self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
@@ -5296,8 +5519,11 @@ class WorkflowHandler(BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        if path.startswith("/files/"):
+            self.send_shared_file(path[len("/files/"):], head_only=True)
+            return
         if path.startswith("/images/"):
-            self.send_shared_image(path[len("/images/"):], head_only=True)
+            self.send_shared_file(path[len("/images/"):], head_only=True)
             return
         if path in ("/", "/index.html"):
             self.send_file(APP_DIR / "index.html", head_only=True)
@@ -5373,12 +5599,16 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         project_id = qs.get("project", [None])[0]
 
-        if path == "/api/images":
-            self.send_json(list_shared_images())
+        if path in ("/api/files", "/api/images"):
+            self.send_json(list_shared_files())
+            return
+
+        if path.startswith("/files/"):
+            self.send_shared_file(path[len("/files/"):], head_only=False)
             return
 
         if path.startswith("/images/"):
-            self.send_shared_image(path[len("/images/"):], head_only=False)
+            self.send_shared_file(path[len("/images/"):], head_only=False)
             return
 
         if path == "/api/projects":
@@ -5543,9 +5773,9 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(snap)
             return
 
-        if path == "/api/images/delete":
+        if path in ("/api/files/delete", "/api/images/delete"):
             rel_path = str(body.get("rel_path") or "").strip()
-            status_code, resp = delete_shared_image(rel_path)
+            status_code, resp = delete_shared_file(rel_path)
             self.send_json(resp, status=status_code)
             return
 

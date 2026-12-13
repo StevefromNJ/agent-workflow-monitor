@@ -48,11 +48,11 @@
     defaultsBusy: false,
     defaultsStatusText: "",
     defaultsStatusKind: "",
-    imagesOpen: false,
-    imagesData: null,
-    imagesFilter: "",
-    imagesStatusText: "",
-    imagesStatusKind: "",
+    filesOpen: false,
+    filesData: null,
+    filesFilter: "",
+    filesStatusText: "",
+    filesStatusKind: "",
     pipelineViewMode: "delegation",
     delegRailTab: "activity",
     glassHudTab: "active",
@@ -94,16 +94,16 @@
     btnDefaultsClose: document.getElementById("btn-defaults-close"),
     btnDefaultsReset: document.getElementById("btn-defaults-reset"),
     btnDefaultsSave: document.getElementById("btn-defaults-save"),
-    btnSharedImages: document.getElementById("btn-shared-images"),
-    imagesDrawer: document.getElementById("images-drawer"),
-    imagesDrawerSub: document.getElementById("images-drawer-sub"),
-    imagesDirCode: document.getElementById("images-dir-code"),
-    btnImagesCopyDir: document.getElementById("btn-images-copy-dir"),
-    btnImagesRefresh: document.getElementById("btn-images-refresh"),
-    btnImagesClose: document.getElementById("btn-images-close"),
-    imagesSearchInput: document.getElementById("images-search-input"),
-    imagesDrawerBody: document.getElementById("images-drawer-body"),
-    imagesStatus: document.getElementById("images-status"),
+    btnSharedFiles: document.getElementById("btn-shared-files"),
+    filesDrawer: document.getElementById("files-drawer"),
+    filesDrawerSub: document.getElementById("files-drawer-sub"),
+    filesDirCode: document.getElementById("files-dir-code"),
+    btnFilesCopyDir: document.getElementById("btn-files-copy-dir"),
+    btnFilesRefresh: document.getElementById("btn-files-refresh"),
+    btnFilesClose: document.getElementById("btn-files-close"),
+    filesSearchInput: document.getElementById("files-search-input"),
+    filesDrawerBody: document.getElementById("files-drawer-body"),
+    filesStatus: document.getElementById("files-status"),
     btnPmReset: document.getElementById("btn-pm-reset"),
     btnPmClose: document.getElementById("btn-pm-close"),
     imgLightbox: document.getElementById("img-lightbox"),
@@ -514,7 +514,7 @@
     if (els.btnPmChat) els.btnPmChat.classList.toggle("active", open);
     if (open) {
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
-      if (state.imagesOpen) setImagesDrawerOpen(false);
+      if (state.filesOpen) setFilesDrawerOpen(false);
       fetchPmChat();
       if (!state.pmChatPollTimer) {
         state.pmChatPollTimer = setInterval(() => {
@@ -721,7 +721,7 @@
     els.defaultsDrawer.classList.toggle("collapsed", !state.defaultsOpen);
     if (state.defaultsOpen) {
       if (state.pmChatOpen) setPmChatOpen(false);
-      if (state.imagesOpen) setImagesDrawerOpen(false);
+      if (state.filesOpen) setFilesDrawerOpen(false);
       state.defaultsDirty = false;
       state.defaultsStatusText = "";
       state.defaultsStatusKind = "";
@@ -793,60 +793,82 @@
     return false;
   }
 
-  function updateImagesStatusLine() {
-    if (!els.imagesStatus) return;
-    els.imagesStatus.className = `images-status ${state.imagesStatusKind || ""}`.trim();
-    if (state.imagesStatusText) {
-      els.imagesStatus.textContent = state.imagesStatusText;
-      return;
-    }
-    const count = (state.imagesData && state.imagesData.count) || 0;
-    els.imagesStatus.textContent = count
-      ? `${count} image${count === 1 ? "" : "s"} available via direct /images/ links.`
-      : "No images yet — instruct any AI agent to save images into the folder above.";
+  function sharedFileIcon(kind) {
+    if (kind === "pdf") return "📄";
+    if (kind === "video") return "🎬";
+    if (kind === "audio") return "🎵";
+    if (kind === "archive") return "📦";
+    if (kind === "text") return "📝";
+    return "📁";
   }
 
-  function renderSharedImagesDrawer() {
-    if (!els.imagesDrawerBody) return;
-    const data = state.imagesData || { dir: "~/agent-images", count: 0, images: [] };
-    if (els.imagesDirCode) els.imagesDirCode.textContent = data.dir || "~/agent-images";
-    const q = (state.imagesFilter || "").trim().toLowerCase();
-    const list = (data.images || []).filter(
-      (img) => !q || String(img.rel_path || "").toLowerCase().includes(q) || String(img.name || "").toLowerCase().includes(q)
+  function updateFilesStatusLine() {
+    if (!els.filesStatus) return;
+    els.filesStatus.className = `images-status ${state.filesStatusKind || ""}`.trim();
+    if (state.filesStatusText) {
+      els.filesStatus.textContent = state.filesStatusText;
+      return;
+    }
+    const count = (state.filesData && state.filesData.count) || 0;
+    els.filesStatus.textContent = count
+      ? `${count} file${count === 1 ? "" : "s"} available via direct /files/ links.`
+      : "No files yet — instruct any AI agent to save files into the folder above.";
+  }
+
+  function renderSharedFilesDrawer() {
+    if (!els.filesDrawerBody) return;
+    const data = state.filesData || { dir: "~/agent-files", count: 0, files: [] };
+    if (els.filesDirCode) els.filesDirCode.textContent = data.dir || "~/agent-files";
+    const q = (state.filesFilter || "").trim().toLowerCase();
+    const rawList = data.files || data.images || [];
+    const list = rawList.filter(
+      (f) =>
+        !q ||
+        String(f.rel_path || "").toLowerCase().includes(q) ||
+        String(f.name || "").toLowerCase().includes(q) ||
+        String(f.ext || "").toLowerCase().includes(q)
     );
 
     if (!list.length) {
       const msg = q
-        ? `No images matching <code>${esc(q)}</code>.`
-        : `Drop or instruct any AI to save images into <code>${esc(data.dir || "~/agent-images")}</code>.<br/>Every file saved there is immediately accessible via a direct <code>/images/&lt;name&gt;</code> URL from desktop or mobile.`;
-      els.imagesDrawerBody.innerHTML = `<div class="empty-state" style="padding:28px;">${msg}</div>`;
-      updateImagesStatusLine();
+        ? `No files matching <code>${esc(q)}</code>.`
+        : `Drop or instruct any AI to save files (images, PDFs, docs, etc.) into <code>${esc(data.dir || "~/agent-files")}</code>.<br/>Every file saved there is immediately accessible via a direct <code>/files/&lt;name&gt;</code> URL from desktop or mobile.`;
+      els.filesDrawerBody.innerHTML = `<div class="empty-state" style="padding:28px;">${msg}</div>`;
+      updateFilesStatusLine();
       return;
     }
 
     const origin = (window.location && window.location.origin) || "";
-    els.imagesDrawerBody.innerHTML = `
+    els.filesDrawerBody.innerHTML = `
       <div class="images-grid">
         ${list
-          .map((img) => {
-            const fullUrl = origin ? `${origin}${img.url}` : img.url;
-            const folderTag = img.folder ? `${img.folder}/` : "";
-            const timeLabel = img.mtime_utc ? img.mtime_utc.replace("T", " ").replace("Z", " UTC") : "";
+          .map((f) => {
+            const fullUrl = origin ? `${origin}${f.url}` : f.url;
+            const folderTag = f.folder ? `${f.folder}/` : "";
+            const timeLabel = f.mtime_utc ? f.mtime_utc.replace("T", " ").replace("Z", " UTC") : "";
+            const extLabel = (f.ext || "file").toUpperCase();
+            const previewHtml = f.is_image
+              ? `<div class="shared-img-thumb-wrap" data-img-url="${esc(f.url)}" data-img-caption="${esc(f.rel_path)}">
+                   <img class="shared-img-thumb" src="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy" />
+                 </div>`
+              : `<a class="shared-file-tile" href="${esc(f.url)}" target="_blank" rel="noopener">
+                   <span class="shared-file-icon">${sharedFileIcon(f.kind)}</span>
+                   <span class="shared-file-ext">${esc(extLabel)}</span>
+                 </a>`;
             return `
-              <div class="shared-img-card" data-rel-path="${esc(img.rel_path)}">
-                <div class="shared-img-thumb-wrap" data-img-url="${esc(img.url)}" data-img-caption="${esc(img.rel_path)}">
-                  <img class="shared-img-thumb" src="${esc(img.url)}" alt="${esc(img.name)}" loading="lazy" />
-                </div>
+              <div class="shared-img-card" data-rel-path="${esc(f.rel_path)}">
+                ${previewHtml}
                 <div class="shared-img-meta">
-                  <div class="shared-img-name" title="${esc(img.rel_path)}">${esc(folderTag)}${esc(img.name)}</div>
+                  <div class="shared-img-name" title="${esc(f.rel_path)}">${esc(folderTag)}${esc(f.name)}</div>
                   <div class="shared-img-sub">
-                    <span>${fmtBytes(img.size_bytes)}</span>
+                    <span>${fmtBytes(f.size_bytes)}</span>
                     <span>${esc(timeLabel)}</span>
                   </div>
                   <div class="shared-img-actions">
-                    <button class="btn-secondary btn-xs btn-img-copy-link" type="button" data-full-url="${esc(fullUrl)}">Copy Link</button>
-                    <a class="btn-secondary btn-xs" href="${esc(img.url)}" target="_blank" rel="noopener">Open</a>
-                    <button class="btn-danger btn-xs btn-img-delete" type="button" data-rel-path="${esc(img.rel_path)}" style="margin-left:auto;">Delete</button>
+                    <button class="btn-secondary btn-xs btn-file-copy-link" type="button" data-full-url="${esc(fullUrl)}">Copy Link</button>
+                    <a class="btn-secondary btn-xs" href="${esc(f.url)}" target="_blank" rel="noopener">Open</a>
+                    <a class="btn-secondary btn-xs" href="${esc(f.url)}" download="${esc(f.name)}">Save</a>
+                    <button class="btn-danger btn-xs btn-file-delete" type="button" data-rel-path="${esc(f.rel_path)}" style="margin-left:auto;">Delete</button>
                   </div>
                 </div>
               </div>
@@ -856,76 +878,76 @@
       </div>
     `;
 
-    els.imagesDrawerBody.querySelectorAll(".shared-img-thumb-wrap").forEach((wrap) => {
+    els.filesDrawerBody.querySelectorAll(".shared-img-thumb-wrap").forEach((wrap) => {
       wrap.addEventListener("click", () => {
         if (wrap.dataset.imgUrl) openLightbox(wrap.dataset.imgUrl, wrap.dataset.imgCaption || "");
       });
     });
 
-    els.imagesDrawerBody.querySelectorAll(".btn-img-copy-link").forEach((btn) => {
+    els.filesDrawerBody.querySelectorAll(".btn-file-copy-link").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const url = btn.dataset.fullUrl || "";
         const copied = await copyTextToClipboard(url);
-        state.imagesStatusText = copied ? `Copied link: ${url}` : `Direct link: ${url}`;
-        state.imagesStatusKind = "ok";
-        updateImagesStatusLine();
+        state.filesStatusText = copied ? `Copied link: ${url}` : `Direct link: ${url}`;
+        state.filesStatusKind = "ok";
+        updateFilesStatusLine();
       });
     });
 
-    els.imagesDrawerBody.querySelectorAll(".btn-img-delete").forEach((btn) => {
+    els.filesDrawerBody.querySelectorAll(".btn-file-delete").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const relPath = btn.dataset.relPath || "";
         if (!relPath) return;
         btn.disabled = true;
         try {
-          const res = await fetch("/api/images/delete", {
+          const res = await fetch("/api/files/delete", {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
             body: JSON.stringify({ rel_path: relPath }),
           });
           const resp = await res.json();
           if (!res.ok) {
-            state.imagesStatusText = resp.error || `Delete failed (${res.status})`;
-            state.imagesStatusKind = "err";
+            state.filesStatusText = resp.error || `Delete failed (${res.status})`;
+            state.filesStatusKind = "err";
           } else {
-            state.imagesData = resp;
-            state.imagesStatusText = `Deleted ${relPath}`;
-            state.imagesStatusKind = "ok";
+            state.filesData = resp;
+            state.filesStatusText = `Deleted ${relPath}`;
+            state.filesStatusKind = "ok";
           }
-          renderSharedImagesDrawer();
+          renderSharedFilesDrawer();
         } catch (err) {
-          state.imagesStatusText = `Delete failed: ${err}`;
-          state.imagesStatusKind = "err";
-          updateImagesStatusLine();
+          state.filesStatusText = `Delete failed: ${err}`;
+          state.filesStatusKind = "err";
+          updateFilesStatusLine();
         }
       });
     });
 
-    updateImagesStatusLine();
+    updateFilesStatusLine();
   }
 
-  async function fetchSharedImages() {
+  async function fetchSharedFiles() {
     try {
-      const res = await fetch("/api/images", { cache: "no-store" });
+      const res = await fetch("/api/files", { cache: "no-store" });
       if (!res.ok) return;
-      state.imagesData = await res.json();
-      renderSharedImagesDrawer();
+      state.filesData = await res.json();
+      renderSharedFilesDrawer();
     } catch {
       // ignore transient fetch errors
     }
   }
 
-  function setImagesDrawerOpen(open) {
-    state.imagesOpen = Boolean(open);
-    if (!els.imagesDrawer) return;
-    els.imagesDrawer.classList.toggle("collapsed", !state.imagesOpen);
-    if (state.imagesOpen) {
+  function setFilesDrawerOpen(open) {
+    state.filesOpen = Boolean(open);
+    if (!els.filesDrawer) return;
+    els.filesDrawer.classList.toggle("collapsed", !state.filesOpen);
+    if (state.filesOpen) {
       if (state.pmChatOpen) setPmChatOpen(false);
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
-      state.imagesStatusText = "";
-      state.imagesStatusKind = "";
-      renderSharedImagesDrawer();
-      fetchSharedImages();
+      state.filesStatusText = "";
+      state.filesStatusKind = "";
+      renderSharedFilesDrawer();
+      fetchSharedFiles();
     }
   }
 
@@ -1088,9 +1110,10 @@
     const version = (d && d.project && d.project.version) || state.version || "";
     const activePr = (state.githubPrs || []).find((p) => p.version === version) || null;
     const sel = roleKey ? resolveRoleSelection(activePr, roleKey) : { provider: "", model: "", thinking: "" };
-    const actionVerb = action === "stop" ? "Stopping" : action === "resume" ? "Resuming" : "Starting";
+    const actionVerb =
+      action === "stop" ? "Stopping" : action === "reset" ? "Resetting" : action === "resume" ? "Resuming" : "Starting";
 
-    state.prFeedback = `${actionVerb} ${stageId}${action !== "stop" && sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : ""}...`;
+    state.prFeedback = `${actionVerb} ${stageId}${action !== "stop" && action !== "reset" && sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : ""}...`;
     state.prFeedbackType = "";
     renderPrLaunchBar();
 
@@ -1122,7 +1145,9 @@
         state.prFeedback =
           action === "stop"
             ? `Stopped ${stageId} — you can now change its model and click Resume.`
-            : `${action === "resume" ? "Resumed" : "Started"} ${stageId} (PID ${data.pid || "?"}) with ${sel.provider}/${sel.model} (${sel.thinking}).`;
+            : action === "reset"
+              ? `Reset ${stageId} back to its pre-run state.`
+              : `${action === "resume" ? "Resumed" : "Started"} ${stageId} (PID ${data.pid || "?"}) with ${sel.provider}/${sel.model} (${sel.thinking}).`;
         state.prFeedbackType = "ok";
       }
       await fetchGithubPrs(false);
@@ -1259,6 +1284,7 @@
         <button class="btn-stage btn-stage-start" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="start" ${isRunning ? "disabled" : ""} title="Start fresh with the selected model">Start</button>
         <button class="btn-stage btn-stage-stop" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="stop" ${!isRunning ? "disabled" : ""} title="Stop running stage (preserves worktree so you can switch models & Resume)">Stop</button>
         <button class="btn-stage btn-stage-resume" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="resume" ${isRunning ? "disabled" : ""} title="Resume stage from existing worktree using the selected model">Resume</button>
+        <button class="btn-stage btn-stage-reset" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="reset" title="Reset stage back to before it ever ran (stops if active, clears logs/state & removes its isolated worktree)">Reset</button>
       </div>
     `;
   }
@@ -2977,32 +3003,32 @@
       fetchPmChat();
     });
   }
-  if (els.btnSharedImages) {
-    els.btnSharedImages.addEventListener("click", () => setImagesDrawerOpen(!state.imagesOpen));
+  if (els.btnSharedFiles) {
+    els.btnSharedFiles.addEventListener("click", () => setFilesDrawerOpen(!state.filesOpen));
   }
-  if (els.btnImagesClose) {
-    els.btnImagesClose.addEventListener("click", () => setImagesDrawerOpen(false));
+  if (els.btnFilesClose) {
+    els.btnFilesClose.addEventListener("click", () => setFilesDrawerOpen(false));
   }
-  if (els.btnImagesRefresh) {
-    els.btnImagesRefresh.addEventListener("click", () => {
-      state.imagesStatusText = "";
-      state.imagesStatusKind = "";
-      fetchSharedImages();
+  if (els.btnFilesRefresh) {
+    els.btnFilesRefresh.addEventListener("click", () => {
+      state.filesStatusText = "";
+      state.filesStatusKind = "";
+      fetchSharedFiles();
     });
   }
-  if (els.btnImagesCopyDir) {
-    els.btnImagesCopyDir.addEventListener("click", async () => {
-      const dir = (state.imagesData && state.imagesData.dir) || "~/agent-images";
+  if (els.btnFilesCopyDir) {
+    els.btnFilesCopyDir.addEventListener("click", async () => {
+      const dir = (state.filesData && state.filesData.dir) || "~/agent-files";
       const copied = await copyTextToClipboard(dir);
-      state.imagesStatusText = copied ? `Copied path: ${dir}` : `Save folder: ${dir}`;
-      state.imagesStatusKind = "ok";
-      updateImagesStatusLine();
+      state.filesStatusText = copied ? `Copied path: ${dir}` : `Save folder: ${dir}`;
+      state.filesStatusKind = "ok";
+      updateFilesStatusLine();
     });
   }
-  if (els.imagesSearchInput) {
-    els.imagesSearchInput.addEventListener("input", () => {
-      state.imagesFilter = els.imagesSearchInput.value || "";
-      renderSharedImagesDrawer();
+  if (els.filesSearchInput) {
+    els.filesSearchInput.addEventListener("input", () => {
+      state.filesFilter = els.filesSearchInput.value || "";
+      renderSharedFilesDrawer();
     });
   }
 
@@ -3022,8 +3048,8 @@
     if (ev.key === "Escape" && state.defaultsOpen) {
       setDefaultsDrawerOpen(false);
     }
-    if (ev.key === "Escape" && state.imagesOpen) {
-      setImagesDrawerOpen(false);
+    if (ev.key === "Escape" && state.filesOpen) {
+      setFilesDrawerOpen(false);
     }
   });
 

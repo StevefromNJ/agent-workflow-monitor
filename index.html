@@ -44,7 +44,7 @@
           <input type="checkbox" id="auto-refresh" checked />
           <span>Live (3s)</span>
         </label>
-        <button id="btn-shared-images" class="btn-secondary" type="button" title="Browse and share AI-generated images saved in ~/agent-images">🖼 Images</button>
+        <button id="btn-shared-files" class="btn-secondary" type="button" title="Browse and share AI-generated files (images, PDFs, docs, etc.) saved in ~/agent-files">📁 Files</button>
         <button id="btn-default-models" class="btn-secondary" type="button" title="Configure and persist default models for all roles (individual pipeline cards act as per-run overrides)">⚙ Default Models</button>
         <button id="btn-check-prs" class="btn-secondary" title="Check GitHub for open vX.Y.Z-spec pull requests">Check PRs</button>
         <button id="btn-refresh" class="btn-secondary">Refresh</button>
@@ -258,31 +258,31 @@
       </div>
     </aside>
 
-    <!-- Shared AI Images Gallery Drawer (drop images into ~/agent-images -> accessible via /images/<path>) -->
-    <aside class="images-drawer collapsed" id="images-drawer" aria-label="Shared Images">
+    <!-- Shared AI Files Drawer (drop files into ~/agent-files -> accessible via /files/<path>) -->
+    <aside class="images-drawer collapsed" id="files-drawer" aria-label="Shared Files">
       <div class="images-header">
         <div>
-          <div class="images-title">🖼 Shared Images</div>
-          <div class="images-sub" id="images-drawer-sub">Save any AI image to the folder below to view &amp; share from anywhere</div>
+          <div class="images-title">📁 Shared Files</div>
+          <div class="images-sub" id="files-drawer-sub">Save any AI file (images, PDFs, docs, etc.) to view &amp; share from anywhere</div>
         </div>
         <div class="images-header-actions">
-          <button id="btn-images-refresh" class="btn-secondary" type="button" title="Rescan image folder">Refresh</button>
-          <button id="btn-images-close" class="btn-icon" type="button" title="Close Images">&times;</button>
+          <button id="btn-files-refresh" class="btn-secondary" type="button" title="Rescan files folder">Refresh</button>
+          <button id="btn-files-close" class="btn-icon" type="button" title="Close Files">&times;</button>
         </div>
       </div>
       <div class="images-toolbar">
         <div class="images-path-row">
           <span class="images-path-label">Save path:</span>
-          <code class="images-dir-code" id="images-dir-code">~/agent-images</code>
-          <button id="btn-images-copy-dir" class="btn-secondary btn-xs" type="button" title="Copy folder path to paste into an AI prompt">Copy Path</button>
+          <code class="images-dir-code" id="files-dir-code">~/agent-files</code>
+          <button id="btn-files-copy-dir" class="btn-secondary btn-xs" type="button" title="Copy folder path to paste into an AI prompt">Copy Path</button>
         </div>
-        <input id="images-search-input" class="images-search-input" type="search" placeholder="Filter by filename or folder..." />
+        <input id="files-search-input" class="images-search-input" type="search" placeholder="Filter by filename, folder, or extension..." />
       </div>
-      <div class="images-body" id="images-drawer-body">
-        <div class="empty-state">Loading shared images...</div>
+      <div class="images-body" id="files-drawer-body">
+        <div class="empty-state">Loading shared files...</div>
       </div>
       <div class="images-footer">
-        <div class="images-status" id="images-status"></div>
+        <div class="images-status" id="files-status"></div>
       </div>
     </aside>
 

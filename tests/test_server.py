@@ -1515,7 +1515,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             (img_dir / "hero.png").write_bytes(png_bytes)
             (img_dir / "v0.2.1" / "river view.png").write_bytes(png_bytes)
             (img_dir / ".hidden.png").write_bytes(png_bytes)
-            (img_dir / "notes.txt").write_text("not an image\n", encoding="utf-8")
+            (img_dir / "notes.txt").write_text("design notes\n", encoding="utf-8")
 
             cfg = server.MonitorConfig([repo], [])
             prev_cfg = server.WorkflowHandler.config
@@ -1524,33 +1524,39 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             port = httpd.server_address[1]
             t = threading.Thread(target=httpd.serve_forever, daemon=True)
             t.start()
-            prev_env = server.os.environ.get("WORKFLOW_IMAGES_DIR")
-            server.os.environ["WORKFLOW_IMAGES_DIR"] = str(img_dir)
+            prev_env = server.os.environ.get("WORKFLOW_FILES_DIR")
+            server.os.environ["WORKFLOW_FILES_DIR"] = str(img_dir)
             try:
                 base = f"http://127.0.0.1:{port}"
-                with urllib.request.urlopen(f"{base}/api/images", timeout=5) as resp:
+                with urllib.request.urlopen(f"{base}/api/files", timeout=5) as resp:
                     listing = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(listing["count"], 2)
-                rels = {i["rel_path"] for i in listing["images"]}
-                self.assertEqual(rels, {"hero.png", "v0.2.1/river view.png"})
+                self.assertEqual(listing["count"], 3)
+                rels = {i["rel_path"] for i in listing["files"]}
+                self.assertEqual(rels, {"hero.png", "v0.2.1/river view.png", "notes.txt"})
 
                 # Direct image GET with URL-encoded space works
-                sub_item = next(i for i in listing["images"] if i["rel_path"] == "v0.2.1/river view.png")
+                sub_item = next(i for i in listing["files"] if i["rel_path"] == "v0.2.1/river view.png")
                 with urllib.request.urlopen(f"{base}{sub_item['url']}", timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertEqual(resp.headers.get("Content-Type"), "image/png")
                     self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
                     self.assertEqual(resp.read(), png_bytes)
 
-                # Traversal, hidden dotfiles, and non-image files return 404
-                for bad_path in ("/images/notes.txt", "/images/.hidden.png", "/images/..%2Fnotes.txt"):
+                # Direct non-image file GET works too
+                with urllib.request.urlopen(f"{base}/files/notes.txt", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("text/plain", resp.headers.get("Content-Type") or "")
+                    self.assertEqual(resp.read().decode("utf-8"), "design notes\n")
+
+                # Traversal and hidden dotfiles return 404
+                for bad_path in ("/files/.hidden.png", "/files/..%2Fnotes.txt", "/images/.hidden.png"):
                     with self.assertRaises(urllib.error.HTTPError) as ctx:
                         urllib.request.urlopen(f"{base}{bad_path}", timeout=3)
                     self.assertEqual(ctx.exception.code, 404)
 
                 # Delete requires CSRF
                 bad_del = urllib.request.Request(
-                    f"{base}/api/images/delete",
+                    f"{base}/api/files/delete",
                     data=json.dumps({"rel_path": "hero.png"}).encode("utf-8"),
                     headers={"Content-Type": "application/json", "Origin": base},
                     method="POST",
@@ -1561,7 +1567,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
 
                 # Delete with valid CSRF succeeds and removes file
                 ok_del = urllib.request.Request(
-                    f"{base}/api/images/delete",
+                    f"{base}/api/files/delete",
                     data=json.dumps({"rel_path": "hero.png"}).encode("utf-8"),
                     headers={"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": server.CSRF_TOKEN},
                     method="POST",
@@ -1569,13 +1575,13 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 with urllib.request.urlopen(ok_del, timeout=5) as resp:
                     del_data = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(del_data["ok"])
-                self.assertEqual(del_data["count"], 1)
+                self.assertEqual(del_data["count"], 2)
                 self.assertFalse((img_dir / "hero.png").exists())
             finally:
                 if prev_env is None:
-                    server.os.environ.pop("WORKFLOW_IMAGES_DIR", None)
+                    server.os.environ.pop("WORKFLOW_FILES_DIR", None)
                 else:
-                    server.os.environ["WORKFLOW_IMAGES_DIR"] = prev_env
+                    server.os.environ["WORKFLOW_FILES_DIR"] = prev_env
                 httpd.shutdown()
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
@@ -1645,6 +1651,91 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             by_id = {n["id"]: n for n in st["nodes"]}
             self.assertNotEqual(by_id["ORCHESTRATOR"]["status"], "running")
             self.assertNotEqual(by_id["ARCH-001"]["status"], "running")
+
+    def test_stage_reset_reverts_stage_and_ticket_to_pre_run_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "reset-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.9.4"
+            active = orch / "active"
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# stub without stage-reset\n", encoding="utf-8")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v0.9.4.md").write_text("# Spec\n", encoding="utf-8")
+            (repo / "docs" / "specs" / "v0.9.4-technical-spec.md").write_text(
+                "# Tech\n\n## Implementation Tickets\n"
+                "| Ticket ID | Title | Owner | Owns | Shared edits | Depends On | Verification |\n"
+                "| --- | --- | --- | --- | --- | --- | --- |\n"
+                "| ARCH-001 | Core | Implementer | `a.py` | — | — | `pytest` |\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            wt_arch = root / "twom-ARCH-001"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "v0.9.4-impl-ARCH-001", str(wt_arch)], check=True)
+
+            (ver / "prompts").mkdir(parents=True)
+            (ver / "briefs").mkdir(parents=True)
+            active.mkdir(parents=True)
+            (ver / "ARCH-001-20261213-180000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: ARCH-001\n===================================\n=== ORCHESTRATOR CHILD EXIT code=1 utc=2026-12-13T18:01:00Z ===\n",
+                encoding="utf-8",
+            )
+            (ver / "prompts" / "ARCH-001-1.prompt.txt").write_text("prompt", encoding="utf-8")
+            (ver / "briefs" / "ARCH-001.md").write_text("brief", encoding="utf-8")
+            (active / "ARCH-001.exit.json").write_text('{"exit_code": 1}', encoding="utf-8")
+
+            (ver / "ORCHESTRATOR-20261213-180000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: ORCHESTRATOR\n===================================\n=== ORCHESTRATOR CHILD EXIT code=1 utc=2026-12-13T18:01:00Z ===\n",
+                encoding="utf-8",
+            )
+            (active / "ORCHESTRATOR.exit.json").write_text('{"exit_code": 1}', encoding="utf-8")
+            (ver / "pipeline-state.json").write_text(
+                json.dumps(
+                    {
+                        "version": "v0.9.4",
+                        "status": "failed",
+                        "error": "orch failed",
+                        "stages": {
+                            "PRODUCT-MANAGER": {"status": "completed"},
+                            "SOFTWARE-ARCHITECT": {"status": "completed"},
+                            "ORCHESTRATOR": {"status": "failed", "exit_code": 1, "log_file": "x"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Reset ARCH-001 -> removes log, prompt, brief, exit marker, worktree, and branch
+            code1, resp1 = server.run_stage_action(repo, orch, "v0.9.4", "ARCH-001", "reset")
+            self.assertEqual(code1, 200)
+            self.assertTrue(resp1["reset"])
+            self.assertFalse(wt_arch.exists())
+            self.assertFalse((ver / "ARCH-001-20261213-180000.log").exists())
+            self.assertFalse((active / "ARCH-001.exit.json").exists())
+
+            # Reset ORCHESTRATOR -> reverts ORCHESTRATOR to ready/pending while preserving PM & SA completed
+            code2, resp2 = server.run_stage_action(repo, orch, "v0.9.4", "ORCHESTRATOR", "reset")
+            self.assertEqual(code2, 200)
+            self.assertTrue(resp2["reset"])
+            self.assertFalse((ver / "ORCHESTRATOR-20261213-180000.log").exists())
+            pstate = json.loads((ver / "pipeline-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(pstate["stages"]["PRODUCT-MANAGER"]["status"], "completed")
+            self.assertEqual(pstate["stages"]["SOFTWARE-ARCHITECT"]["status"], "completed")
+            self.assertEqual(pstate["stages"]["ORCHESTRATOR"]["status"], "pending")
+
+            server._CACHE.clear()
+            st = server.collect_state(repo, orch, "v0.9.4")
+            by_id = {n["id"]: n for n in st["nodes"]}
+            self.assertEqual(by_id["ARCH-001"]["status"], "ready")
+            self.assertEqual(by_id["ARCH-001"]["runs"], [])
+            self.assertEqual(by_id["ORCHESTRATOR"]["status"], "ready")
+            self.assertEqual(by_id["ORCHESTRATOR"]["runs"], [])
 
 
 if __name__ == "__main__":

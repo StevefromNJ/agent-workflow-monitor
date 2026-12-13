@@ -371,21 +371,27 @@ function createMockRuntime(customStateOverrides = {}) {
   };
 
   let automationEnabled = false;
-  let sharedImages = [
+  let sharedFiles = [
     {
       name: "harbor-concept.png",
       rel_path: "v0.2.1/harbor-concept.png",
       folder: "v0.2.1",
-      url: "/images/v0.2.1/harbor-concept.png",
+      ext: "png",
+      kind: "image",
+      is_image: true,
+      url: "/files/v0.2.1/harbor-concept.png",
       size_bytes: 245760,
       mtime: 1797184000,
       mtime_utc: "2026-12-13T18:15:00Z",
     },
     {
-      name: "lantern-study.png",
-      rel_path: "lantern-study.png",
+      name: "look-lock.pdf",
+      rel_path: "look-lock.pdf",
       folder: "",
-      url: "/images/lantern-study.png",
+      ext: "pdf",
+      kind: "pdf",
+      is_image: false,
+      url: "/files/look-lock.pdf",
       size_bytes: 102400,
       mtime: 1797183000,
       mtime_utc: "2026-12-13T18:00:00Z",
@@ -643,19 +649,19 @@ function createMockRuntime(customStateOverrides = {}) {
         }),
       };
     }
-    if (url === "/api/images" && method === "GET") {
+    if ((url === "/api/files" || url === "/api/images") && method === "GET") {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ dir: "/home/andylam/agent-images", count: sharedImages.length, images: sharedImages }),
+        json: async () => ({ dir: "/home/andylam/agent-files", count: sharedFiles.length, files: sharedFiles }),
       };
     }
-    if (url === "/api/images/delete" && method === "POST") {
-      sharedImages = sharedImages.filter((i) => i.rel_path !== body.rel_path);
+    if ((url === "/api/files/delete" || url === "/api/images/delete") && method === "POST") {
+      sharedFiles = sharedFiles.filter((i) => i.rel_path !== body.rel_path);
       return {
         ok: true,
         status: 200,
-        json: async () => ({ ok: true, dir: "/home/andylam/agent-images", count: sharedImages.length, images: sharedImages }),
+        json: async () => ({ ok: true, dir: "/home/andylam/agent-files", count: sharedFiles.length, files: sharedFiles }),
       };
     }
     if (url === "/api/defaults/models" && method === "POST") {
@@ -1352,49 +1358,69 @@ test("Primary stages (PM, Software Architect, Orchestrator) render Auto-start to
   );
 });
 
-test("Shared Images drawer opens, filters images, opens lightbox, copies direct link, and deletes", async () => {
+test("Shared Files drawer opens, filters files, opens image lightbox, copies direct link, and deletes", async () => {
   const { doc, apiCalls, flush } = createMockRuntime();
   await flush();
 
-  const drawer = doc.getElementById("images-drawer");
-  assert.ok(drawer.classList.contains("collapsed"), "Images drawer should start collapsed");
+  const drawer = doc.getElementById("files-drawer");
+  assert.ok(drawer.classList.contains("collapsed"), "Files drawer should start collapsed");
 
-  // Open Images drawer from topbar
-  doc.getElementById("btn-shared-images").click();
+  // Open Files drawer from topbar
+  doc.getElementById("btn-shared-files").click();
   await flush();
-  assert.ok(!drawer.classList.contains("collapsed"), "Images drawer should open on click");
-  assert.equal(doc.getElementById("images-dir-code").textContent, "/home/andylam/agent-images");
+  assert.ok(!drawer.classList.contains("collapsed"), "Files drawer should open on click");
+  assert.equal(doc.getElementById("files-dir-code").textContent, "/home/andylam/agent-files");
 
-  const body = doc.getElementById("images-drawer-body");
+  const body = doc.getElementById("files-drawer-body");
   assert.equal(body.querySelectorAll(".shared-img-card").length, 2);
+  assert.ok(body.querySelector(".shared-file-tile"), "Non-image PDF should render file preview tile");
 
-  // Filter by filename
-  const search = doc.getElementById("images-search-input");
-  search.value = "harbor";
+  // Filter by filename / extension
+  const search = doc.getElementById("files-search-input");
+  search.value = "pdf";
   search.dispatchEvent({ type: "input" });
   assert.equal(body.querySelectorAll(".shared-img-card").length, 1);
   search.value = "";
   search.dispatchEvent({ type: "input" });
   assert.equal(body.querySelectorAll(".shared-img-card").length, 2);
 
-  // Clicking thumbnail opens lightbox with direct /images/ URL
+  // Clicking image thumbnail opens lightbox with direct /files/ URL
   body.querySelector(".shared-img-thumb-wrap").click();
   assert.equal(doc.getElementById("img-lightbox").style.display, "flex");
-  assert.equal(doc.getElementById("lightbox-img").src, "/images/v0.2.1/harbor-concept.png");
+  assert.equal(doc.getElementById("lightbox-img").src, "/files/v0.2.1/harbor-concept.png");
 
   // Clicking Copy Link updates status with direct link
-  body.querySelector(".btn-img-copy-link").click();
+  body.querySelector(".btn-file-copy-link").click();
   await flush();
-  assert.match(doc.getElementById("images-status").textContent, /\/images\/v0\.2\.1\/harbor-concept\.png/);
+  assert.match(doc.getElementById("files-status").textContent, /\/files\/v0\.2\.1\/harbor-concept\.png/);
 
-  // Clicking Delete calls POST /api/images/delete and removes the card
-  body.querySelector('.btn-img-delete[data-rel-path="lantern-study.png"]').click();
+  // Clicking Delete calls POST /api/files/delete and removes the card
+  body.querySelector('.btn-file-delete[data-rel-path="look-lock.pdf"]').click();
   await flush();
-  const delCall = apiCalls.find((c) => c.url === "/api/images/delete" && c.method === "POST");
-  assert.ok(delCall && delCall.body.rel_path === "lantern-study.png");
+  const delCall = apiCalls.find((c) => c.url === "/api/files/delete" && c.method === "POST");
+  assert.ok(delCall && delCall.body.rel_path === "look-lock.pdf");
   assert.equal(body.querySelectorAll(".shared-img-card").length, 1);
 
   // Close drawer
-  doc.getElementById("btn-images-close").click();
+  doc.getElementById("btn-files-close").click();
   assert.ok(drawer.classList.contains("collapsed"));
+});
+
+test("All stages render a Reset button that posts action=reset to /api/stage/action", async () => {
+  const { doc, apiCalls, flush } = createMockRuntime();
+  await flush();
+
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  const dag = doc.getElementById("dag-columns");
+  for (const sid of ["PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "ARCH-001"]) {
+    const resetBtn = dag.querySelector(`.btn-stage-reset[data-stage-id="${sid}"]`);
+    assert.ok(resetBtn, `Expected Reset button on ${sid}`);
+    assert.equal(resetBtn.dataset.action, "reset");
+  }
+
+  // Click Reset on ARCH-001 -> posts /api/stage/action with action="reset"
+  dag.querySelector('.btn-stage-reset[data-stage-id="ARCH-001"]').click();
+  await flush();
+  const resetPost = apiCalls.find((c) => c.url === "/api/stage/action" && c.body?.stage_id === "ARCH-001" && c.body?.action === "reset");
+  assert.ok(resetPost, "Expected POST /api/stage/action with action=reset for ARCH-001");
 });
