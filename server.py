@@ -758,8 +758,130 @@ def parse_spec_model_overrides(spec_text: str) -> dict[str, dict[str, str]]:
     return overrides
 
 
-def get_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
-    """Resolve role defaults from project toolkit / .pi/profiles/*.json with safe fallbacks."""
+def default_models_config_path() -> Path:
+    """Path where user-configured Default Models are persisted across restarts."""
+    explicit = os.environ.get("WORKFLOW_DEFAULT_MODELS_FILE", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "agent-workflow-monitor" / "default-models.json"
+
+
+def load_user_default_models() -> dict[str, dict[str, str]]:
+    """Load persisted user default model selections (provider/model/thinking per role)."""
+    path = default_models_config_path()
+    data = safe_read_json(path)
+    if not isinstance(data, dict):
+        return {}
+    raw_roles = data.get("roles", data)
+    if not isinstance(raw_roles, dict):
+        return {}
+    result: dict[str, dict[str, str]] = {}
+    for k, v in raw_roles.items():
+        if not isinstance(v, dict):
+            continue
+        rk = PIPELINE_ROLE_ALIASES.get(str(k).strip().lower())
+        if not rk:
+            continue
+        entry: dict[str, str] = {}
+        prov = str(v.get("provider") or "").strip()
+        mod = str(v.get("model") or "").strip()
+        think = str(v.get("thinking") or "").strip().lower()
+        if prov:
+            entry["provider"] = prov
+        if mod:
+            entry["model"] = mod
+        if think and think in VALID_THINKING_LEVELS:
+            entry["thinking"] = think
+        if entry:
+            result[rk] = entry
+    return result
+
+
+def save_user_default_models(
+    roles_updates: dict[str, Any] | None = None,
+    *,
+    reset: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Persist or reset user Default Models in ~/.config/agent-workflow-monitor/default-models.json."""
+    path = default_models_config_path()
+    if reset:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to reset defaults: {exc}"}
+        with _CACHE_LOCK:
+            _CACHE.clear()
+        return HTTPStatus.OK, {
+            "ok": True,
+            "reset": True,
+            "path": str(path),
+            "saved_defaults": {},
+            "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+
+    if not isinstance(roles_updates, dict):
+        return HTTPStatus.BAD_REQUEST, {"error": "Expected 'roles' object mapping role keys to {provider, model, thinking}."}
+
+    existing = load_user_default_models()
+    merged: dict[str, dict[str, str]] = {rk: dict(cfg) for rk, cfg in existing.items()}
+
+    for raw_role, cfg in roles_updates.items():
+        rk = PIPELINE_ROLE_ALIASES.get(str(raw_role).strip().lower())
+        if not rk:
+            continue
+        if cfg is None:
+            merged.pop(rk, None)
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        cur = dict(merged.get(rk) or FALLBACK_ROLE_DEFAULTS.get(rk) or {})
+        prov = str(cfg.get("provider") or "").strip()
+        mod = str(cfg.get("model") or "").strip()
+        think = str(cfg.get("thinking") or "").strip().lower()
+        if prov:
+            cur["provider"] = prov
+        if mod:
+            cur["model"] = mod
+        if think:
+            if think not in VALID_THINKING_LEVELS:
+                return HTTPStatus.BAD_REQUEST, {"error": f"Invalid thinking level '{think}' for {rk}."}
+            cur["thinking"] = think
+        if cur.get("provider") and cur.get("model") and cur.get("thinking"):
+            merged[rk] = {
+                "provider": cur["provider"],
+                "model": cur["model"],
+                "thinking": cur["thinking"],
+            }
+
+    updated_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    payload = {
+        "updated_utc": updated_utc,
+        "roles": merged,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to write default models: {exc}"}
+
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+    return HTTPStatus.OK, {
+        "ok": True,
+        "reset": False,
+        "path": str(path),
+        "saved_defaults": merged,
+        "updated_utc": updated_utc,
+    }
+
+
+def get_builtin_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
+    """Resolve built-in repo/toolkit role defaults before applying saved user defaults."""
     defaults = {k: dict(v) for k, v in FALLBACK_ROLE_DEFAULTS.items()}
     mods = load_orchestrator_modules(project_dir)
     if mods and hasattr(mods["common"], "ROLE_ROUTES"):
@@ -783,6 +905,17 @@ def get_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
                     defaults[rk]["model"] = str(data["defaultModel"])
                 if data.get("defaultThinkingLevel"):
                     defaults[rk]["thinking"] = str(data["defaultThinkingLevel"])
+    return defaults
+
+
+def get_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
+    """Resolve effective role defaults (saved user defaults > repo/.pi/profiles > fallbacks)."""
+    defaults = get_builtin_role_defaults(project_dir)
+    user_saved = load_user_default_models()
+    for rk, cfg in user_saved.items():
+        base = dict(defaults.get(rk) or FALLBACK_ROLE_DEFAULTS.get(rk) or {})
+        base.update(cfg)
+        defaults[rk] = base
     return defaults
 
 
@@ -1144,10 +1277,12 @@ def list_available_models(project_dir: Path) -> dict[str, Any]:
         with _MODELS_CACHE_LOCK:
             _MODELS_CACHE = (now, catalog)
 
+    builtin_defaults = get_builtin_role_defaults(project_dir)
+    saved_defaults = load_user_default_models()
     defaults = get_role_defaults(project_dir)
     # Ensure every default provider/model appears in the catalog even if pi CLI wasn't found
     providers_merged: dict[str, list[str]] = {k: list(v) for k, v in catalog["providers"].items()}
-    for cfg in defaults.values():
+    for cfg in list(defaults.values()) + list(builtin_defaults.values()):
         p, m = cfg["provider"], cfg["model"]
         providers_merged.setdefault(p, [])
         if m not in providers_merged[p]:
@@ -1158,6 +1293,9 @@ def list_available_models(project_dir: Path) -> dict[str, Any]:
         "models": catalog["models"],
         "thinking_levels": list(VALID_THINKING_LEVELS),
         "defaults": defaults,
+        "builtin_defaults": builtin_defaults,
+        "saved_defaults": saved_defaults,
+        "defaults_path": str(default_models_config_path()),
     }
 
 
@@ -1826,6 +1964,9 @@ def _pm_chat_defaults(project_dir: Path | None) -> dict[str, str]:
                 defaults["model"] = str(data["defaultModel"])
             if data.get("defaultThinkingLevel"):
                 defaults["thinking"] = str(data["defaultThinkingLevel"])
+    saved_pm = load_user_default_models().get("product-manager")
+    if isinstance(saved_pm, dict):
+        defaults.update(saved_pm)
     return defaults
 
 
@@ -4768,7 +4909,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(data)
             return
 
-        if path == "/api/models":
+        if path == "/api/models" or path == "/api/defaults/models":
             proj, _ = self.config.resolve_project(project_id)
             p_dir = Path(proj["path"]) if proj.get("path") else Path.home()
             self.send_json(list_available_models(p_dir))
@@ -4864,6 +5005,35 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             enabled = bool(body.get("enabled"))
             snap = set_automation_enabled(self.config, enabled)
             self.send_json(snap)
+            return
+
+        if path == "/api/defaults/models":
+            project_id = body.get("project")
+            proj, _ = self.config.resolve_project(str(project_id) if project_id else None)
+            p_dir = Path(proj["path"]) if proj.get("path") else Path.home()
+            reset_flag = bool(body.get("reset"))
+            roles_updates = body.get("roles")
+            if not reset_flag and not isinstance(roles_updates, dict) and body.get("role"):
+                roles_updates = {
+                    str(body["role"]): {
+                        "provider": body.get("provider"),
+                        "model": body.get("model"),
+                        "thinking": body.get("thinking"),
+                    }
+                }
+            status_code, resp = save_user_default_models(roles_updates, reset=reset_flag)
+            if status_code == HTTPStatus.OK:
+                catalog = list_available_models(p_dir)
+                resp.update(
+                    {
+                        "defaults": catalog["defaults"],
+                        "builtin_defaults": catalog["builtin_defaults"],
+                        "saved_defaults": catalog["saved_defaults"],
+                        "defaults_path": catalog["defaults_path"],
+                        "providers": catalog["providers"],
+                    }
+                )
+            self.send_json(resp, status=status_code)
             return
 
         project_id = body.get("project")

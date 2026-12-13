@@ -618,6 +618,28 @@ function createMockRuntime(customStateOverrides = {}) {
         }),
       };
     }
+    if (url === "/api/defaults/models" && method === "POST") {
+      if (body.reset) {
+        modelCatalog.saved_defaults = {};
+        modelCatalog.defaults = JSON.parse(JSON.stringify(modelCatalog.builtin_defaults || modelCatalog.defaults));
+      } else if (body.roles) {
+        modelCatalog.saved_defaults = { ...(modelCatalog.saved_defaults || {}), ...body.roles };
+        modelCatalog.defaults = { ...modelCatalog.defaults, ...body.roles };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          reset: Boolean(body.reset),
+          defaults: modelCatalog.defaults,
+          builtin_defaults: modelCatalog.builtin_defaults || modelCatalog.defaults,
+          saved_defaults: modelCatalog.saved_defaults || {},
+          defaults_path: "~/.config/agent-workflow-monitor/default-models.json",
+          providers: modelCatalog.providers,
+        }),
+      };
+    }
     if (url === "/api/pipeline/overrides" && method === "POST") {
       savedOverrides.roles[body.role] = { provider: body.provider, model: body.model, thinking: body.thinking };
       savedOverrides.sources[body.role] = "custom";
@@ -1182,4 +1204,56 @@ test("Product Manager independent cold review keeps model picker without Start/S
   assert.ok(pmStartPost, "Expected POST /api/stage/action for PRODUCT-MANAGER");
   assert.equal(pmStartPost.body.action, "start");
   assert.equal(pmStartPost.body.role, "product-manager");
+});
+
+test("Default Models drawer opens, updates provider/model options, persists defaults, and resets cleanly", async () => {
+  const { doc, apiCalls, flush } = createMockRuntime();
+  await flush();
+
+  const drawer = doc.getElementById("defaults-drawer");
+  assert.ok(drawer.classList.contains("collapsed"), "Default Models drawer should start collapsed");
+
+  // Open drawer from topbar button
+  doc.getElementById("btn-default-models").click();
+  await flush();
+  assert.ok(!drawer.classList.contains("collapsed"), "Default Models drawer should open on button click");
+
+  const body = doc.getElementById("defaults-drawer-body");
+  assert.equal(body.querySelectorAll(".defaults-role-row").length, 11, "Expected all 11 pipeline roles in Default Models drawer");
+
+  // Switch pm-cold-review default provider to openai-codex and verify model select updates
+  const pmColdRow = body.querySelector('.defaults-role-row[data-default-role="pm-cold-review"]');
+  assert.ok(pmColdRow);
+  const provSel = pmColdRow.querySelector(".def-sel-provider");
+  provSel.value = "openai-codex";
+  provSel.dispatchEvent({ type: "change" });
+  await flush();
+
+  const updatedRow = body.querySelector('.defaults-role-row[data-default-role="pm-cold-review"]');
+  assert.equal(updatedRow.querySelector(".def-sel-provider").value, "openai-codex");
+  assert.equal(updatedRow.querySelector(".def-sel-model").value, "gpt-6.3-astra");
+
+  // Save Defaults -> POST /api/defaults/models
+  doc.getElementById("btn-defaults-save").click();
+  await flush();
+  const saveCall = apiCalls.find((c) => c.url === "/api/defaults/models" && c.method === "POST" && !c.body?.reset);
+  assert.ok(saveCall, "Expected POST /api/defaults/models on Save Defaults");
+  assert.deepEqual(saveCall.body.roles["pm-cold-review"], {
+    provider: "openai-codex",
+    model: "gpt-6.3-astra",
+    thinking: "high",
+  });
+  assert.match(doc.getElementById("defaults-status").textContent, /Saved!/);
+  assert.match(body.querySelector('.defaults-role-row[data-default-role="pm-cold-review"]').innerHTML, /Saved Default/);
+
+  // Reset to Built-in -> POST /api/defaults/models with reset=true
+  doc.getElementById("btn-defaults-reset").click();
+  await flush();
+  const resetCall = apiCalls.find((c) => c.url === "/api/defaults/models" && c.method === "POST" && c.body?.reset === true);
+  assert.ok(resetCall, "Expected POST /api/defaults/models with reset=true");
+  assert.match(doc.getElementById("defaults-status").textContent, /Reverted to built-in/);
+
+  // Close drawer
+  doc.getElementById("btn-defaults-close").click();
+  assert.ok(drawer.classList.contains("collapsed"));
 });

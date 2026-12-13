@@ -1264,6 +1264,92 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(pm_running["status"], "running")
             self.assertEqual(pm_running["cold_review_stage"]["status"], "running")
 
+    def test_default_models_persist_and_reset_via_http_api(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "defaults-repo"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# runner\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "docs" / "specs" / "v0.9.0.md").write_text("# Spec\n", encoding="utf-8")
+
+            defaults_file = Path(td) / "default-models.json"
+            cfg = server.MonitorConfig([repo], [])
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = cfg
+            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            prev_env = server.os.environ.get("WORKFLOW_DEFAULT_MODELS_FILE")
+            server.os.environ["WORKFLOW_DEFAULT_MODELS_FILE"] = str(defaults_file)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Missing CSRF must be rejected with 403
+                bad_req = urllib.request.Request(
+                    f"{base}/api/defaults/models",
+                    data=json.dumps({"roles": {"pm-cold-review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"}}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": base},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_403:
+                    urllib.request.urlopen(bad_req, timeout=3)
+                self.assertEqual(ctx_403.exception.code, 403)
+
+                # Save persisted defaults with valid CSRF
+                save_req = urllib.request.Request(
+                    f"{base}/api/defaults/models",
+                    data=json.dumps(
+                        {
+                            "project": repo.name,
+                            "roles": {
+                                "pm-cold-review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"},
+                                "product-manager": {"provider": "antigravity", "model": "gemini-4-hydrogen", "thinking": "high"},
+                            },
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": server.CSRF_TOKEN},
+                    method="POST",
+                )
+                with urllib.request.urlopen(save_req, timeout=5) as resp:
+                    saved = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(saved["ok"])
+                self.assertTrue(defaults_file.is_file())
+                self.assertEqual(saved["defaults"]["pm-cold-review"]["model"], "gpt-6.3-astra")
+                self.assertEqual(saved["defaults"]["pm-cold-review"]["thinking"], "medium")
+                self.assertEqual(saved["saved_defaults"]["product-manager"]["model"], "gemini-4-hydrogen")
+
+                # /api/state reflects the saved defaults as "default" (not "custom" per-run override)
+                with urllib.request.urlopen(f"{base}/api/state?project={repo.name}&version=v0.9.0", timeout=5) as resp:
+                    st = json.loads(resp.read().decode("utf-8"))
+                pm = next(n for n in st["nodes"] if n["id"] == "PRODUCT-MANAGER")
+                self.assertEqual(pm["model"], "gemini-4-hydrogen")
+                self.assertEqual(pm["model_source"], "default")
+                self.assertEqual(pm["cold_review_stage"]["model"], "gpt-6.3-astra")
+                self.assertEqual(pm["cold_review_stage"]["thinking"], "medium")
+
+                # Reset clears persisted file and reverts to built-in defaults
+                reset_req = urllib.request.Request(
+                    f"{base}/api/defaults/models",
+                    data=json.dumps({"project": repo.name, "reset": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": server.CSRF_TOKEN},
+                    method="POST",
+                )
+                with urllib.request.urlopen(reset_req, timeout=5) as resp:
+                    reset_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(reset_data["ok"])
+                self.assertTrue(reset_data["reset"])
+                self.assertFalse(defaults_file.exists())
+                self.assertEqual(reset_data["saved_defaults"], {})
+            finally:
+                if prev_env is None:
+                    server.os.environ.pop("WORKFLOW_DEFAULT_MODELS_FILE", None)
+                else:
+                    server.os.environ["WORKFLOW_DEFAULT_MODELS_FILE"] = prev_env
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+
 
 if __name__ == "__main__":
     unittest.main()

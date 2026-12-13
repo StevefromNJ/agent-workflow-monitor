@@ -42,6 +42,12 @@
     pmChatData: null,
     pmChatModel: null,
     pmChatPollTimer: null,
+    defaultsOpen: false,
+    defaultsDraft: {},
+    defaultsDirty: false,
+    defaultsBusy: false,
+    defaultsStatusText: "",
+    defaultsStatusKind: "",
     pipelineViewMode: "delegation",
     delegRailTab: "activity",
     glassHudTab: "active",
@@ -78,6 +84,14 @@
     pmSelThinking: document.getElementById("pm-sel-thinking"),
     btnPmSend: document.getElementById("btn-pm-send"),
     btnPmStop: document.getElementById("btn-pm-stop"),
+    btnDefaultModels: document.getElementById("btn-default-models"),
+    defaultsDrawer: document.getElementById("defaults-drawer"),
+    defaultsDrawerSub: document.getElementById("defaults-drawer-sub"),
+    defaultsDrawerBody: document.getElementById("defaults-drawer-body"),
+    defaultsStatus: document.getElementById("defaults-status"),
+    btnDefaultsClose: document.getElementById("btn-defaults-close"),
+    btnDefaultsReset: document.getElementById("btn-defaults-reset"),
+    btnDefaultsSave: document.getElementById("btn-defaults-save"),
     btnPmReset: document.getElementById("btn-pm-reset"),
     btnPmClose: document.getElementById("btn-pm-close"),
     imgLightbox: document.getElementById("img-lightbox"),
@@ -487,6 +501,7 @@
     if (els.pmChatDrawer) els.pmChatDrawer.classList.toggle("collapsed", !open);
     if (els.btnPmChat) els.btnPmChat.classList.toggle("active", open);
     if (open) {
+      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
       fetchPmChat();
       if (!state.pmChatPollTimer) {
         state.pmChatPollTimer = setInterval(() => {
@@ -547,8 +562,208 @@
         }
       }
       syncPmModelSelectors();
+      if (state.defaultsOpen && !state.defaultsDirty) {
+        renderDefaultModelsDrawer();
+      }
     } catch {
       // ignore transient model fetch errors
+    }
+  }
+
+  const DEFAULT_MODEL_GROUPS = [
+    {
+      title: "Pre-Execution Pipeline",
+      roles: ["product-manager", "pm-cold-review", "software-architect", "architect-cold-review", "orchestrator"],
+    },
+    {
+      title: "Execution Agents",
+      roles: ["implementer", "technical-artist", "character-artist", "designer"],
+    },
+    {
+      title: "Review Gates",
+      roles: ["art-reviewer", "code-reviewer"],
+    },
+  ];
+
+  function initDefaultsDraftFromCatalog() {
+    const defaults = (state.modelCatalog && state.modelCatalog.defaults) || {};
+    const draft = {};
+    for (const r of ALL_PIPELINE_ROLES) {
+      const cfg = defaults[r.key] || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+      draft[r.key] = {
+        provider: cfg.provider || "antigravity",
+        model: cfg.model || "gemini-4-neon",
+        thinking: cfg.thinking || "high",
+      };
+    }
+    state.defaultsDraft = draft;
+    state.defaultsDirty = false;
+  }
+
+  function updateDefaultsStatusLine() {
+    if (!els.defaultsStatus) return;
+    const pathStr = (state.modelCatalog && state.modelCatalog.defaults_path) || "~/.config/agent-workflow-monitor/default-models.json";
+    els.defaultsStatus.className = `defaults-status ${state.defaultsStatusKind || ""}`.trim();
+    if (state.defaultsStatusText) {
+      els.defaultsStatus.textContent = state.defaultsStatusText;
+    } else if (state.defaultsDirty) {
+      els.defaultsStatus.textContent = "Unsaved changes — click Save Defaults to persist.";
+    } else {
+      els.defaultsStatus.textContent = `Stored in ${pathStr}`;
+    }
+    if (els.btnDefaultsSave) els.btnDefaultsSave.disabled = state.defaultsBusy;
+    if (els.btnDefaultsReset) els.btnDefaultsReset.disabled = state.defaultsBusy;
+  }
+
+  function renderDefaultModelsDrawer() {
+    if (!els.defaultsDrawerBody) return;
+    if (!state.defaultsDirty) {
+      initDefaultsDraftFromCatalog();
+    }
+    const savedDefaults = (state.modelCatalog && state.modelCatalog.saved_defaults) || {};
+    const labelByKey = new Map(ALL_PIPELINE_ROLES.map((r) => [r.key, r.label]));
+
+    const groupsHtml = DEFAULT_MODEL_GROUPS.map((grp) => {
+      const rowsHtml = grp.roles
+        .map((rk) => {
+          const sel = state.defaultsDraft[rk] || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+          const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
+          const isSaved = Boolean(savedDefaults[rk]);
+          const badgeText = isSaved ? "Saved Default" : "Repo Default";
+          return `
+            <div class="defaults-role-row ${isSaved ? "is-saved" : ""}" data-default-role="${esc(rk)}">
+              <div class="defaults-role-head">
+                <div>
+                  <span class="defaults-role-name">${esc(labelByKey.get(rk) || rk)}</span>
+                  <span class="defaults-role-key">${esc(rk)}</span>
+                </div>
+                <span class="defaults-badge ${isSaved ? "saved" : ""}">${esc(badgeText)}</span>
+              </div>
+              <div class="defaults-select-grid">
+                <select class="pr-select def-sel-provider" data-role="${esc(rk)}" title="Default Provider">
+                  ${providerNames.map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
+                </select>
+                <select class="pr-select def-sel-model" data-role="${esc(rk)}" title="Default Model">
+                  ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
+                </select>
+                <select class="pr-select def-sel-thinking" data-role="${esc(rk)}" title="Default Thinking">
+                  ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
+                </select>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+      return `
+        <div class="defaults-group">
+          <div class="defaults-group-title">${esc(grp.title)}</div>
+          ${rowsHtml}
+        </div>
+      `;
+    }).join("");
+
+    els.defaultsDrawerBody.innerHTML = `
+      <div class="defaults-banner">
+        Changes saved here persist across restarts and become the baseline <strong>Default</strong> for every pipeline stage and CLI run. Model pickers on individual pipeline cards only create per-run overrides.
+      </div>
+      ${groupsHtml}
+    `;
+
+    els.defaultsDrawerBody.querySelectorAll(".def-sel-provider, .def-sel-model, .def-sel-thinking").forEach((selEl) => {
+      selEl.addEventListener("change", () => {
+        const rk = selEl.dataset.role;
+        const row = selEl.closest(".defaults-role-row");
+        if (!rk || !row) return;
+        const provEl = row.querySelector(".def-sel-provider");
+        const modEl = row.querySelector(".def-sel-model");
+        const thinkEl = row.querySelector(".def-sel-thinking");
+        if (!provEl || !modEl || !thinkEl) return;
+        const prov = provEl.value;
+        let mod = modEl.value;
+        const think = thinkEl.value;
+        if (selEl.classList.contains("def-sel-provider")) {
+          const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
+          if (provModels.length && !provModels.includes(mod)) {
+            mod = provModels[0];
+          }
+        }
+        state.defaultsDraft[rk] = { provider: prov, model: mod, thinking: think };
+        state.defaultsDirty = true;
+        state.defaultsStatusText = "";
+        state.defaultsStatusKind = "";
+        if (selEl.classList.contains("def-sel-provider")) {
+          renderDefaultModelsDrawer();
+        } else {
+          updateDefaultsStatusLine();
+        }
+      });
+    });
+
+    updateDefaultsStatusLine();
+  }
+
+  function setDefaultsDrawerOpen(open) {
+    state.defaultsOpen = Boolean(open);
+    if (!els.defaultsDrawer) return;
+    els.defaultsDrawer.classList.toggle("collapsed", !state.defaultsOpen);
+    if (state.defaultsOpen) {
+      if (state.pmChatOpen) setPmChatOpen(false);
+      state.defaultsDirty = false;
+      state.defaultsStatusText = "";
+      state.defaultsStatusKind = "";
+      renderDefaultModelsDrawer();
+      fetchModels();
+    }
+  }
+
+  async function saveDefaultModelsFromDrawer(reset = false) {
+    if (state.defaultsBusy) return;
+    state.defaultsBusy = true;
+    state.defaultsStatusText = reset ? "Resetting defaults..." : "Saving defaults...";
+    state.defaultsStatusKind = "";
+    updateDefaultsStatusLine();
+    try {
+      const payload = reset
+        ? { project: state.projectId, reset: true }
+        : { project: state.projectId, roles: state.defaultsDraft };
+      const res = await fetch("/api/defaults/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        state.defaultsStatusText = data.error || `Failed (${res.status})`;
+        state.defaultsStatusKind = "err";
+        return;
+      }
+      if (!state.modelCatalog) state.modelCatalog = {};
+      if (data.defaults) state.modelCatalog.defaults = data.defaults;
+      if (data.builtin_defaults) state.modelCatalog.builtin_defaults = data.builtin_defaults;
+      if (data.saved_defaults !== undefined) state.modelCatalog.saved_defaults = data.saved_defaults;
+      if (data.defaults_path) state.modelCatalog.defaults_path = data.defaults_path;
+      if (data.providers) state.modelCatalog.providers = data.providers;
+
+      state.defaultsDirty = false;
+      state.defaultsStatusText = reset
+        ? "Reverted to built-in repo defaults."
+        : "Saved! Persisted defaults now apply to all pipelines (unless overridden per run).";
+      state.defaultsStatusKind = "ok";
+      renderDefaultModelsDrawer();
+      renderPrLaunchBar(true);
+      syncPmModelSelectors();
+      if (state.data) {
+        renderDelegationView(state.data);
+        renderDAG(state.data);
+        renderInspector(state.data);
+      }
+      fetchState();
+    } catch (err) {
+      state.defaultsStatusText = String(err || "Network error");
+      state.defaultsStatusKind = "err";
+    } finally {
+      state.defaultsBusy = false;
+      updateDefaultsStatusLine();
     }
   }
 
@@ -2537,6 +2752,24 @@
       fetchPmChat();
     });
   }
+  if (els.btnDefaultModels) {
+    els.btnDefaultModels.addEventListener("click", () => setDefaultsDrawerOpen(!state.defaultsOpen));
+  }
+  if (els.btnDefaultsClose) {
+    els.btnDefaultsClose.addEventListener("click", () => setDefaultsDrawerOpen(false));
+  }
+  if (els.btnDefaultsSave) {
+    els.btnDefaultsSave.addEventListener("click", () => saveDefaultModelsFromDrawer(false));
+  }
+  if (els.btnDefaultsReset) {
+    els.btnDefaultsReset.addEventListener("click", () => saveDefaultModelsFromDrawer(true));
+  }
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.defaultsOpen) {
+      setDefaultsDrawerOpen(false);
+    }
+  });
+
   if (els.btnPmReset) {
     els.btnPmReset.addEventListener("click", async () => {
       await fetch("/api/pm-chat/reset", {

@@ -48,6 +48,7 @@
           <input type="checkbox" id="auto-refresh" checked />
           <span>Live (3s)</span>
         </label>
+        <button id="btn-default-models" class="btn-secondary" type="button" title="Configure and persist default models for all roles (individual pipeline cards act as per-run overrides)">⚙ Default Models</button>
         <button id="btn-check-prs" class="btn-secondary" title="Check GitHub for open vX.Y.Z-spec pull requests">Check PRs</button>
         <button id="btn-refresh" class="btn-secondary">Refresh</button>
       </div>
@@ -235,6 +236,27 @@
         <div class="pm-chat-composer-btns">
           <button id="btn-pm-stop" class="btn-danger" type="button" style="display:none;">Stop</button>
           <button id="btn-pm-send" class="btn-primary" type="button">Send</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Persisted Default Models Drawer (global defaults; pipeline card pickers are per-run overrides) -->
+    <aside class="defaults-drawer collapsed" id="defaults-drawer" aria-label="Default Models">
+      <div class="defaults-header">
+        <div>
+          <div class="defaults-title">⚙ Default Models</div>
+          <div class="defaults-sub" id="defaults-drawer-sub">Persisted defaults for all pipelines · stage cards override per run</div>
+        </div>
+        <button id="btn-defaults-close" class="btn-icon" type="button" title="Close Default Models">&times;</button>
+      </div>
+      <div class="defaults-body" id="defaults-drawer-body">
+        <div class="empty-state">Loading available models...</div>
+      </div>
+      <div class="defaults-footer">
+        <div class="defaults-status" id="defaults-status"></div>
+        <div class="defaults-footer-actions">
+          <button id="btn-defaults-reset" class="btn-secondary" type="button" title="Clear persisted user defaults and revert to built-in repo defaults">Reset to Built-in</button>
+          <button id="btn-defaults-save" class="btn-primary" type="button" title="Save and persist default models across restarts">Save Defaults</button>
         </div>
       </div>
     </aside>
