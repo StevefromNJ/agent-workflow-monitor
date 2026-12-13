@@ -226,12 +226,15 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             projects = server.discover_projects([repo], [])
             state = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.3.0")
             ids = [n["id"] for n in state["nodes"]]
-            self.assertEqual(ids[:4], ["PR-SPEC", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "ARCH-001"])
+            self.assertEqual(ids[:4], ["PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "ARCH-001"])
             by_id = {n["id"]: n for n in state["nodes"]}
+            self.assertEqual(by_id["PRODUCT-MANAGER"]["role_key"], "product-manager")
+            self.assertEqual([s["id"] for s in by_id["PRODUCT-MANAGER"]["substeps"]], ["pr-detect", "cold-review", "gates", "handoff"])
+            self.assertEqual(by_id["PRODUCT-MANAGER"]["cold_review_stage"]["id"], "PM-COLD-REVIEW")
             self.assertEqual(by_id["SOFTWARE-ARCHITECT"]["status"], "completed")
             self.assertEqual(by_id["ORCHESTRATOR"]["status"], "ready")
             edge_pairs = {(e["from"], e["to"]) for e in state["edges"]}
-            self.assertIn(("PR-SPEC", "SOFTWARE-ARCHITECT"), edge_pairs)
+            self.assertIn(("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT"), edge_pairs)
             self.assertIn(("SOFTWARE-ARCHITECT", "ORCHESTRATOR"), edge_pairs)
             self.assertIn(("ORCHESTRATOR", "ARCH-001"), edge_pairs)
 
@@ -688,15 +691,15 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
 
             profiles = server.list_agent_chat_profiles("hub-demo", repo, orch)
             ids = [p["id"] for p in profiles]
-            self.assertEqual(ids[0], "default")
+            for excluded in ("default", "orchestrator", "code-reviewer", "art-reviewer", "ask"):
+                self.assertNotIn(excluded, ids)
             self.assertIn("custom-helper", ids)
             ch = next(p for p in profiles if p["id"] == "custom-helper")
             self.assertEqual(ch["defaults"]["model"], "gpt-6.3-astra")
 
-            # Default assistant is available even for remote-only projects
-            st_def = server.get_agent_chat_state("remote-only", "default", None, None)
-            self.assertTrue(st_def["available"])
-            self.assertEqual(st_def["label"], "Default Assistant")
+            # Repo-scoped profiles require a local checkout
+            st_pm_remote = server.get_agent_chat_state("remote-only", "product-manager", None, None)
+            self.assertFalse(st_pm_remote["available"])
 
     def test_pipeline_model_overrides_propagate_through_http_state_and_stage_execution(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1090,17 +1093,19 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 profs = json.loads(
                     urllib.request.urlopen(f"{base}/api/agent-chat/profiles?project=hub-http-demo", timeout=3).read().decode("utf-8")
                 )
-                self.assertTrue(any(p["id"] == "default" for p in profs["profiles"]))
+                prof_ids = [p["id"] for p in profs["profiles"]]
+                for excluded in ("default", "orchestrator", "code-reviewer", "art-reviewer", "ask"):
+                    self.assertNotIn(excluded, prof_ids)
 
                 chat_st = json.loads(
-                    urllib.request.urlopen(f"{base}/api/agent-chat?project=hub-http-demo&agent=default", timeout=3).read().decode("utf-8")
+                    urllib.request.urlopen(f"{base}/api/agent-chat?project=hub-http-demo&agent=product-manager", timeout=3).read().decode("utf-8")
                 )
                 self.assertTrue(chat_st["available"])
 
                 # Empty message to /api/agent-chat/send returns 400
                 req_empty = urllib.request.Request(
                     f"{base}/api/agent-chat/send",
-                    data=json.dumps({"project": "hub-http-demo", "agent": "default", "message": "   "}).encode("utf-8"),
+                    data=json.dumps({"project": "hub-http-demo", "agent": "product-manager", "message": "   "}).encode("utf-8"),
                     headers=hdrs,
                     method="POST",
                 )
@@ -1110,8 +1115,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
 
                 # Reset & stop on agent-chat and pm-chat return 200
                 for ep, body in [
-                    ("/api/agent-chat/reset", {"project": "hub-http-demo", "agent": "default"}),
-                    ("/api/agent-chat/stop", {"project": "hub-http-demo", "agent": "default"}),
+                    ("/api/agent-chat/reset", {"project": "hub-http-demo", "agent": "product-manager"}),
+                    ("/api/agent-chat/stop", {"project": "hub-http-demo", "agent": "product-manager"}),
                     ("/api/pm-chat/reset", {"project": "hub-http-demo"}),
                     ("/api/pm-chat/stop", {"project": "hub-http-demo"}),
                 ]:

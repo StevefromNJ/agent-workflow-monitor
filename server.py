@@ -86,6 +86,11 @@ MODEL_OVERRIDE_HEADING_RE = re.compile(
 )
 VALID_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh")
 PIPELINE_ROLE_ALIASES: dict[str, str] = {
+    "product manager": "product-manager",
+    "product-manager": "product-manager",
+    "pm": "product-manager",
+    "pm cold review": "pm-cold-review",
+    "pm-cold-review": "pm-cold-review",
     "software architect": "software-architect",
     "software-architect": "software-architect",
     "architect": "software-architect",
@@ -108,6 +113,8 @@ PIPELINE_ROLE_ALIASES: dict[str, str] = {
     "code-reviewer": "code-reviewer",
 }
 FALLBACK_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
+    "product-manager": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "pm-cold-review": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "software-architect": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "architect-cold-review": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "orchestrator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
@@ -1793,24 +1800,27 @@ def extract_pm_message_media(
 
 
 AGENT_PROFILE_ORDER: tuple[str, ...] = (
-    "default",
     "product-manager",
     "software-architect",
     "designer",
-    "orchestrator",
     "implementer",
     "technical-artist",
     "character-artist",
     "art-auditor",
-    "art-reviewer",
-    "code-reviewer",
-    "ask",
 )
+
+EXCLUDED_AGENT_HUB_PROFILES: frozenset[str] = frozenset({
+    "default",
+    "orchestrator",
+    "code-reviewer",
+    "art-reviewer",
+    "ask",
+})
 
 
 def _normalize_agent_id(raw: str | None) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", (raw or "default").strip().lower()).strip("-")
-    return cleaned or "default"
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", (raw or "product-manager").strip().lower()).strip("-")
+    return cleaned or "product-manager"
 
 
 def _agent_chat_key(project_id: str, agent_id: str) -> str:
@@ -1907,17 +1917,9 @@ def list_agent_chat_profiles(
     project_dir: Path | None,
     orch_dir: Path | None,
 ) -> list[dict[str, Any]]:
-    """Discover `default` + all project and global pi-profile-switch profiles for the Agent Hub."""
+    """Discover project and global pi-profile-switch profiles for the Agent Hub (excluding filtered roles)."""
     user_def = _load_pi_user_defaults()
-    profiles_map: dict[str, dict[str, Any]] = {
-        "default": {
-            "id": "default",
-            "label": "Default Assistant",
-            "description": "General-purpose pi.dev agent with your default configuration and full tools.",
-            "source": "default",
-            "defaults": user_def,
-        }
-    }
+    profiles_map: dict[str, dict[str, Any]] = {}
 
     global_dir = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles"
     search_dirs: list[tuple[str, Path]] = [("global", global_dir)]
@@ -1929,6 +1931,8 @@ def list_agent_chat_profiles(
             continue
         for jf in sorted(pdir.glob("*.json")):
             aid = _normalize_agent_id(jf.stem)
+            if aid in EXCLUDED_AGENT_HUB_PROFILES:
+                continue
             data = safe_read_json(jf)
             if not isinstance(data, dict):
                 continue
@@ -1973,7 +1977,7 @@ def get_agent_chat_state(
         return {
             "available": False,
             "agent_id": aid,
-            "reason": "Clone this repository locally to chat with repo-scoped profiles (or select Default Assistant).",
+            "reason": "Clone this repository locally to chat with repo-scoped profiles.",
             "busy": False,
             "defaults": _agent_chat_defaults(None, aid),
             "messages": [],
@@ -2445,11 +2449,28 @@ def send_agent_chat_message(
     append_sys_prompt = ""
     if is_first_turn and aid != "default":
         instr = _load_agent_profile_instructions(project_dir if has_local else None, aid)
+        parts: list[str] = []
         if instr:
-            append_sys_prompt = (
-                f"## Role Profile Instructions ({aid})\n\n{instr}\n\n"
-                "Note: You are chatting interactively with the project owner inside Agent Workflow Monitor."
+            parts.append(f"## Role Profile Instructions ({aid})\n\n{instr}")
+        parts.append("Note: You are chatting interactively with the project owner inside Agent Workflow Monitor.")
+        if aid == "product-manager" and has_local and project_dir is not None:
+            local_ll = project_dir / "tools" / "art" / "run_look_lock.py"
+            monitor_ll = Path(__file__).resolve().parent / "tools" / "art" / "run_look_lock.py"
+            ll_script = local_ll if local_ll.is_file() else monitor_ll
+            ll_cmd = (
+                f"python3 tools/art/run_look_lock.py --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
+                if ll_script == local_ll
+                else f"python3 {ll_script} --repo-root {project_dir} --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
             )
+            parts.append(
+                "## Agent Hub Look-Lock & Spec PR Workflow\n"
+                "- When visual/art look-lock options are needed during consultation, spawn the headless Designer Look-Lock workflow directly via bash:\n"
+                f"  `{ll_cmd}`\n"
+                "- This spawns `pi-profile designer` to generate A/B/C mockups under `docs/references/vX.Y.Z/`, writes `Saved/Logs/look-lock/vX.Y.Z/manifest.json`, and builds `vX.Y.Z-look-lock.pdf`.\n"
+                "- In your reply, ALWAYS include the exact relative mockup paths (`docs/references/vX.Y.Z/ART-XXX-*.png`) alongside the A/B/C option summaries so Agent Hub renders every look-lock image inline in this same chat.\n"
+                "- Once the owner picks their look-lock options and explicitly approves the product spec, lock the chosen directions in `docs/specs/vX.Y.Z.md`, branch `vX.Y.Z-spec`, commit & push `docs/specs/vX.Y.Z.md`, `docs/decisions.md`, and locked `docs/references/vX.Y.Z/` mockups, and open the GitHub PR `vX.Y.Z: Specify <summary>`."
+            )
+        append_sys_prompt = "\n\n".join(parts)
 
     pf = _find_profile_json(project_dir if has_local else None, aid)
     use_pi_profile = bool(aid != "default" and shutil.which("pi-profile") and pf is not None)
@@ -3275,6 +3296,18 @@ ARCH_STEP_APPROVED_RE = re.compile(
     r"\[ARCHITECT-STEP\]\s*(?:PUSHED|APPROVED):\s*pushed=(\w+)(?:\s+delegated_decisions=(\d+))?",
     re.IGNORECASE,
 )
+PM_STEP_GATES_RE = re.compile(
+    r"\[PM-STEP\]\s*GATES:\s*PS=(PASS|FAIL|BLOCKED)\s+AI=(PASS|FAIL|BLOCKED)(?:\s+findings=(\d+))?",
+    re.IGNORECASE,
+)
+PM_STEP_COLD_RE = re.compile(
+    r"\[PM-STEP\]\s*COLD-REVIEW:\s*pass=(\d+)\s+status=([A-Z_-]+)(?:\s+findings=(\d+))?(?:\s+summary=(.+))?",
+    re.IGNORECASE,
+)
+PM_STEP_HANDOFF_RE = re.compile(
+    r"\[PM-STEP\]\s*(?:PUSHED|HANDOFF):\s*pushed=(\w+)",
+    re.IGNORECASE,
+)
 SPEC_APPROVED_RE = re.compile(r"^\s*\*{0,2}Status\s*:?\*{0,2}\s*:?\s*Approved\b", re.IGNORECASE | re.MULTILINE)
 
 
@@ -3676,6 +3709,155 @@ def parse_review_stage_substeps(
         "gates": [],
         "metrics": [{"label": "Release Tag", "value": version if has_tag else "Not tagged yet"}],
         "notes": notes,
+    }
+
+
+def parse_pm_substeps(
+    orch_dir: Path,
+    pm_runs: list[dict[str, Any]],
+    pm_state: dict[str, Any],
+    pm_status: str,
+    matching_pr: dict[str, Any] | None,
+    has_prod_spec_file: bool,
+    cold_runs: list[dict[str, Any]] | None = None,
+    cold_stage_running: bool = False,
+) -> dict[str, Any]:
+    """Extract live PR Detection, Cold Review, Quality Gates, and Architect Handoff telemetry for Product Manager."""
+    log_text = _read_latest_run_log(orch_dir, pm_runs)
+    cold_log_text = _read_latest_run_log(orch_dir, cold_runs or [])
+    combined_cold_log = f"{log_text}\n{cold_log_text}" if cold_log_text else log_text
+
+    # 1. Detect & Grab Latest Spec PR
+    if matching_pr:
+        pr_det_status = "completed"
+        pr_det_detail = f"PR #{matching_pr['number']} ({matching_pr['branch']})"
+    elif has_prod_spec_file or pm_runs or pm_status == "completed":
+        pr_det_status = "completed"
+        pr_det_detail = "Product spec detected"
+    elif pm_status == "running":
+        pr_det_status = "running"
+        pr_det_detail = "Fetching spec PR..."
+    else:
+        pr_det_status = "pending"
+        pr_det_detail = "Awaiting vX.Y.Z-spec PR"
+
+    # 2. Cold Independent Sub-Agent Review + Resolve Findings
+    cold_passes = 0
+    cold_findings: int | None = None
+    cold_summary = ""
+    cold_verdict = ""
+    for cm in PM_STEP_COLD_RE.finditer(combined_cold_log):
+        cold_passes = max(cold_passes, int(cm.group(1)))
+        cold_verdict = cm.group(2).upper()
+        if cm.group(3) is not None:
+            cold_findings = int(cm.group(3))
+        if cm.group(4):
+            cold_summary = cm.group(4).strip()[:220]
+
+    raw_cold_mentions = bool(
+        re.search(r"(?:readOnly\s*[:=]\s*true|cold\s+(?:sub-?agent|independent)\s+review|PM-COLD-REVIEW|subagent)", combined_cold_log, re.I)
+    )
+    if cold_stage_running:
+        cold_status = "running"
+        cold_detail = "Cold sub-agent review running..."
+        cold_passes = max(cold_passes, 1)
+    elif cold_verdict:
+        if cold_verdict in ("PASS", "RESOLVED", "APPROVED", "CLEAN"):
+            cold_status = "completed"
+        elif pm_status == "running":
+            cold_status = "running"
+        else:
+            cold_status = "failed"
+        f_txt = f" ({cold_findings} findings)" if cold_findings is not None else ""
+        cold_detail = f"Pass {cold_passes} · {cold_verdict}{f_txt}"
+    elif raw_cold_mentions:
+        cold_status = "running" if pm_status == "running" else ("completed" if pm_status == "completed" else "failed")
+        cold_detail = "Cold review active..." if pm_status == "running" else ("Completed" if pm_status == "completed" else "Interrupted")
+        cold_passes = max(cold_passes, 1)
+    elif pm_status == "completed":
+        cold_status = "completed"
+        cold_detail = "Resolved"
+    else:
+        cold_status = "pending"
+        cold_detail = "Read-only review + resolve"
+
+    # 3. Deterministic Quality Gates (product-spec + art-inventory) + Resolve Findings
+    gates_map, gate_runs = _extract_gate_results(log_text)
+    for gm in PM_STEP_GATES_RE.finditer(log_text):
+        gates_map.setdefault("PS", {"key": "PS", "name": "Product Spec", "decision": gm.group(1).upper(), "findings": None})
+        gates_map["PS"]["decision"] = gm.group(1).upper()
+        gates_map.setdefault("AI", {"key": "AI", "name": "Art Inventory", "decision": gm.group(2).upper(), "findings": None})
+        gates_map["AI"]["decision"] = gm.group(2).upper()
+        gate_runs = max(gate_runs, 1)
+
+    handoff_note = str(pm_state.get("handoff_note") or "")
+    if not gates_map and "quality gates PASS" in handoff_note:
+        gates_map["PS"] = {"key": "PS", "name": "Product Spec", "decision": "PASS", "findings": None}
+        gates_map["AI"] = {"key": "AI", "name": "Art Inventory", "decision": "PASS", "findings": None}
+        gate_runs = 1
+
+    if gates_map:
+        all_pass = all(g["decision"] == "PASS" for g in gates_map.values())
+        any_fail = any(g["decision"] in ("FAIL", "BLOCKED") for g in gates_map.values())
+        gates_status = "completed" if all_pass else ("running" if (pm_status == "running" and any_fail) else "failed")
+        gates_detail = " · ".join(f"{k}: {g['decision']}" for k, g in gates_map.items())
+    elif "run_gates.py" in log_text and pm_status == "running":
+        gates_status = "running"
+        gates_detail = "Running quality gates..."
+    elif pm_status == "completed":
+        gates_status = "completed"
+        gates_detail = "Verified"
+    else:
+        gates_status = "pending"
+        gates_detail = "Product Spec & Art Inventory"
+
+    # 4. Push & Handoff to Software Architect
+    hm = list(PM_STEP_HANDOFF_RE.finditer(log_text))
+    pushed = bool(hm and hm[-1].group(1).lower() in ("yes", "true", "1")) or ("git push" in log_text and pm_status == "completed")
+    if pushed or pm_status == "completed":
+        handoff_status = "completed"
+        handoff_detail = "Pushed · Ready for Architect" if pushed else "Ready for Architect"
+    elif pm_status == "running" and cold_status == "completed" and gates_status == "completed":
+        handoff_status = "running"
+        handoff_detail = "Pushing & handing off..."
+    elif pm_status == "failed":
+        handoff_status = "failed"
+        handoff_detail = "Handoff blocked"
+    else:
+        handoff_status = "pending"
+        handoff_detail = "Handoff to Software Architect"
+
+    substeps = [
+        {"id": "pr-detect", "label": "Detect & Grab PR", "status": pr_det_status, "detail": pr_det_detail},
+        {"id": "cold-review", "label": "Cold Review", "status": cold_status, "detail": cold_detail},
+        {"id": "gates", "label": "Quality Gates", "status": gates_status, "detail": gates_detail},
+        {"id": "handoff", "label": "Architect Handoff", "status": handoff_status, "detail": handoff_detail},
+    ]
+    cr_label = cold_verdict or ("COMPLETED" if cold_status == "completed" else cold_status.upper())
+    metrics = [
+        {
+            "label": "Cold Independent Review",
+            "value": f"{cr_label}{f' (Pass {cold_passes})' if cold_passes else ''}{f' · {cold_findings} findings' if cold_findings is not None else ''}",
+        },
+        {
+            "label": "Spec PR",
+            "value": f"#{matching_pr['number']} ({matching_pr['branch']})" if matching_pr else "Awaiting PR",
+        },
+    ]
+    return {
+        "title": "Product Manager Verification Breakdown",
+        "substeps": substeps,
+        "gates": list(gates_map.values()),
+        "gate_runs": gate_runs,
+        "metrics": metrics,
+        "cold_review": {
+            "status": cold_status,
+            "passes": cold_passes,
+            "verdict": cold_verdict or ("COMPLETED" if cold_status == "completed" else ""),
+            "findings": cold_findings,
+            "summary": cold_summary,
+        },
+        "handoff_note": handoff_note,
     }
 
 
@@ -4215,14 +4397,16 @@ def collect_state(
         }
     )
 
-    # Pre-execution pipeline stages (Spec PR -> Software Architect -> Orchestrator)
+    # Pre-execution pipeline stages (Product Manager -> Software Architect -> Orchestrator)
     has_pre_exec = bool(
         version
         and (
             pipeline.get("has_pipeline_runner")
             or pipeline_state
+            or "PRODUCT-MANAGER" in runs_by_ticket
             or "SOFTWARE-ARCHITECT" in runs_by_ticket
             or "ORCHESTRATOR" in runs_by_ticket
+            or "PRODUCT-MANAGER" in active_meta
             or "SOFTWARE-ARCHITECT" in active_meta
             or "ORCHESTRATOR" in active_meta
             or matching_pr
@@ -4234,6 +4418,7 @@ def collect_state(
             n["group_index"] = int(n.get("group_index") or 1) + group_shift
 
         stages_state = pipeline_state.get("stages") or {}
+        pm_state = stages_state.get("PRODUCT-MANAGER") or {}
         arch_state = stages_state.get("SOFTWARE-ARCHITECT") or {}
         orch_state = stages_state.get("ORCHESTRATOR") or {}
 
@@ -4242,52 +4427,6 @@ def collect_state(
             or (matching_pr and matching_pr.get("has_product_spec"))
             or spec_path
         )
-        pr_status = "completed" if (matching_pr or has_prod_spec_file or pipeline_state) else "pending"
-        pr_title = (
-            f"PR #{matching_pr['number']}: {matching_pr['title']}"
-            if matching_pr
-            else (f"Product Spec ({version}-spec)" if has_prod_spec_file else f"Awaiting {version}-spec PR")
-        )
-        pr_node = {
-            "id": "PR-SPEC",
-            "kind": "pipeline",
-            "title": pr_title,
-            "owner": "Product Manager",
-            "role_key": "",
-            "model_source": "",
-            "provider": "",
-            "model": "",
-            "thinking": "",
-            "runtime": "github",
-            "scope": (
-                f"GitHub PR #{matching_pr['number']} ({matching_pr['branch']}) — {matching_pr['url']}"
-                if matching_pr
-                else f"Product specification on {version}-spec branch."
-            ),
-            "depends_on": [],
-            "checks": [],
-            "acs_count": 0,
-            "owns": [f"docs/specs/{version}.md"],
-            "shared_edits": [],
-            "hardware_flag": "",
-            "needs_hardware": False,
-            "next_wave": False,
-            "block_reason": "",
-            "mirror_dir": "",
-            "brief_rel_path": None,
-            "brief_bytes": 0,
-            "group_index": 0,
-            "group_name": "Spec PR",
-            "parallel": False,
-            "status": pr_status,
-            "branch": (matching_pr or {}).get("branch") or pipeline_state.get("branch") or f"{version}-spec",
-            "worktree": "",
-            "live": None,
-            "active_meta": None,
-            "runs": [],
-            "git": {"exists": False},
-        }
-        node_status_map["PR-SPEC"] = pr_status
 
         def build_pre_stage(
             sid: str,
@@ -4347,7 +4486,11 @@ def collect_state(
                 "depends_on": deps,
                 "checks": [],
                 "acs_count": 0,
-                "owns": [f"docs/specs/{version}-technical-spec.md"] if sid == "SOFTWARE-ARCHITECT" else [],
+                "owns": (
+                    [f"docs/specs/{version}.md"]
+                    if sid == "PRODUCT-MANAGER"
+                    else ([f"docs/specs/{version}-technical-spec.md"] if sid == "SOFTWARE-ARCHITECT" else [])
+                ),
                 "shared_edits": [],
                 "hardware_flag": "",
                 "needs_hardware": False,
@@ -4368,19 +4511,96 @@ def collect_state(
                 "git": git_info,
             }
 
+        pm_title = (
+            f"PR #{matching_pr['number']}: Cold Review & Gates ({version})"
+            if matching_pr
+            else (f"Product Spec, Cold Review & Gates ({version})" if has_prod_spec_file else f"Awaiting {version}-spec PR")
+        )
+        pm_scope = (
+            f"Detects latest PR #{matching_pr['number']} ({matching_pr['branch']} — {matching_pr['url']}), grabs the PR, runs sub-agent cold review & resolves findings, runs product-spec & art-inventory quality gates & resolves findings, then hands off to Software Architect."
+            if matching_pr
+            else f"Detects latest {version}-spec PR, grabs the PR, runs sub-agent cold review & resolves findings, runs quality gates & resolves findings, then hands off to Software Architect."
+        )
+        pm_node = build_pre_stage(
+            "PRODUCT-MANAGER",
+            pm_title,
+            "Product Manager",
+            "product-manager",
+            pm_scope,
+            [],
+            0,
+            "Product Manager",
+            pm_state,
+            (matching_pr or {}).get("branch") or pipeline_state.get("branch") or f"{version}-spec",
+            fallback_completed=bool((spec_tickets or arch_state.get("status") in ("running", "completed")) and not pm_state),
+            prereq_done=bool(matching_pr or has_prod_spec_file),
+        )
+        pm_cold_state = stages_state.get("PM-COLD-REVIEW") or {}
+        pm_cold_runs = runs_by_ticket.get("PM-COLD-REVIEW", [])
+        pm_cold_active = active_meta.get("PM-COLD-REVIEW")
+        pm_cold_pid = pm_cold_state.get("pid")
+        pm_cold_running = bool(
+            pm_cold_active
+            or (str(pm_cold_state.get("status") or "") == "running" and isinstance(pm_cold_pid, int) and pid_alive(pm_cold_pid))
+        )
+        pm_telemetry = parse_pm_substeps(
+            orch_dir=orch_dir,
+            pm_runs=runs_by_ticket.get("PRODUCT-MANAGER", []),
+            pm_state=pm_state,
+            pm_status=pm_node["status"],
+            matching_pr=matching_pr,
+            has_prod_spec_file=has_prod_spec_file,
+            cold_runs=pm_cold_runs,
+            cold_stage_running=pm_cold_running,
+        )
+        pm_node["substeps"] = pm_telemetry["substeps"]
+        pm_node["stage_details"] = pm_telemetry
+        pm_cold_prov, pm_cold_mod, pm_cold_think, pm_cold_src = resolve_stage_routing("pm-cold-review")
+        pm_cold_st = (
+            "running"
+            if pm_cold_running
+            else (
+                str(pm_cold_state.get("status") or "")
+                if str(pm_cold_state.get("status") or "") in ("completed", "failed")
+                else (
+                    pm_telemetry["cold_review"]["status"]
+                    if pm_telemetry["cold_review"]["status"] in ("completed", "failed")
+                    else ("ready" if (matching_pr or has_prod_spec_file) else "pending")
+                )
+            )
+        )
+        pm_node["cold_review_stage"] = {
+            "id": "PM-COLD-REVIEW",
+            "role_key": "pm-cold-review",
+            "label": "Independent Cold Review (PM)",
+            "status": pm_cold_st,
+            "provider": pm_cold_prov,
+            "model": pm_cold_mod,
+            "thinking": pm_cold_think,
+            "model_source": pm_cold_src,
+            "runs": pm_cold_runs,
+            "active_meta": pm_cold_active,
+        }
+        if pm_cold_runs:
+            pm_node["runs"] = sorted(
+                (pm_node.get("runs") or []) + pm_cold_runs,
+                key=lambda r: str(r.get("dispatch_utc") or r.get("run_id") or ""),
+            )
+
+        pm_done = node_status_map.get("PRODUCT-MANAGER") in done_states
         arch_node = build_pre_stage(
             "SOFTWARE-ARCHITECT",
             f"Technical Spec, Gates & Cold Review ({version})",
             "Software Architect",
             "software-architect",
             f"Drafts docs/specs/{version}-technical-spec.md from {version}-spec PR, runs requirements-architecture & security-privacy gates + cold read-only sub-agent review, resolves findings, pushes & hands off directly to Orchestrator.",
-            ["PR-SPEC"],
+            ["PRODUCT-MANAGER"],
             1,
             "Software Architect",
             arch_state,
             f"{version}-spec",
             fallback_completed=bool(spec_tickets and not arch_state),
-            prereq_done=(pr_status == "completed"),
+            prereq_done=pm_done,
         )
         cold_state = stages_state.get("ARCHITECT-COLD-REVIEW") or {}
         cold_runs = runs_by_ticket.get("ARCHITECT-COLD-REVIEW", [])
@@ -4453,13 +4673,13 @@ def collect_state(
             orch_node["status"] = "running"
             node_status_map["ORCHESTRATOR"] = "running"
 
-        pre_nodes = [pr_node, arch_node, orch_node]
+        pre_nodes = [pm_node, arch_node, orch_node]
         pre_edges = [
             {
-                "from": "PR-SPEC",
+                "from": "PRODUCT-MANAGER",
                 "to": "SOFTWARE-ARCHITECT",
-                "active": arch_node["status"] in ("running", "ready") and pr_status == "completed",
-                "done": arch_node["status"] in done_states and pr_status == "completed",
+                "active": arch_node["status"] in ("running", "ready") and pm_done,
+                "done": arch_node["status"] in done_states and pm_done,
             },
             {
                 "from": "SOFTWARE-ARCHITECT",
@@ -5012,7 +5232,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/agent-chat/commands":
             proj, _ = self.config.resolve_project(project_id)
-            agent_id = qs.get("agent", ["default"])[0]
+            agent_id = qs.get("agent", ["product-manager"])[0]
             refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
             p_dir = Path(proj["path"]) if proj.get("path") else None
             self.send_json({"commands": list_agent_slash_commands(p_dir, agent_id, force_refresh=refresh)})
@@ -5020,7 +5240,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/agent-chat":
             proj, _ = self.config.resolve_project(project_id)
-            agent_id = qs.get("agent", ["default"])[0]
+            agent_id = qs.get("agent", ["product-manager"])[0]
             p_dir = Path(proj["path"]) if proj.get("path") else None
             o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
             self.send_json(get_agent_chat_state(proj["id"], agent_id, p_dir, o_dir))
@@ -5170,7 +5390,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         # Agent Hub chat endpoints work for `default` even on remote-only projects
         if path in ("/api/agent-chat/send", "/api/agent-chat/stop", "/api/agent-chat/reset"):
-            agent_id = str(body.get("agent") or "default")
+            agent_id = str(body.get("agent") or "product-manager")
             p_dir = Path(proj["path"]) if proj.get("path") else None
             o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
             if path == "/api/agent-chat/send":

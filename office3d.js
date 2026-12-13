@@ -1280,7 +1280,7 @@ class AgentOffice3DController {
 
     for (const n of nodes) {
       let rk = n.role_key || "";
-      if (!rk && n.id === "PR-SPEC") rk = "product-manager";
+      if (!rk && (n.id === "PRODUCT-MANAGER" || n.id === "PR-SPEC")) rk = "product-manager";
       if (!rk) continue;
       if (!byRole.has(rk)) byRole.set(rk, []);
       byRole.get(rk).push(n);

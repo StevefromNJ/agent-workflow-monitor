@@ -4,6 +4,8 @@
   const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
 
   const ALL_PIPELINE_ROLES = [
+    { key: "product-manager", label: "Product Manager" },
+    { key: "pm-cold-review", label: "Cold Review (PM)" },
     { key: "software-architect", label: "Software Architect" },
     { key: "architect-cold-review", label: "Cold Review (Architect)" },
     { key: "orchestrator", label: "Orchestrator" },
@@ -48,7 +50,7 @@
     glassHudHidden: false,
     office3d: null,
     hubProfiles: [],
-    hubSelectedAgent: "default",
+    hubSelectedAgent: "product-manager",
     hubChatData: null,
     hubAgentModels: {},
     hubCommands: [],
@@ -560,7 +562,7 @@
 
   function syncHubModelSelectors() {
     if (!els.hubSelProvider || !els.hubSelModel || !els.hubSelThinking) return;
-    const aid = state.hubSelectedAgent || "default";
+    const aid = state.hubSelectedAgent || "product-manager";
     const def = (state.hubChatData && state.hubChatData.defaults) || { provider: "antigravity", model: "gemini-4-neon", thinking: "medium" };
     const sel = state.hubAgentModels[aid] || { provider: def.provider, model: def.model, thinking: def.thinking };
     state.hubAgentModels[aid] = sel;
@@ -637,7 +639,7 @@
 
   async function fetchHubCommands(forceRefresh = false) {
     try {
-      const aid = state.hubSelectedAgent || "default";
+      const aid = state.hubSelectedAgent || "product-manager";
       const url = `/api/agent-chat/commands${buildQuery({ project: state.projectId, agent: aid, refresh: forceRefresh ? 1 : "" })}`;
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) return;
@@ -718,7 +720,7 @@
 
   async function fetchHubChat() {
     try {
-      const aid = state.hubSelectedAgent || "default";
+      const aid = state.hubSelectedAgent || "product-manager";
       const url = `/api/agent-chat${buildQuery({ project: state.projectId, agent: aid })}`;
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) return;
@@ -814,7 +816,7 @@
     if (!text) return;
     els.hubChatInput.value = "";
     hideHubSlashMenu();
-    const aid = state.hubSelectedAgent || "default";
+    const aid = state.hubSelectedAgent || "product-manager";
     const sel = state.hubAgentModels[aid] || { provider: "antigravity", model: "gemini-4-neon", thinking: "medium" };
     try {
       const res = await fetch("/api/agent-chat/send", {
@@ -1406,7 +1408,7 @@
   }
 
   function openAgentInHub(agentId) {
-    state.hubSelectedAgent = agentId || "default";
+    state.hubSelectedAgent = agentId || "product-manager";
     if (window.innerWidth <= 768 && els.mobileNav) {
       const agTab = els.mobileNav.querySelector('[data-view="agents"]');
       if (agTab) agTab.click();
@@ -2413,11 +2415,12 @@
           <div style="display:flex; flex-direction:column; gap:4px;">${stepsRows}</div>
           ${gatesHtml}
           ${metricsHtml}
+          ${n.cold_review_stage ? renderColdReviewControls(n) : ""}
         </div>
       `;
     }
 
-    if (n.id === "PR-SPEC") {
+    if (n.id === "PRODUCT-MANAGER" || n.id === "PR-SPEC") {
       sections += `
         <div class="insp-section">
           <h3>Product Manager Consultation</h3>
@@ -2987,7 +2990,7 @@
   if (els.hubSelProvider && els.hubSelModel && els.hubSelThinking) {
     [els.hubSelProvider, els.hubSelModel, els.hubSelThinking].forEach((el) => {
       el.addEventListener("change", () => {
-        const aid = state.hubSelectedAgent || "default";
+        const aid = state.hubSelectedAgent || "product-manager";
         const prov = els.hubSelProvider.value;
         let mod = els.hubSelModel.value;
         const think = els.hubSelThinking.value;
