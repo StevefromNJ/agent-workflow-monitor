@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -1797,6 +1798,177 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertLess(by_id["TASK-002"]["group_index"], by_id["TASK-004"]["group_index"])
             self.assertTrue(by_id["TASK-002"]["parallel"])
             self.assertFalse(by_id["TASK-001"]["parallel"])
+
+    def test_fresh_startup_clears_stale_run_overrides_and_preserves_live_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "startup-repo"
+            orch = repo / ".orchestrator"
+            idle_dir = orch / "v0.4.0"
+            live_dir = orch / "v0.4.1"
+            active_dir = orch / "active"
+            idle_dir.mkdir(parents=True)
+            live_dir.mkdir(parents=True)
+            active_dir.mkdir(parents=True)
+
+            stale_payload = {
+                "version": "v0.4.0",
+                "roles": {
+                    "software-architect": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"},
+                    "implementer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
+                },
+                "sources": {"software-architect": "custom", "implementer": "custom"},
+            }
+            (idle_dir / "run-overrides.json").write_text(json.dumps(stale_payload), encoding="utf-8")
+            (idle_dir / "ui-overrides.json").write_text(json.dumps({"roles": stale_payload["roles"]}), encoding="utf-8")
+
+            live_payload = {
+                "version": "v0.4.1",
+                "roles": {
+                    "software-architect": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"},
+                    "implementer": {"provider": "antigravity", "model": "gemini-4-hydrogen", "thinking": "xhigh"},
+                },
+                "sources": {"software-architect": "custom", "implementer": "custom"},
+            }
+            (live_dir / "run-overrides.json").write_text(json.dumps(live_payload), encoding="utf-8")
+            (active_dir / "ARCH-001.json").write_text(
+                json.dumps({"ticket_id": "ARCH-001", "version": "v0.4.1", "role": "implementer", "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+
+            cleaned = server.clear_stale_run_overrides_on_startup(
+                [{"id": "startup-repo", "path": str(repo), "orch_dir": str(orch), "local_cloned": True}]
+            )
+            self.assertIn("startup-repo/v0.4.0", cleaned)
+            self.assertIn("startup-repo/v0.4.1", cleaned)
+            self.assertFalse((idle_dir / "run-overrides.json").exists())
+            self.assertFalse((idle_dir / "ui-overrides.json").exists())
+
+            rem = json.loads((live_dir / "run-overrides.json").read_text(encoding="utf-8"))
+            self.assertEqual(list(rem["roles"].keys()), ["implementer"])
+            self.assertNotIn("software-architect", rem["roles"])
+
+    def test_stage_reset_clears_stage_and_nested_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "reset-ov-repo"
+            orch = repo / ".orchestrator"
+            ver = orch / "v0.5.0"
+            ver.mkdir(parents=True)
+            spec_dir = repo / "docs" / "specs"
+            spec_dir.mkdir(parents=True)
+            (spec_dir / "v0.5.0-technical-spec.md").write_text(
+                "\n".join(
+                    [
+                        "## Implementation Tickets",
+                        "| ID | Title | Owner | Scope | Depends On |",
+                        "|---|---|---|---|---|",
+                        "| ARCH-001 | Core | Implementer | Base | None |",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            pipe = repo / "tools" / "orchestrator" / "pipeline.py"
+            pipe.parent.mkdir(parents=True)
+            pipe.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'reset': True}))\n", encoding="utf-8")
+
+            server.save_run_overrides(
+                orch,
+                "v0.5.0",
+                {
+                    "software-architect": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"},
+                    "architect-cold-review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"},
+                    "implementer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "xhigh"},
+                    "orchestrator": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"},
+                },
+            )
+            (ver / "ui-overrides.json").write_text(
+                json.dumps(
+                    {
+                        "roles": {
+                            "software-architect": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"},
+                            "architect-cold-review": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "medium"},
+                            "implementer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "xhigh"},
+                            "orchestrator": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Reset SOFTWARE-ARCHITECT -> clears both software-architect and nested architect-cold-review overrides
+            code1, resp1 = server.run_stage_action(repo, orch, "v0.5.0", "SOFTWARE-ARCHITECT", "reset")
+            self.assertEqual(code1, 200)
+            self.assertEqual(resp1["cleared_overrides"], ["architect-cold-review", "software-architect"])
+            ov = json.loads((ver / "run-overrides.json").read_text(encoding="utf-8"))
+            self.assertNotIn("software-architect", ov["roles"])
+            self.assertNotIn("architect-cold-review", ov["roles"])
+            self.assertIn("implementer", ov["roles"])
+            self.assertIn("orchestrator", ov["roles"])
+
+            # Reset ARCH-001 (without passing role explicitly -> resolves Implementer from spec)
+            code2, resp2 = server.run_stage_action(repo, orch, "v0.5.0", "ARCH-001", "reset")
+            self.assertEqual(code2, 200)
+            self.assertEqual(resp2["cleared_overrides"], ["implementer"])
+
+            # Reset ORCHESTRATOR -> clears last override and removes run-overrides.json & ui-overrides.json cleanly
+            code3, resp3 = server.run_stage_action(repo, orch, "v0.5.0", "ORCHESTRATOR", "reset")
+            self.assertEqual(code3, 200)
+            self.assertEqual(resp3["cleared_overrides"], ["orchestrator"])
+            self.assertFalse((ver / "run-overrides.json").exists())
+            self.assertFalse((ver / "ui-overrides.json").exists())
+
+            server._CACHE.clear()
+            st = server.collect_state(repo, orch, "v0.5.0")
+            self.assertEqual(st["run_overrides"], {})
+            by_id = {n["id"]: n for n in st["nodes"]}
+            self.assertEqual(by_id["SOFTWARE-ARCHITECT"]["model_source"], "default")
+            self.assertEqual(by_id["SOFTWARE-ARCHITECT"]["cold_review_stage"]["model_source"], "default")
+
+    def test_default_source_entries_and_default_start_do_not_shadow_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "def-adhere-repo"
+            orch = repo / ".orchestrator"
+            ver = orch / "v0.6.0"
+            ver.mkdir(parents=True)
+            pipe = repo / "tools" / "orchestrator" / "pipeline.py"
+            pipe.parent.mkdir(parents=True)
+            pipe.write_text("#!/usr/bin/env python3\nimport sys\nprint('ok')\n", encoding="utf-8")
+
+            # Write a "default"-sourced snapshot with an outdated model -> collect_state must ignore it
+            (ver / "run-overrides.json").write_text(
+                json.dumps(
+                    {
+                        "version": "v0.6.0",
+                        "roles": {"orchestrator": {"provider": "openai-codex", "model": "stale-old-model", "thinking": "low"}},
+                        "sources": {"orchestrator": "default"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            defaults = server.get_role_defaults(repo)
+            server._CACHE.clear()
+            st = server.collect_state(repo, orch, "v0.6.0")
+            self.assertEqual(st["run_overrides"], {})
+            by_id = {n["id"]: n for n in st["nodes"]}
+            self.assertEqual(by_id["ORCHESTRATOR"]["model"], defaults["orchestrator"]["model"])
+            self.assertEqual(by_id["ORCHESTRATOR"]["model_source"], "default")
+
+            # Starting a stage with its exact Default values must not create a custom override
+            (ver / "run-overrides.json").unlink(missing_ok=True)
+            def_orch = defaults["orchestrator"]
+            code, _ = server.run_stage_action(
+                repo,
+                orch,
+                "v0.6.0",
+                "ORCHESTRATOR",
+                "start",
+                role="orchestrator",
+                provider=def_orch["provider"],
+                model=def_orch["model"],
+                thinking=def_orch["thinking"],
+            )
+            self.assertEqual(code, 200)
+            self.assertFalse((ver / "run-overrides.json").exists())
 
 
 if __name__ == "__main__":

@@ -996,12 +996,16 @@
   }
 
   function resolveRoleSelection(pr, roleKey) {
-    const defaults = (state.modelCatalog && state.modelCatalog.defaults) || {};
+    const defaults =
+      (state.modelCatalog && state.modelCatalog.defaults) ||
+      (state.data && state.data.role_defaults) ||
+      {};
     const defCfg = defaults[roleKey] || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
     const version = getActiveVersionForOverrides(pr);
     const savedRoles = (state.data && state.data.run_overrides && state.data.run_overrides.roles) || {};
     const savedSources = (state.data && state.data.run_overrides && state.data.run_overrides.sources) || {};
-    const savedOv = savedRoles[roleKey] || null;
+    const savedSrc = String(savedSources[roleKey] || "").trim().toLowerCase();
+    const savedOv = savedRoles[roleKey] && savedSrc !== "default" ? savedRoles[roleKey] : null;
     const specOv = (pr && pr.spec_overrides && pr.spec_overrides[roleKey]) || null;
     const editKey = `${version || "default"}:${roleKey}`;
     const customOv = state.uiModelEdits[editKey] || null;
@@ -1015,7 +1019,22 @@
 
   async function persistRoleOverride(version, roleKey, cfg) {
     const editKey = `${version || "default"}:${roleKey}`;
-    state.uiModelEdits[editKey] = { provider: cfg.provider, model: cfg.model, thinking: cfg.thinking };
+    const defaults =
+      (state.modelCatalog && state.modelCatalog.defaults) ||
+      (state.data && state.data.role_defaults) ||
+      {};
+    const defCfg = defaults[roleKey] || null;
+    const matchesDef = Boolean(
+      defCfg &&
+      cfg.provider === defCfg.provider &&
+      cfg.model === defCfg.model &&
+      String(cfg.thinking || "").toLowerCase() === String(defCfg.thinking || "").toLowerCase()
+    );
+    if (matchesDef) {
+      delete state.uiModelEdits[editKey];
+    } else {
+      state.uiModelEdits[editKey] = { provider: cfg.provider, model: cfg.model, thinking: cfg.thinking };
+    }
 
     const syncAllViews = () => {
       // Re-render all model pickers immediately (even if a select still held focus)
@@ -1049,14 +1068,22 @@
         });
         if (res.ok) {
           const saved = await res.json();
-          if (state.data) {
-            state.data.run_overrides = {
-              version,
-              roles: saved.roles || {},
-              sources: saved.sources || {},
-            };
+          const savedRoles = saved.roles || {};
+          if (!savedRoles[roleKey]) {
+            delete state.uiModelEdits[editKey];
           }
-          state.prFeedback = `Saved ${roleKey} model: ${cfg.provider}/${cfg.model} (${cfg.thinking})`;
+          if (state.data) {
+            state.data.run_overrides = Object.keys(savedRoles).length
+              ? {
+                  version,
+                  roles: savedRoles,
+                  sources: saved.sources || {},
+                }
+              : {};
+          }
+          state.prFeedback = savedRoles[roleKey]
+            ? `Saved ${roleKey} model: ${cfg.provider}/${cfg.model} (${cfg.thinking})`
+            : `Reset ${roleKey} model to Default (${cfg.provider}/${cfg.model} · ${cfg.thinking})`;
           state.prFeedbackType = "ok";
         }
       } catch {
@@ -1143,11 +1170,28 @@
         state.prFeedback = data.error || `Stage ${action} failed for ${stageId} (HTTP ${res.status})`;
         state.prFeedbackType = "err";
       } else {
+        if (action === "reset") {
+          const rolesToClear = new Set();
+          if (roleKey) rolesToClear.add(roleKey);
+          if (stageId === "PRODUCT-MANAGER") rolesToClear.add("pm-cold-review");
+          if (stageId === "SOFTWARE-ARCHITECT") rolesToClear.add("architect-cold-review");
+          if (Array.isArray(data.cleared_overrides)) {
+            for (const rk of data.cleared_overrides) rolesToClear.add(rk);
+          }
+          for (const rk of rolesToClear) {
+            delete state.uiModelEdits[`${version || "default"}:${rk}`];
+            delete state.uiModelEdits[`default:${rk}`];
+            if (state.data && state.data.run_overrides) {
+              if (state.data.run_overrides.roles) delete state.data.run_overrides.roles[rk];
+              if (state.data.run_overrides.sources) delete state.data.run_overrides.sources[rk];
+            }
+          }
+        }
         state.prFeedback =
           action === "stop"
             ? `Stopped ${stageId} — you can now change its model and click Resume.`
             : action === "reset"
-              ? `Reset ${stageId} back to its pre-run state.`
+              ? `Reset ${stageId} back to its pre-run state and default model.`
               : `${action === "resume" ? "Resumed" : "Started"} ${stageId} (PID ${data.pid || "?"}) with ${sel.provider}/${sel.model} (${sel.thinking}).`;
         state.prFeedbackType = "ok";
       }
@@ -1285,7 +1329,7 @@
         <button class="btn-stage btn-stage-start" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="start" ${isRunning ? "disabled" : ""} title="Start fresh with the selected model">Start</button>
         <button class="btn-stage btn-stage-stop" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="stop" ${!isRunning ? "disabled" : ""} title="Stop running stage (preserves worktree so you can switch models & Resume)">Stop</button>
         <button class="btn-stage btn-stage-resume" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="resume" ${isRunning ? "disabled" : ""} title="Resume stage from existing worktree using the selected model">Resume</button>
-        <button class="btn-stage btn-stage-reset" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="reset" title="Reset stage back to before it ever ran (stops if active, clears logs/state & removes its isolated worktree)">Reset</button>
+        <button class="btn-stage btn-stage-reset" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="reset" title="Reset stage back to before it ever ran (stops if active, clears logs/state/overrides & removes its isolated worktree)">Reset</button>
       </div>
     `;
   }
@@ -3610,8 +3654,7 @@
     els.inspector.classList.add("collapsed");
   }
 
-  fetchState().then(() => {
-    fetchModels();
+  Promise.all([fetchModels(), fetchState()]).then(() => {
     fetchGithubPrs(true);
     fetchUsage(true);
   });

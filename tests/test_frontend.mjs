@@ -696,6 +696,32 @@ function createMockRuntime(customStateOverrides = {}) {
       };
     }
     if (url === "/api/stage/action" && method === "POST") {
+      if (body.action === "reset") {
+        const cleared = [];
+        const candidates = [];
+        if (body.role) candidates.push(body.role);
+        if (body.stage_id === "PRODUCT-MANAGER") candidates.push("product-manager", "pm-cold-review");
+        if (body.stage_id === "SOFTWARE-ARCHITECT") candidates.push("software-architect", "architect-cold-review");
+        if (body.stage_id === "ORCHESTRATOR") candidates.push("orchestrator");
+        for (const rk of new Set(candidates)) {
+          if (savedOverrides.roles[rk] || savedOverrides.sources[rk]) {
+            delete savedOverrides.roles[rk];
+            delete savedOverrides.sources[rk];
+            cleared.push(rk);
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            reset: true,
+            action: "reset",
+            stage: body.stage_id,
+            cleared_overrides: cleared,
+          }),
+        };
+      }
       return { ok: true, status: 200, json: async () => ({ ok: true, action: body.action, stage: body.stage_id, pid: 4242 }) };
     }
     if (url === "/api/automation" && method === "POST") {
@@ -1494,4 +1520,74 @@ test("Classic DAG bundles bipartite barriers into a Sync Bus, adds arrowheads, a
   assert.doesNotMatch(clearedSvg, /focus-up/);
   assert.doesNotMatch(clearedSvg, /focus-down/);
   assert.ok(!dag.querySelector('.node-card[data-id="ARCH-008"]').classList.contains("edge-dim"));
+});
+
+test("Fresh monitor adheres to Default models and Reset clears stage and nested cold-review overrides", async () => {
+  const { doc, flush } = createMockRuntime({
+    role_defaults: {
+      "product-manager": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      "pm-cold-review": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      "software-architect": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      "architect-cold-review": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      orchestrator: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      implementer: { provider: "antigravity", model: "gemini-4-hydrogen", thinking: "high" },
+    },
+    run_overrides: {
+      version: "v0.2.0",
+      roles: {
+        "software-architect": { provider: "openai-codex", model: "stale-default-snapshot", thinking: "low" },
+      },
+      sources: {
+        "software-architect": "default",
+      },
+    },
+  });
+  await flush();
+
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  const dag = doc.getElementById("dag-columns");
+  const archCard = dag.querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"]');
+  const archPicker = archCard.querySelector('.node-model-picker[data-role="software-architect"]');
+  const crPicker = archCard.querySelector('.node-model-picker[data-role="architect-cold-review"]');
+
+  // On fresh load, "default"-sourced snapshots are ignored and selectors adhere to Default
+  assert.equal(archPicker.querySelector(".pr-sel-provider").value, "antigravity");
+  assert.equal(archPicker.querySelector(".pr-sel-model").value, "gemini-4-neon");
+  assert.match(archPicker.innerHTML, /Default/);
+  assert.equal(crPicker.querySelector(".pr-sel-provider").value, "antigravity");
+  assert.match(crPicker.innerHTML, /Default/);
+
+  // Override both SOFTWARE-ARCHITECT and its nested ARCHITECT-COLD-REVIEW
+  const archProv = archPicker.querySelector(".pr-sel-provider");
+  archProv.value = "openai-codex";
+  archProv.dispatchEvent({ type: "change" });
+  await flush();
+
+  const crProv = dag
+    .querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"] .node-model-picker[data-role="architect-cold-review"] .pr-sel-provider');
+  crProv.value = "openai-codex";
+  crProv.dispatchEvent({ type: "change" });
+  await flush();
+
+  assert.equal(
+    dag.querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"] .node-model-picker[data-role="software-architect"] .pr-sel-provider').value,
+    "openai-codex"
+  );
+  assert.equal(
+    dag.querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"] .node-model-picker[data-role="architect-cold-review"] .pr-sel-provider').value,
+    "openai-codex"
+  );
+
+  // Clicking Reset on SOFTWARE-ARCHITECT resets BOTH the stage AND its overrides (incl. nested cold review) back to Default
+  dag.querySelector('.btn-stage-reset[data-stage-id="SOFTWARE-ARCHITECT"]').click();
+  await flush();
+
+  const resetArchPicker = dag.querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"] .node-model-picker[data-role="software-architect"]');
+  const resetCrPicker = dag.querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"] .node-model-picker[data-role="architect-cold-review"]');
+  assert.equal(resetArchPicker.querySelector(".pr-sel-provider").value, "antigravity");
+  assert.equal(resetArchPicker.querySelector(".pr-sel-model").value, "gemini-4-neon");
+  assert.match(resetArchPicker.innerHTML, /Default/);
+  assert.equal(resetCrPicker.querySelector(".pr-sel-provider").value, "antigravity");
+  assert.equal(resetCrPicker.querySelector(".pr-sel-model").value, "gemini-4-neon");
+  assert.match(resetCrPicker.innerHTML, /Default/);
 });

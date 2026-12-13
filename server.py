@@ -1680,10 +1680,203 @@ def start_pipeline_run(
     }
 
 
+def _matches_role_default(
+    cfg: dict[str, str],
+    default_cfg: dict[str, str] | None,
+) -> bool:
+    if not isinstance(cfg, dict) or not isinstance(default_cfg, dict) or not default_cfg:
+        return False
+    for field in ("provider", "model", "thinking"):
+        a = str(cfg.get(field) or "").strip()
+        b = str(default_cfg.get(field) or "").strip()
+        if field == "thinking":
+            a, b = a.lower(), b.lower()
+        if a != b:
+            return False
+    return True
+
+
+def clear_run_overrides(
+    orch_dir: Path,
+    version: str,
+    role_keys: list[str] | set[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Remove per-role overrides (or all overrides when role_keys is None) for a version.
+
+    Cleans both run-overrides.json and ui-overrides.json, unlinking either file if empty.
+    Returns (cleared_role_keys, removed_file_names).
+    """
+    if not version or not VERSION_DIR_RE.match(version):
+        return [], []
+    ver_dir = orch_dir / version
+    if not ver_dir.is_dir():
+        return [], []
+
+    target_set: set[str] | None = None
+    if role_keys is not None:
+        target_set = set()
+        for raw_k in role_keys:
+            rk = PIPELINE_ROLE_ALIASES.get(str(raw_k).strip().lower())
+            if rk:
+                target_set.add(rk)
+        if not target_set:
+            return [], []
+
+    cleared: set[str] = set()
+    removed_files: list[str] = []
+
+    for fname in ("run-overrides.json", "ui-overrides.json"):
+        fp = ver_dir / fname
+        if not fp.is_file():
+            continue
+        existing = safe_read_json(fp)
+        if not isinstance(existing, dict):
+            fp.unlink(missing_ok=True)
+            removed_files.append(fname)
+            continue
+        roles_map = dict(existing.get("roles") or {}) if isinstance(existing.get("roles"), dict) else {}
+        sources_map = dict(existing.get("sources") or {}) if isinstance(existing.get("sources"), dict) else {}
+        if target_set is None:
+            cleared.update(roles_map.keys())
+            cleared.update(sources_map.keys())
+            fp.unlink(missing_ok=True)
+            removed_files.append(fname)
+            continue
+
+        changed = False
+        for rk in list(roles_map.keys()):
+            norm = PIPELINE_ROLE_ALIASES.get(str(rk).strip().lower(), rk)
+            if rk in target_set or norm in target_set:
+                roles_map.pop(rk, None)
+                cleared.add(norm)
+                changed = True
+        for rk in list(sources_map.keys()):
+            norm = PIPELINE_ROLE_ALIASES.get(str(rk).strip().lower(), rk)
+            if rk in target_set or norm in target_set:
+                sources_map.pop(rk, None)
+                cleared.add(norm)
+                changed = True
+
+        if not changed:
+            continue
+
+        if not roles_map:
+            fp.unlink(missing_ok=True)
+            removed_files.append(fname)
+        else:
+            payload = dict(existing)
+            payload["roles"] = roles_map
+            if "sources" in existing or fname == "run-overrides.json":
+                payload["sources"] = sources_map
+            payload["updated_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tmp = fp.with_suffix(".json.tmp." + str(os.getpid()))
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, fp)
+
+    if cleared or removed_files:
+        with _CACHE_LOCK:
+            _CACHE.clear()
+    return sorted(cleared), removed_files
+
+
+def _live_role_keys_for_version(orch_dir: Path, version: str) -> set[str]:
+    """Return normalized role_keys with an active live process for this version ('*' if pipeline runner is live)."""
+    live_roles: set[str] = set()
+    stage_to_roles = {
+        "PRODUCT-MANAGER": ("product-manager", "pm-cold-review"),
+        "PM-COLD-REVIEW": ("pm-cold-review",),
+        "SOFTWARE-ARCHITECT": ("software-architect", "architect-cold-review"),
+        "ARCHITECT-COLD-REVIEW": ("architect-cold-review",),
+        "ORCHESTRATOR": ("orchestrator",),
+        "STAGE1-GATES": ("orchestrator",),
+        "RELEASE-LOCK": ("orchestrator",),
+        "REVIEW-DESIGN": ("designer",),
+        "REVIEW-ART": ("art-reviewer",),
+        "CODE-REVIEW": ("code-reviewer",),
+    }
+    ver_dir = orch_dir / version
+    sp = safe_read_json(ver_dir / "pipeline-state.json")
+    if isinstance(sp, dict):
+        rpid = sp.get("runner_pid")
+        if sp.get("status") == "running" and isinstance(rpid, int) and rpid > 0 and pid_alive(rpid):
+            return {"*"}
+        stages = sp.get("stages")
+        if isinstance(stages, dict):
+            for sid, st_obj in stages.items():
+                if not isinstance(st_obj, dict):
+                    continue
+                pid = st_obj.get("pid")
+                if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                    for rk in stage_to_roles.get(str(sid), ()):
+                        live_roles.add(rk)
+    active_dir = orch_dir / "active"
+    if active_dir.is_dir():
+        for af in active_dir.glob("*.json"):
+            if af.name.endswith(".exit.json"):
+                continue
+            meta = safe_read_json(af)
+            if not isinstance(meta, dict):
+                continue
+            if version and meta.get("version") and str(meta.get("version")) != version:
+                continue
+            pid = meta.get("pid")
+            if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                sid = str(meta.get("ticket_id") or af.stem)
+                for rk in stage_to_roles.get(sid, ()):
+                    live_roles.add(rk)
+                rk = PIPELINE_ROLE_ALIASES.get(str(meta.get("role") or "").strip().lower())
+                if rk:
+                    live_roles.add(rk)
+    return live_roles
+
+
+def clear_stale_run_overrides_on_startup(projects: list[dict[str, Any]]) -> list[str]:
+    """On a fresh monitor start, clear stale per-run model overrides for idle stages so pickers adhere to defaults."""
+    cleaned: list[str] = []
+    for proj in projects:
+        if proj.get("local_cloned") is False:
+            continue
+        orch_raw = proj.get("orch_dir")
+        if not orch_raw:
+            continue
+        orch_dir = Path(orch_raw)
+        if not orch_dir.is_dir():
+            continue
+        for child in sorted(orch_dir.iterdir()):
+            if not child.is_dir() or not VERSION_DIR_RE.match(child.name):
+                continue
+            ov_files = [child / "run-overrides.json", child / "ui-overrides.json"]
+            if not any(f.is_file() for f in ov_files):
+                continue
+            live_roles = _live_role_keys_for_version(orch_dir, child.name)
+            if "*" in live_roles:
+                continue
+            if not live_roles:
+                cleared, removed = clear_run_overrides(orch_dir, child.name, role_keys=None)
+                if cleared or removed:
+                    cleaned.append(f"{proj.get('id', orch_dir.name)}/{child.name}")
+            else:
+                existing_keys: set[str] = set()
+                for fp in ov_files:
+                    d = safe_read_json(fp)
+                    if isinstance(d, dict) and isinstance(d.get("roles"), dict):
+                        existing_keys.update(d["roles"].keys())
+                stale_keys = [
+                    k for k in existing_keys
+                    if PIPELINE_ROLE_ALIASES.get(str(k).strip().lower(), k) not in live_roles
+                ]
+                if stale_keys:
+                    cleared, removed = clear_run_overrides(orch_dir, child.name, role_keys=stale_keys)
+                    if cleared or removed:
+                        cleaned.append(f"{proj.get('id', orch_dir.name)}/{child.name}")
+    return cleaned
+
+
 def save_run_overrides(
     orch_dir: Path,
     version: str,
     roles_updates: dict[str, Any],
+    role_defaults: dict[str, dict[str, str]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Persist per-role model overrides to Saved/Logs/orchestrator/<version>/run-overrides.json."""
     if not version or not VERSION_DIR_RE.match(version):
@@ -1699,11 +1892,12 @@ def save_run_overrides(
     sources_map: dict[str, str] = dict(existing.get("sources") or {}) if isinstance(existing, dict) else {}
 
     updated_keys: list[str] = []
+    cleared_keys: list[str] = []
     for raw_k, raw_v in roles_updates.items():
         rk = PIPELINE_ROLE_ALIASES.get(str(raw_k).strip().lower())
         if not rk or not isinstance(raw_v, dict):
             continue
-        cur = dict(roles_map.get(rk) or {})
+        cur = dict(roles_map.get(rk) or (role_defaults.get(rk) if isinstance(role_defaults, dict) else None) or {})
         for field in ("provider", "model", "thinking"):
             val = str(raw_v.get(field) or "").strip()
             if val:
@@ -1711,26 +1905,42 @@ def save_run_overrides(
                     continue
                 cur[field] = val.lower() if field == "thinking" else val
         if cur:
-            roles_map[rk] = cur
-            sources_map[rk] = "custom"
-            updated_keys.append(rk)
+            if isinstance(role_defaults, dict) and _matches_role_default(cur, role_defaults.get(rk)):
+                roles_map.pop(rk, None)
+                sources_map.pop(rk, None)
+                cleared_keys.append(rk)
+                updated_keys.append(rk)
+            else:
+                roles_map[rk] = cur
+                sources_map[rk] = "custom"
+                updated_keys.append(rk)
 
     if not updated_keys:
         return HTTPStatus.BAD_REQUEST, {"error": "No valid role overrides supplied"}
 
-    payload = {
-        "version": version,
-        "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "roles": roles_map,
-        "sources": sources_map,
-    }
-    tmp = ov_path.with_suffix(".json.tmp." + str(os.getpid()))
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, ov_path)
+    if not roles_map:
+        ov_path.unlink(missing_ok=True)
+    else:
+        payload = {
+            "version": version,
+            "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "roles": roles_map,
+            "sources": sources_map,
+        }
+        tmp = ov_path.with_suffix(".json.tmp." + str(os.getpid()))
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, ov_path)
 
     with _CACHE_LOCK:
         _CACHE.clear()
-    return HTTPStatus.OK, {"saved": True, "version": version, "updated": updated_keys, "roles": roles_map, "sources": sources_map}
+    return HTTPStatus.OK, {
+        "saved": True,
+        "version": version,
+        "updated": updated_keys,
+        "cleared": cleared_keys,
+        "roles": roles_map,
+        "sources": sources_map,
+    }
 
 
 def _terminate_pgid_or_pid(pgid: Any, pid: Any) -> bool:
@@ -1868,12 +2078,61 @@ def _stage_reset_id_set(stage_id: str, version: str) -> list[str]:
     return ids
 
 
-def _reset_stage_fallback(project_dir: Path, orch_dir: Path, version: str, stage_id: str) -> dict[str, Any]:
+def _role_keys_for_stage(
+    project_dir: Path,
+    orch_dir: Path,
+    version: str,
+    stage_id: str,
+    role: str = "",
+) -> list[str]:
+    """Resolve the role override key(s) associated with a stage (including nested cold-review stages)."""
+    stage_map = {
+        "PRODUCT-MANAGER": ["product-manager", "pm-cold-review"],
+        "PM-COLD-REVIEW": ["pm-cold-review"],
+        "SOFTWARE-ARCHITECT": ["software-architect", "architect-cold-review"],
+        "ARCHITECT-COLD-REVIEW": ["architect-cold-review"],
+        "ORCHESTRATOR": ["orchestrator"],
+        "STAGE1-GATES": ["orchestrator"],
+        "RELEASE-LOCK": ["orchestrator"],
+        "REVIEW-DESIGN": ["designer"],
+        "REVIEW-ART": ["art-reviewer"],
+        "CODE-REVIEW": ["code-reviewer"],
+    }
+    keys: list[str] = list(stage_map.get(stage_id, []))
+    if role:
+        rk = PIPELINE_ROLE_ALIASES.get(str(role).strip().lower())
+        if rk and rk not in keys:
+            keys.append(rk)
+    if not keys and project_dir.is_dir():
+        # Fall back to technical spec ticket owner lookup for execution tickets when role wasn't explicitly passed
+        try:
+            wts = get_worktrees(project_dir) if is_git_repo(project_dir) else []
+            _, spec_text = read_tech_spec_text(project_dir, wts, version)
+            spec_tickets, _ = parse_tech_spec(spec_text)
+            for t in spec_tickets:
+                if t.get("id") == stage_id:
+                    rk = PIPELINE_ROLE_ALIASES.get(str(t.get("owner") or "").strip().lower())
+                    if rk:
+                        keys.append(rk)
+                    break
+        except Exception:
+            pass
+    return keys
+
+
+def _reset_stage_fallback(
+    project_dir: Path,
+    orch_dir: Path,
+    version: str,
+    stage_id: str,
+    role: str = "",
+) -> dict[str, Any]:
     """Server-side fallback to reset a stage/ticket to pre-run state even on older repo branches."""
     ids = _stage_reset_id_set(stage_id, version)
     id_set = set(ids)
     removed_files: list[str] = []
     removed_worktrees: list[str] = []
+    cleared_overrides: list[str] = []
 
     # 1. Stop active processes & remove active/<id>.json + active/<id>.exit.json
     _terminate_active_files(orch_dir, stage_ids=id_set)
@@ -1980,12 +2239,20 @@ def _reset_stage_fallback(project_dir: Path, orch_dir: Path, version: str, stage
             if branch_name not in ("main", f"{version}-spec", f"{version}-impl"):
                 run_cmd(["git", "-C", str(project_dir), "branch", "-D", branch_name], timeout=15.0)
 
+    # 5. Clear any per-run model overrides for this stage (and nested cold-review stage) back to defaults
+    role_keys = _role_keys_for_stage(project_dir, orch_dir, version, stage_id, role=role)
+    if role_keys:
+        ov_cleared, ov_removed = clear_run_overrides(orch_dir, version, role_keys=role_keys)
+        cleared_overrides.extend(ov_cleared)
+        removed_files.extend(ov_removed)
+
     return {
         "reset": True,
         "version": version,
         "stage": stage_id,
         "removed_files": removed_files,
         "removed_worktrees": removed_worktrees,
+        "cleared_overrides": sorted(set(cleared_overrides)),
     }
 
 
@@ -2043,12 +2310,13 @@ def run_stage_action(
             except json.JSONDecodeError:
                 pass
         # Always run server-side fallback sweep to guarantee clean reset even on older branches
-        fb = _reset_stage_fallback(project_dir, orch_dir, version, stage_id)
+        fb = _reset_stage_fallback(project_dir, orch_dir, version, stage_id, role=role)
         if not data:
             data = fb
         else:
             data["removed_files"] = sorted(set((data.get("removed_files") or []) + (fb.get("removed_files") or [])))
             data["removed_worktrees"] = sorted(set((data.get("removed_worktrees") or []) + (fb.get("removed_worktrees") or [])))
+            data["cleared_overrides"] = sorted(set((data.get("cleared_overrides") or []) + (fb.get("cleared_overrides") or [])))
         data["reset"] = True
         data["action"] = "reset"
         with _CACHE_LOCK:
@@ -2110,13 +2378,23 @@ def run_stage_action(
             "version": version,
         }
 
-    # persist model override first if provided
-    if role and any((provider, model, thinking)):
-        save_run_overrides(
-            orch_dir,
-            version,
-            {role: {"provider": provider, "model": model, "thinking": thinking}},
-        )
+    # Only persist/forward model overrides when they actually differ from the role's current default
+    role_defaults = get_role_defaults(project_dir)
+    norm_role = PIPELINE_ROLE_ALIASES.get(role.strip().lower()) if role else None
+    req_cfg = {
+        k: (v.lower() if k == "thinking" else v)
+        for k, v in (("provider", provider), ("model", model), ("thinking", thinking))
+        if v
+    }
+    matches_default = bool(norm_role and req_cfg and _matches_role_default(req_cfg, role_defaults.get(norm_role)))
+    if role and req_cfg:
+        if not matches_default:
+            save_run_overrides(
+                orch_dir,
+                version,
+                {role: {"provider": provider, "model": model, "thinking": thinking}},
+                role_defaults=role_defaults,
+            )
 
     ver_dir = orch_dir / version
     ver_dir.mkdir(parents=True, exist_ok=True)
@@ -2139,12 +2417,13 @@ def run_stage_action(
         cmd.extend(["--pr", str(pr_number)])
     if role:
         cmd.extend(["--role", role])
-    if provider:
-        cmd.extend(["--provider", provider])
-    if model:
-        cmd.extend(["--model", model])
-    if thinking:
-        cmd.extend(["--thinking", thinking])
+    if not matches_default:
+        if provider:
+            cmd.extend(["--provider", provider])
+        if model:
+            cmd.extend(["--model", model])
+        if thinking:
+            cmd.extend(["--thinking", thinking])
 
     runner_log = ver_dir / f"stage-action-{stage_id}.log"
     fh = runner_log.open("a", encoding="utf-8")
@@ -4374,13 +4653,29 @@ def collect_state(
 
     pipeline_state = safe_read_json(orch_dir / version / "pipeline-state.json") if (has_local and version) else {}
     pipeline_state = pipeline_state or {}
-    run_overrides = safe_read_json(orch_dir / version / "run-overrides.json") if (has_local and version) else {}
-    run_overrides = run_overrides if isinstance(run_overrides, dict) else {}
+    raw_run_overrides = safe_read_json(orch_dir / version / "run-overrides.json") if (has_local and version) else {}
+    raw_run_overrides = raw_run_overrides if isinstance(raw_run_overrides, dict) else {}
     role_defaults = get_role_defaults(effective_dir) if has_local else {k: dict(v) for k, v in FALLBACK_ROLE_DEFAULTS.items()}
     matching_pr = next((p for p in gh_snapshot.get("prs", []) if p.get("version") == version), None)
     spec_overrides_map = (matching_pr.get("spec_overrides") or {}) if isinstance(matching_pr, dict) else {}
-    saved_roles_map = (run_overrides.get("roles") or {}) if isinstance(run_overrides.get("roles"), dict) else {}
-    saved_sources_map = (run_overrides.get("sources") or {}) if isinstance(run_overrides.get("sources"), dict) else {}
+    raw_saved_roles = (raw_run_overrides.get("roles") or {}) if isinstance(raw_run_overrides.get("roles"), dict) else {}
+    raw_saved_sources = (raw_run_overrides.get("sources") or {}) if isinstance(raw_run_overrides.get("sources"), dict) else {}
+    # Filter out non-override "default" snapshots so stage pickers always adhere to live Default Models
+    saved_roles_map: dict[str, Any] = {}
+    saved_sources_map: dict[str, str] = {}
+    for rk, rcfg in raw_saved_roles.items():
+        if not isinstance(rcfg, dict):
+            continue
+        rsrc = str(raw_saved_sources.get(rk) or "custom").strip().lower()
+        if rsrc == "default":
+            continue
+        saved_roles_map[rk] = rcfg
+        saved_sources_map[rk] = rsrc
+    run_overrides = {
+        **raw_run_overrides,
+        "roles": saved_roles_map,
+        "sources": saved_sources_map,
+    } if saved_roles_map else {}
 
     def resolve_stage_routing(role_key: str) -> tuple[str, str, str, str]:
         if not role_key:
@@ -5404,6 +5699,7 @@ def collect_state(
         "watchdog_health": watchdog_health,
         "pipeline": pipeline,
         "pipeline_state": pipeline_state,
+        "role_defaults": role_defaults,
         "run_overrides": run_overrides,
         "automation": get_automation_snapshot(),
         "github_prs": gh_snapshot,
@@ -5936,7 +6232,12 @@ class WorkflowHandler(BaseHTTPRequestHandler):
                         "thinking": body.get("thinking"),
                     }
                 }
-            status_code, resp = save_run_overrides(orch_dir, version, roles_updates if isinstance(roles_updates, dict) else {})
+            status_code, resp = save_run_overrides(
+                orch_dir,
+                version,
+                roles_updates if isinstance(roles_updates, dict) else {},
+                role_defaults=get_role_defaults(project_dir),
+            )
             self.send_json(resp, status=status_code)
             return
 
@@ -6030,6 +6331,7 @@ def main() -> None:
         github_owner=args.github_owner,
     )
     projects = WorkflowHandler.config.get_projects()
+    clear_stale_run_overrides_on_startup(projects)
     watched_summary = ", ".join(f"{p['name']} ({p['path']})" for p in projects)
 
     stop_event = threading.Event()
