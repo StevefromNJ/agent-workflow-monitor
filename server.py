@@ -800,6 +800,159 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
     }
 
 
+def collect_audit_pipeline_state(
+    project_dir: Path,
+    orch_dir: Path | None,
+    nodes: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Collect state for the separate Optimization & Audit pipeline (PROC-006)."""
+    has_perf_auditor = (project_dir / "agents" / "performance-auditor.md").is_file()
+    has_art_auditor = (project_dir / "agents" / "art-auditor.md").is_file()
+    has_perf_harness = (project_dir / "tools" / "perf" / "run_perf_profile.py").is_file()
+
+    # Check if perf-audit pipeline exists on a sibling branch when not yet merged into active branch
+    perf_branch_hint = ""
+    if not (has_perf_auditor and has_perf_harness) and is_git_repo(project_dir):
+        br_out = run_cmd(["git", "-C", str(project_dir), "branch", "--list", "*perf-audit*"])
+        if br_out.strip():
+            perf_branch_hint = br_out.strip().splitlines()[0].lstrip("*+ ").strip()
+
+    reports: list[dict[str, Any]] = []
+    docs_dir = project_dir / "docs"
+    if docs_dir.is_dir():
+        for kind, pat in (("perf", "perf_audit_findings_*.md"), ("art", "art_audit_findings_*.md")):
+            for fp in sorted(docs_dir.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
+                try:
+                    st = fp.stat()
+                    reports.append({
+                        "name": fp.name,
+                        "rel_path": f"docs/{fp.name}",
+                        "kind": kind,
+                        "size_kb": round(st.st_size / 1024.0, 1),
+                        "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                    })
+                except OSError:
+                    continue
+
+    latest_profile: dict[str, Any] | None = None
+    perf_dir = project_dir / "Saved" / "Perf"
+    if perf_dir.is_dir():
+        candidates = sorted(perf_dir.rglob("profile-summary.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for cand in candidates[:1]:
+            parsed = safe_read_json(cand)
+            if isinstance(parsed, dict):
+                latest_profile = {
+                    "version": parsed.get("version", ""),
+                    "git_sha": str(parsed.get("git_sha", ""))[:10],
+                    "timestamp_utc": parsed.get("timestamp_utc", ""),
+                    "telemetry": parsed.get("telemetry") or {},
+                    "tech_debt": parsed.get("tech_debt") or {},
+                }
+
+    medium_debt: list[dict[str, Any]] = []
+    total_med = 0
+    for n in nodes:
+        sd = n.get("stage_details") or {}
+        ad = n.get("architect_details") or {}
+        gates = list(sd.get("gates") or []) + list(ad.get("gates") or [])
+        for g in gates:
+            f = g.get("findings") or {}
+            med = int(f.get("medium", 0) or 0)
+            low = int(f.get("low", 0) or 0)
+            if med > 0 or low > 0:
+                total_med += med
+                medium_debt.append({
+                    "ticket_id": n.get("id", ""),
+                    "gate_key": g.get("key", ""),
+                    "gate_name": g.get("name", ""),
+                    "decision": g.get("decision", ""),
+                    "medium": med,
+                    "low": low,
+                })
+    medium_debt.sort(key=lambda x: (-x["medium"], x["ticket_id"], x["gate_key"]))
+
+    recent_runs: list[dict[str, Any]] = []
+    audits_log_dir = (orch_dir / "audits") if orch_dir else (project_dir / "Saved" / "Logs" / "orchestrator" / "audits")
+    if audits_log_dir.is_dir():
+        for lf in sorted(audits_log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
+            try:
+                st = lf.stat()
+                tail = lf.read_text(encoding="utf-8", errors="replace")[-600:].strip()
+                status = "completed" if "AUDIT RUN EXIT code=0" in tail else ("failed" if "AUDIT RUN EXIT code=" in tail else "running")
+                recent_runs.append({
+                    "name": lf.name,
+                    "status": status,
+                    "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                    "tail": tail.splitlines()[-1] if tail else "",
+                })
+            except OSError:
+                continue
+
+    return {
+        "has_perf_auditor": has_perf_auditor,
+        "has_art_auditor": has_art_auditor,
+        "has_perf_harness": has_perf_harness,
+        "perf_branch_hint": perf_branch_hint,
+        "reports": reports,
+        "latest_profile": latest_profile,
+        "medium_debt": medium_debt,
+        "total_medium_debt": total_med,
+        "recent_runs": recent_runs,
+    }
+
+
+def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Launch a standalone Optimization / Audit pipeline run detached from feature milestones (PROC-006)."""
+    if kind not in ("perf-profile", "perf-audit", "art-audit"):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Unknown audit kind: {kind}"}
+    audits_dir = (orch_dir / "audits") if orch_dir else (project_dir / "Saved" / "Logs" / "orchestrator" / "audits")
+    audits_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    log_path = audits_dir / f"{kind}-{ts}.log"
+
+    if kind == "perf-profile":
+        script = project_dir / "tools" / "perf" / "run_perf_profile.py"
+        if not script.is_file():
+            return HTTPStatus.BAD_REQUEST, {"error": "tools/perf/run_perf_profile.py not found on active branch (merge feat/perf-audit-pipeline first)."}
+        py = str(project_dir / ".venv" / "bin" / "python") if (project_dir / ".venv" / "bin" / "python").is_file() else sys.executable
+        cmd = [py, str(script), "--markdown"]
+    elif kind == "perf-audit":
+        if not (project_dir / "agents" / "performance-auditor.md").is_file():
+            return HTTPStatus.BAD_REQUEST, {"error": "agents/performance-auditor.md not found on active branch (merge feat/perf-audit-pipeline first)."}
+        if not shutil.which("pi-profile"):
+            return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
+        cmd = [
+            "pi-profile", "performance-auditor", "--", "-p", "--no-session", "--approve",
+            "Run Mode A read-only performance & MEDIUM tech-debt audit per agents/performance-auditor.md and open a PR with docs/perf_audit_findings_vX.Y.Z.md.",
+        ]
+    else:
+        if not (project_dir / "agents" / "art-auditor.md").is_file():
+            return HTTPStatus.BAD_REQUEST, {"error": "agents/art-auditor.md not found in project."}
+        if not shutil.which("pi-profile"):
+            return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
+        cmd = [
+            "pi-profile", "art-auditor", "--", "-p", "--no-session", "--approve",
+            "Run read-only art & rendering pipeline audit per agents/art-auditor.md and open a PR with docs/art_audit_findings_vX.Y.Z.md.",
+        ]
+
+    wrapper = (
+        f"cd {shlex.quote(str(project_dir))} && "
+        + " ".join(shlex.quote(c) for c in cmd)
+        + "; rc=$?; echo \"=== AUDIT RUN EXIT code=$rc utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) ===\"; exit $rc"
+    )
+    with log_path.open("w", encoding="utf-8") as lf:
+        lf.write(f"=== AUDIT RUN START kind={kind} utc={ts}Z ===\n")
+        proc = subprocess.Popen(
+            ["bash", "-lc", wrapper],
+            cwd=str(project_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    return HTTPStatus.OK, {"ok": True, "kind": kind, "pid": proc.pid, "log": log_path.name}
+
+
 def get_worktrees(project_dir: Path) -> list[dict[str, str]]:
     if not is_git_repo(project_dir):
         return []
@@ -6662,6 +6815,17 @@ def collect_state(
         "watchdog": status_json,
         "watchdog_health": watchdog_health,
         "pipeline": pipeline,
+        "audits": collect_audit_pipeline_state(effective_dir, orch_dir, nodes) if has_local else {
+            "has_perf_auditor": False,
+            "has_art_auditor": False,
+            "has_perf_harness": False,
+            "perf_branch_hint": "",
+            "reports": [],
+            "latest_profile": None,
+            "medium_debt": [],
+            "total_medium_debt": 0,
+            "recent_runs": [],
+        },
         "pipeline_state": pipeline_state,
         "role_defaults": role_defaults,
         "run_overrides": run_overrides,
@@ -7213,6 +7377,12 @@ class WorkflowHandler(BaseHTTPRequestHandler):
                 roles_updates if isinstance(roles_updates, dict) else {},
                 role_defaults=get_role_defaults(project_dir),
             )
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/audit/run":
+            kind = str(body.get("kind") or "").strip().lower()
+            status_code, resp = start_audit_run(project_dir, orch_dir, kind)
             self.send_json(resp, status=status_code)
             return
 

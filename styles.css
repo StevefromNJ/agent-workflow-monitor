@@ -2304,6 +2304,37 @@ html, body {
 .gate-fail { color: var(--failed); font-weight: 700; }
 .gate-blocked { color: var(--ready); font-weight: 700; }
 
+/* Separate Optimization & Audit Pipeline View (PROC-006) */
+.audits-view { padding: 18px 22px; overflow-y: auto; height: 100%; box-sizing: border-box; }
+.audits-shell { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+.audits-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+.audits-header h2 { margin: 0 0 4px; font-size: 16px; color: var(--text); display: flex; align-items: center; gap: 8px; }
+.audits-header p { margin: 0; font-size: 12px; color: var(--text-muted); }
+.audit-proc-tag { font-size: 10px; font-weight: 700; padding: 2px 7px; border-radius: 999px; background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.35); }
+.audits-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.audit-btn { background: rgba(56, 189, 248, 0.14); color: var(--text); border: 1px solid rgba(56, 189, 248, 0.38); border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.audit-btn:hover:not(:disabled) { background: rgba(56, 189, 248, 0.24); }
+.audit-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.audit-banner { background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35); color: #fde68a; border-radius: 8px; padding: 10px 12px; font-size: 12px; }
+.audit-status-line { font-size: 12px; color: #7dd3fc; min-height: 16px; }
+.audits-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; }
+.audit-card { background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+.audit-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.audit-card-head h3 { margin: 0; font-size: 13px; color: var(--text); }
+.audit-count-badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: rgba(148, 163, 184, 0.16); color: var(--text-muted); }
+.audit-count-badge.warn { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+.audit-list { display: flex; flex-direction: column; gap: 6px; }
+.audit-item { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 6px 8px; border-radius: 6px; background: rgba(30, 41, 59, 0.55); }
+.audit-name { flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audit-meta { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.audit-pill { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; }
+.audit-pill.pill-perf { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+.audit-pill.pill-art { background: rgba(192, 132, 252, 0.18); color: #d8b4fe; }
+.audit-pill.pill-completed { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+.audit-pill.pill-failed { background: rgba(244, 63, 94, 0.18); color: #fda4af; }
+.audit-pill.pill-running { background: rgba(245, 158, 11, 0.18); color: #fde68a; }
+.audit-empty, .audit-profile-meta { font-size: 12px; color: var(--text-muted); }
+
 /* Product Manager Interactive Chat Drawer */
 .pm-chat-drawer {
   position: fixed;
