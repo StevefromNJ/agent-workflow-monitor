@@ -99,21 +99,21 @@
     <!-- GitHub Spec PR Watcher & Autonomous Pipeline Launcher -->
     <section class="pr-launch-bar" id="pr-launch-bar" style="display:none;"></section>
 
-    <!-- Main Workspace: Delegation 3D Studio + Spotlight Console / Classic DAG + Inspector Drawer -->
+    <!-- Main Workspace: Delegation Full-Canvas 3D Studio + Floating Glass HUD / Classic DAG + Inspector Drawer -->
     <main class="workspace">
       <section class="canvas-pane">
         <div class="canvas-toolbar">
           <div class="canvas-toolbar-left">
             <span class="canvas-title">Execution Pipeline</span>
             <div class="view-mode-switch" id="pipeline-view-switch">
-              <button class="view-mode-btn active" data-mode="delegation" type="button">🏢 3D Studio + Spotlight</button>
+              <button class="view-mode-btn active" data-mode="delegation" type="button">🏢 3D Studio HUD</button>
               <button class="view-mode-btn" data-mode="dag" type="button">⑂ Classic DAG</button>
             </div>
           </div>
-          <span class="canvas-hint" id="canvas-hint">Drag to orbit 3D office · Click any stage pill or 3D agent to spotlight, inspect &amp; control</span>
+          <span class="canvas-hint" id="canvas-hint">Drag to orbit 3D office · Click any agent or floating HUD row to inspect &amp; control</span>
         </div>
 
-        <!-- The Delegation Layout: Left Logs Rail + Center 3D Office + Active Focus Deck & Mini Stage Pill Rail -->
+        <!-- Option #10: Left Logs Rail + Full-Viewport 3D Studio + Floating Frosted-Glass Bottom HUD -->
         <div class="delegation-view" id="delegation-view">
           <aside class="deleg-log-rail" id="deleg-log-rail">
             <div class="deleg-rail-head">
@@ -135,25 +135,30 @@
                 </div>
                 <div class="office3d-actions">
                   <button id="btn-office3d-reset" class="office3d-btn" type="button" title="Reset 3D camera">⌖ Reset View</button>
-                  <button id="btn-office3d-expand" class="office3d-btn" type="button" title="Toggle taller 3D view">⤢ Expand</button>
+                  <button id="btn-office3d-expand" class="office3d-btn" type="button" title="Toggle floating command HUD">◫ Hide HUD</button>
                 </div>
               </div>
               <div class="office3d-canvas-host" id="office3d-canvas-host"></div>
               <div class="office3d-overlay" id="office3d-overlay"></div>
             </div>
 
-            <div class="deleg-spotlight" id="deleg-spotlight">
-              <div class="spotlight-rail-bar">
-                <div class="spotlight-rail-meta">
-                  <span class="spotlight-rail-title">STAGES</span>
-                  <span class="spotlight-rail-count" id="spotlight-rail-count">0</span>
+            <!-- Floating Frosted-Glass Bottom Command HUD (Option #10) -->
+            <div class="glass-hud" id="glass-hud">
+              <div class="glass-hud-bar">
+                <div class="glass-hud-tabs" id="glass-hud-tabs">
+                  <button class="glass-hud-tab active" data-hud-tab="active" type="button">Active</button>
+                  <button class="glass-hud-tab" data-hud-tab="all" type="button">All Stages</button>
+                  <button class="glass-hud-tab" data-hud-tab="gates" type="button">Gates</button>
+                  <button class="glass-hud-tab" data-hud-tab="models" type="button">Models</button>
                 </div>
-                <div class="spotlight-pill-rail" id="spotlight-pill-rail"></div>
-                <button class="spotlight-auto-btn" id="btn-spotlight-auto" type="button" title="Return to auto-focused active stages" style="display:none;">✦ Auto-Focus</button>
+                <button class="glass-hud-model-pill" id="glass-hud-model-pill" type="button" title="Click to configure stage models">
+                  <span id="glass-hud-model-label">Model: Auto</span>
+                  <span class="glass-hud-caret">▾</span>
+                </button>
+                <div class="glass-hud-actions" id="glass-hud-actions"></div>
+                <button class="glass-hud-collapse" id="btn-glass-hud-collapse" type="button" title="Collapse / expand HUD rows">▾</button>
               </div>
-              <div class="spotlight-deck" id="spotlight-deck">
-                <!-- Populated dynamically: 2-3 Active Focus Spotlight Cards with embedded mini live terminal -->
-              </div>
+              <div class="glass-hud-body" id="glass-hud-body"></div>
             </div>
           </div>
         </div>

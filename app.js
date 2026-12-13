@@ -42,8 +42,9 @@
     activePage: "pipeline",
     pipelineViewMode: "delegation",
     delegRailTab: "activity",
-    spotlightPinnedId: null,
-    spotlightLogs: {},
+    glassHudTab: "active",
+    glassHudCollapsed: false,
+    glassHudHidden: false,
     office3d: null,
     hubProfiles: [],
     hubSelectedAgent: "default",
@@ -123,11 +124,13 @@
     canvasHint: document.getElementById("canvas-hint"),
     delegationView: document.getElementById("delegation-view"),
     delegRailList: document.getElementById("deleg-rail-list"),
-    delegSpotlight: document.getElementById("deleg-spotlight"),
-    spotlightRailCount: document.getElementById("spotlight-rail-count"),
-    spotlightPillRail: document.getElementById("spotlight-pill-rail"),
-    btnSpotlightAuto: document.getElementById("btn-spotlight-auto"),
-    spotlightDeck: document.getElementById("spotlight-deck"),
+    glassHud: document.getElementById("glass-hud"),
+    glassHudTabs: document.getElementById("glass-hud-tabs"),
+    glassHudModelPill: document.getElementById("glass-hud-model-pill"),
+    glassHudModelLabel: document.getElementById("glass-hud-model-label"),
+    glassHudActions: document.getElementById("glass-hud-actions"),
+    btnGlassHudCollapse: document.getElementById("btn-glass-hud-collapse"),
+    glassHudBody: document.getElementById("glass-hud-body"),
     office3dStage: document.getElementById("office3d-stage"),
     office3dCanvasHost: document.getElementById("office3d-canvas-host"),
     office3dOverlay: document.getElementById("office3d-overlay"),
@@ -1303,13 +1306,12 @@
       );
     } catch {
       // Fallback gracefully if WebGL is unavailable
-      if (els.office3dSub) els.office3dSub.textContent = "3D WebGL unavailable — using Spotlight & DAG";
+      if (els.office3dSub) els.office3dSub.textContent = "3D WebGL unavailable — using HUD & DAG";
     }
   }
 
   function selectStageNode(id) {
     state.selectedId = id;
-    state.spotlightPinnedId = id;
     state.selectedLogFile = null;
     state.selectedBriefFile = null;
     state.inspDocMode = "log";
@@ -1348,180 +1350,105 @@
     return "#64748b";
   }
 
-  function spotlightLogCacheKey(relPath) {
-    return `${state.projectId || ""}::${relPath}`;
+  function stageGateBadge(n) {
+    const subs = n.substeps || [];
+    if (n.status === "failed" || subs.some((s) => s.status === "failed")) {
+      return { label: "Gate: Failed", cls: "gate-failed" };
+    }
+    if (n.status === "completed" || n.status === "merged") {
+      return { label: "Gate: Approved", cls: "gate-approved" };
+    }
+    const runningSub = subs.find((s) => s.status === "running");
+    if (runningSub) {
+      return { label: `Gate: ${runningSub.label}`, cls: "gate-review" };
+    }
+    if (n.status === "running") {
+      return { label: "Gate: Review", cls: "gate-review" };
+    }
+    if (n.status === "ready") {
+      return { label: "Gate: Ready", cls: "gate-ready" };
+    }
+    return { label: "Gate: Pending", cls: "gate-pending" };
   }
 
-  async function fetchSpotlightLog(node) {
-    if (!node || !node.runs || !node.runs.length) return;
-    const latestRun = node.runs[node.runs.length - 1];
-    const relPath = latestRun && latestRun.rel_path;
-    if (!relPath) return;
-
-    const key = spotlightLogCacheKey(relPath);
-    const cached = state.spotlightLogs[key];
-    const now = Date.now();
-    const staleMs = node.status === "running" ? 3500 : 30000;
-    if (cached && (cached.loading || now - cached.fetchedAt < staleMs)) return;
-
-    state.spotlightLogs[key] = {
-      text: cached ? cached.text : "",
-      fetchedAt: cached ? cached.fetchedAt : 0,
-      loading: true,
-    };
-
-    try {
-      const url = `/api/log${buildQuery({ project: state.projectId, file: relPath, tail: 28 })}`;
-      const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) {
-        state.spotlightLogs[key].loading = false;
-        return;
-      }
-      const data = await res.json();
-      const rawLines = String(data.content || "")
-        .replace(/\r/g, "")
-        .split("\n")
-        .filter((line, idx, arr) => line.trim() !== "" || idx < arr.length - 1);
-      const tailText = rawLines.slice(-14).join("\n") || "(log file is empty)";
-      state.spotlightLogs[key] = {
-        text: tailText,
-        fetchedAt: Date.now(),
-        loading: false,
-      };
-      if (els.spotlightDeck) {
-        const pre = els.spotlightDeck.querySelector(`[data-spotlight-log-id="${CSS.escape(node.id)}"]`);
-        if (pre) {
-          pre.textContent = tailText;
-          pre.scrollTop = pre.scrollHeight;
-        }
-      }
-    } catch {
-      if (state.spotlightLogs[key]) state.spotlightLogs[key].loading = false;
+  function stageHudStatusBadge(n) {
+    if (n.status === "completed" || n.status === "merged") {
+      return { label: "Completed", cls: "hud-st-done", progress: false };
     }
+    if (n.status === "running") {
+      return { label: "In Progress", cls: "hud-st-running", progress: true };
+    }
+    if (n.status === "ready") {
+      return { label: "Ready", cls: "hud-st-ready", progress: false };
+    }
+    if (n.status === "failed") {
+      return { label: "Failed", cls: "hud-st-failed", progress: false };
+    }
+    if (n.status === "blocked") {
+      return { label: "Blocked", cls: "hud-st-waiting", progress: false };
+    }
+    return { label: "Waiting", cls: "hud-st-waiting", progress: false };
   }
 
-  function buildSpotlightTerminal(node, timeline) {
-    const runs = node.runs || [];
-    if (runs.length) {
-      const latestRun = runs[runs.length - 1];
-      const relPath = latestRun && latestRun.rel_path;
-      const fileLabel = relPath ? relPath.split("/").pop() : "run.log";
-      const key = relPath ? spotlightLogCacheKey(relPath) : "";
-      const cached = key ? state.spotlightLogs[key] : null;
-      return {
-        label: node.status === "running" ? "LIVE LOG" : "RUN LOG",
-        source: fileLabel,
-        live: node.status === "running",
-        text: cached && cached.text ? cached.text : `Loading ${fileLabel}...`,
-      };
+  function pickHudTargetNode(nodes) {
+    if (!nodes.length) return null;
+    if (state.selectedId) {
+      const sel = nodes.find((n) => n.id === state.selectedId);
+      if (sel) return sel;
     }
-
-    const lines = [];
-    const branchPart = node.branch ? ` --branch ${node.branch}` : "";
-    lines.push(`$ stage ${node.id}${branchPart}`);
-
-    if (node.live && (node.live.status_line || node.live.activity || node.live.pid)) {
-      const liveMsg = node.live.status_line || node.live.activity || `PID ${node.live.pid} running`;
-      lines.push(`● [LIVE] ${liveMsg}`);
-    }
-
-    const matchingTl = (timeline || []).filter(
-      (e) => (e.ticket && e.ticket === node.id) || (e.role && node.owner && e.role.toLowerCase() === node.owner.toLowerCase())
+    return (
+      nodes.find((n) => n.status === "running") ||
+      nodes.find((n) => n.status === "failed") ||
+      nodes.find((n) => n.status === "ready") ||
+      nodes[0]
     );
-    if (matchingTl.length) {
-      for (const e of matchingTl.slice(0, 4).reverse()) {
-        const ts = (e.time || "").slice(11, 19);
-        lines.push(`[${ts || "--:--:--"}] ${(e.type || "info").toUpperCase()}: ${e.message}`);
-      }
-    }
-
-    const substeps = node.substeps || [];
-    if (substeps.length) {
-      for (const s of substeps.slice(0, 5)) {
-        const icon =
-          s.status === "completed" || s.status === "pass"
-            ? "✓"
-            : s.status === "running"
-            ? "●"
-            : s.status === "failed"
-            ? "✗"
-            : "○";
-        lines.push(`${icon} ${s.label}${s.detail ? ` — ${s.detail}` : ""}`);
-      }
-    } else {
-      if (node.depends_on && node.depends_on.length) {
-        lines.push(`› depends_on: ${node.depends_on.join(", ")}`);
-      }
-      if (node.block_reason) {
-        lines.push(`! blocked: ${node.block_reason}`);
-      } else if (node.status === "ready") {
-        lines.push(`▶ ready to start · click Start below or enable Auto-Start PRs`);
-      } else if (node.status === "completed" || node.status === "merged") {
-        lines.push(`✓ stage completed${node.scope ? ` · ${node.scope.slice(0, 96)}` : ""}`);
-      } else if (node.scope) {
-        lines.push(`› ${node.scope.slice(0, 120)}`);
-      }
-    }
-
-    return {
-      label: node.status === "running" ? "LIVE CONSOLE" : "STAGE CONSOLE",
-      source: node.branch || node.group_name || node.runtime || "pipeline",
-      live: node.status === "running",
-      text: lines.join("\n"),
-    };
   }
 
-  function selectSpotlightCards(nodes, pinnedId) {
+  function selectHudActiveRows(nodes) {
     const picked = [];
     const seen = new Set();
-    const add = (node, badge, badgeCls, isPinned = false) => {
-      if (!node || seen.has(node.id)) return;
-      seen.add(node.id);
-      picked.push({ node, badge, badgeCls, isPinned });
+    const add = (n) => {
+      if (!n || seen.has(n.id)) return;
+      seen.add(n.id);
+      picked.push(n);
     };
-
-    const pinned = pinnedId ? nodes.find((n) => n.id === pinnedId) : null;
-    if (pinned) {
-      const b = pinned.status === "running" ? "LIVE · FOCUSED" : "FOCUSED";
-      const cls = pinned.status === "running" ? "badge-live" : "badge-focused";
-      add(pinned, b, cls, true);
-    }
-
-    for (const n of nodes) {
-      if (n.status === "running") add(n, "LIVE", "badge-live");
-    }
-
-    const targetCount = Math.max(3, picked.length);
-    for (const n of nodes) {
-      if (picked.length >= targetCount) break;
-      if (n.status === "failed") add(n, "FAILED", "badge-fail");
-    }
-    for (const n of nodes) {
-      if (picked.length >= targetCount) break;
-      if (n.status === "ready") add(n, "UP NEXT", "badge-ready");
-    }
-
-    // Fill remaining spotlight slots with latest completed stage and/or upcoming queued stage
     const completed = nodes.filter((n) => n.status === "completed" || n.status === "merged");
-    if (picked.length < targetCount && completed.length) {
-      add(completed[completed.length - 1], "LAST DONE", "badge-done");
-    }
-    for (const n of nodes) {
-      if (picked.length >= targetCount) break;
-      if (n.status === "pending" || n.status === "blocked") add(n, "QUEUED", "badge-queued");
-    }
-    for (let i = completed.length - 2; i >= 0 && picked.length < targetCount; i--) {
-      add(completed[i], "DONE", "badge-done");
-    }
+    if (completed.length) add(completed[completed.length - 1]);
+    for (const n of nodes) if (n.status === "running") add(n);
+    for (const n of nodes) if (n.status === "failed") add(n);
+    for (const n of nodes) if (n.status === "ready" && picked.length < 4) add(n);
+    for (const n of nodes) if (picked.length < 3) add(n);
+    // Keep original pipeline order for crisp readability
+    const order = new Map(nodes.map((n, i) => [n.id, i]));
+    picked.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
     return picked;
   }
 
-  function stagePillIcon(status) {
-    if (status === "running") return "●";
-    if (status === "completed" || status === "merged") return "✓";
-    if (status === "ready") return "▶";
-    if (status === "failed") return "!";
-    return "○";
+  function renderGlassHudRow(n, indexNum) {
+    const colHex = roleDotColor(n.owner);
+    const gate = stageGateBadge(n);
+    const st = stageHudStatusBadge(n);
+    const selCls = n.id === state.selectedId ? "selected" : "";
+    const numStr = String(indexNum + 1).padStart(2, "0");
+    return `
+      <div class="glass-hud-row status-${esc(n.status)} ${selCls}" data-id="${esc(n.id)}">
+        <span class="gh-num">${numStr}</span>
+        <div class="gh-main">
+          <span class="gh-title">${esc(n.title)}</span>
+          <span class="gh-id">${esc(n.id)}</span>
+        </div>
+        <span class="gh-agent" title="${esc(n.owner)}">
+          <span class="gh-status-dot status-${esc(n.status)}"></span>
+          <span class="gh-avatar" style="background:${colHex}">${esc((n.owner || "A").slice(0, 1).toUpperCase())}</span>
+          <span class="gh-role-name">${esc(n.owner)}</span>
+        </span>
+        <span class="gh-gate ${esc(gate.cls)}">${esc(gate.label)}</span>
+        <span class="gh-status ${esc(st.cls)}">
+          <span>${esc(st.label)}</span>
+          ${st.progress ? '<span class="gh-prog-track"><span class="gh-prog-bar"></span></span>' : ""}
+        </span>
+      </div>
+    `;
   }
 
   function renderDelegationView(d) {
@@ -1529,12 +1456,8 @@
     ensureOffice3D();
 
     const nodes = d.nodes || [];
-    if (state.spotlightPinnedId && !nodes.some((n) => n.id === state.spotlightPinnedId)) {
-      state.spotlightPinnedId = null;
-    }
-    const activeFocusId = state.spotlightPinnedId || state.selectedId;
     if (state.office3d) {
-      state.office3d.updateFromState(d, activeFocusId);
+      state.office3d.updateFromState(d, state.selectedId);
     }
     if (els.office3dTeamPill) {
       const runningCount = nodes.filter((n) => n.status === "running").length;
@@ -1637,147 +1560,98 @@
       }
     }
 
-    // Option #4: Active Focus Deck + Mini Stage Pill Rail (Spotlight Console)
-    if (els.delegSpotlight && els.spotlightPillRail && els.spotlightDeck) {
-      const spotlightItems = selectSpotlightCards(nodes, state.spotlightPinnedId);
-      const inDeckIds = new Set(spotlightItems.map((item) => item.node.id));
-
-      if (els.spotlightRailCount) {
-        els.spotlightRailCount.textContent = String(nodes.length);
+    // Option #10: Floating Frosted-Glass Bottom Command HUD
+    if (els.glassHud && els.glassHudBody) {
+      els.glassHud.classList.toggle("hidden", Boolean(state.glassHudHidden));
+      els.glassHud.classList.toggle("collapsed", Boolean(state.glassHudCollapsed));
+      if (els.btnGlassHudCollapse) {
+        els.btnGlassHudCollapse.textContent = state.glassHudCollapsed ? "▴" : "▾";
       }
-      if (els.btnSpotlightAuto) {
-        els.btnSpotlightAuto.style.display = state.spotlightPinnedId ? "" : "none";
-      }
-
-      // 1. Mini Stage Pill Rail (ordered left-to-right in exact execution order)
-      els.spotlightPillRail.innerHTML = nodes.length
-        ? nodes
-            .map((n) => {
-              const isActive = n.id === state.spotlightPinnedId;
-              const inDeck = inDeckIds.has(n.id);
-              const roleCol = roleDotColor(n.owner);
-              return `
-                <button
-                  class="stage-pill status-${esc(n.status)} ${inDeck ? "in-deck" : ""} ${isActive ? "active" : ""}"
-                  data-id="${esc(n.id)}"
-                  type="button"
-                  title="${esc(n.id)} · ${esc(n.title)} (${esc(n.owner)} · ${esc(n.status)})"
-                >
-                  <span class="stage-pill-dot status-${esc(n.status)}"></span>
-                  <span class="stage-pill-id">${esc(n.id)}</span>
-                  <span class="stage-pill-role-dot" style="background:${roleCol}"></span>
-                  <span class="stage-pill-glyph">${stagePillIcon(n.status)}</span>
-                </button>
-              `;
-            })
-            .join("")
-        : `<span class="spotlight-rail-empty">No stages for this version</span>`;
-
-      els.spotlightPillRail.querySelectorAll(".stage-pill").forEach((pill) => {
-        pill.addEventListener("click", () => {
-          const id = pill.dataset.id;
-          state.spotlightPinnedId = id;
-          if (els.inspector && !els.inspector.classList.contains("collapsed")) {
-            selectStageNode(id);
-          } else if (state.data) {
-            renderDelegationView(state.data);
-          }
+      if (els.glassHudTabs) {
+        els.glassHudTabs.querySelectorAll(".glass-hud-tab").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.hudTab === state.glassHudTab);
         });
-      });
+      }
 
-      // 2. Active Focus Deck (2-3 Large Spotlight Cards with Embedded Mini Live Terminal)
-      if (!spotlightItems.length) {
-        els.spotlightDeck.innerHTML = `<div class="kanban-empty" style="grid-column:1 / -1;">NO OPEN STAGES TO SPOTLIGHT</div>`;
-      } else {
-        const timeline = d.timeline || [];
-        els.spotlightDeck.innerHTML = spotlightItems
-          .map(({ node: n, badge, badgeCls, isPinned }) => {
+      const targetNode = pickHudTargetNode(nodes);
+      if (els.glassHudModelLabel) {
+        if (targetNode) {
+          const ml = formatModelLabel(targetNode.model, targetNode.thinking, targetNode.provider);
+          els.glassHudModelLabel.textContent = ml ? `Model: ${ml}` : `Model: ${targetNode.id}`;
+        } else {
+          els.glassHudModelLabel.textContent = "Model: Auto";
+        }
+      }
+      if (els.glassHudActions) {
+        els.glassHudActions.innerHTML = targetNode ? renderStageActionsHtml(targetNode, "glass-hud-stage-actions") : "";
+        bindStageActionButtons(els.glassHudActions);
+      }
+
+      const indexMap = new Map(nodes.map((n, i) => [n.id, i]));
+      const ver = d.project && d.project.version ? d.project.version : "";
+
+      if (!nodes.length) {
+        els.glassHudBody.innerHTML = `<div class="kanban-empty">NO OPEN PR STAGES YET</div>`;
+      } else if (state.glassHudTab === "active") {
+        const rows = selectHudActiveRows(nodes);
+        els.glassHudBody.innerHTML = rows.map((n) => renderGlassHudRow(n, indexMap.get(n.id) ?? 0)).join("");
+      } else if (state.glassHudTab === "all") {
+        els.glassHudBody.innerHTML = nodes.map((n, idx) => renderGlassHudRow(n, idx)).join("");
+      } else if (state.glassHudTab === "gates") {
+        const withGates = nodes.filter((n) => n.substeps && n.substeps.length);
+        const list = withGates.length ? withGates : nodes;
+        els.glassHudBody.innerHTML = list
+          .map((n) => {
             const colHex = roleDotColor(n.owner);
-            const selCls = n.id === state.selectedId || isPinned ? "selected" : "";
-            const term = buildSpotlightTerminal(n, timeline);
-            const depsText =
-              n.depends_on && n.depends_on.length
-                ? `After ${n.depends_on.slice(0, 2).join(", ")}${n.depends_on.length > 2 ? ` +${n.depends_on.length - 2}` : ""}`
-                : "";
+            const gate = stageGateBadge(n);
+            const selCls = n.id === state.selectedId ? "selected" : "";
             return `
-              <article class="spotlight-card status-${esc(n.status)} ${selCls}" data-id="${esc(n.id)}">
-                <div class="spotlight-card-head">
-                  <div class="spotlight-card-head-left">
-                    <span class="spotlight-id">${esc(n.id)}</span>
-                    <span class="status-pill ${esc(n.status)}">${esc(n.status.toUpperCase())}</span>
-                    <span class="spotlight-badge ${esc(badgeCls)}">${esc(badge)}</span>
-                  </div>
-                  <div class="spotlight-card-head-right">
-                    ${isPinned ? `<button class="spotlight-unpin-btn" data-unpin="${esc(n.id)}" type="button" title="Unpin from focus">×</button>` : ""}
-                    <button class="spotlight-inspect-btn" data-inspect="${esc(n.id)}" type="button" title="Open full Inspector">Inspect ↗</button>
-                  </div>
+              <div class="glass-hud-gate-card ${selCls}" data-id="${esc(n.id)}">
+                <div class="gh-gate-card-head">
+                  <span class="gh-id">${esc(n.id)}</span>
+                  <span class="gh-title">${esc(n.title)}</span>
+                  <span class="gh-agent"><span class="gh-avatar" style="background:${colHex}">${esc((n.owner || "A").slice(0, 1).toUpperCase())}</span></span>
+                  <span class="gh-gate ${esc(gate.cls)}">${esc(gate.label)}</span>
                 </div>
-
-                <div class="spotlight-title">${esc(n.title)}</div>
-
-                <div class="spotlight-meta-row">
-                  <span class="spotlight-role-chip">
-                    <span class="dot" style="background:${colHex}"></span>
-                    <span>${esc(n.owner)}</span>
-                  </span>
-                  ${n.group_name ? `<span class="spotlight-meta-chip">${esc(n.group_name)}</span>` : ""}
-                  ${n.branch ? `<span class="spotlight-meta-chip mono">${esc(n.branch)}</span>` : ""}
-                  ${depsText ? `<span class="spotlight-meta-chip">${esc(depsText)}</span>` : ""}
-                </div>
-
                 ${renderNodeSubsteps(n)}
-
-                <div class="spotlight-term ${term.live ? "is-live" : ""}">
-                  <div class="spotlight-term-bar">
-                    <span class="spotlight-term-dots"><i></i><i></i><i></i></span>
-                    <span class="spotlight-term-label">${term.live ? '<span class="term-live-dot"></span>' : ""}${esc(term.label)}</span>
-                    <span class="spotlight-term-src">${esc(term.source)}</span>
-                  </div>
-                  <pre class="spotlight-term-body" data-spotlight-log-id="${esc(n.id)}">${esc(term.text)}</pre>
-                </div>
-
-                <div class="spotlight-card-foot">
-                  ${renderNodeModelPicker(n)}
-                  ${renderStageActionsHtml(n, "node-stage-actions")}
-                </div>
-              </article>
+              </div>
             `;
           })
           .join("");
-
-        els.spotlightDeck.querySelectorAll(".spotlight-inspect-btn").forEach((btn) => {
-          btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            selectStageNode(btn.dataset.inspect);
-          });
-        });
-        els.spotlightDeck.querySelectorAll(".spotlight-unpin-btn").forEach((btn) => {
-          btn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            state.spotlightPinnedId = null;
-            if (state.data) renderDelegationView(state.data);
-          });
-        });
-        els.spotlightDeck.querySelectorAll(".spotlight-card").forEach((card) => {
-          card.addEventListener("click", (e) => {
-            if (e.target.closest("button, select, input, a, .spotlight-term")) return;
-            selectStageNode(card.dataset.id);
-          });
-        });
-
-        bindModelSelectContainer(els.spotlightDeck, d.project && d.project.version ? d.project.version : "");
-        bindStageActionButtons(els.spotlightDeck);
-
-        // Scroll mini terminals to bottom & fetch live run logs in background
-        els.spotlightDeck.querySelectorAll(".spotlight-term-body").forEach((pre) => {
-          pre.scrollTop = pre.scrollHeight;
-        });
-        for (const { node } of spotlightItems) {
-          if (node.runs && node.runs.length) {
-            fetchSpotlightLog(node);
-          }
-        }
+      } else if (state.glassHudTab === "models") {
+        els.glassHudBody.innerHTML = nodes
+          .map((n) => {
+            const colHex = roleDotColor(n.owner);
+            const selCls = n.id === state.selectedId ? "selected" : "";
+            return `
+              <div class="glass-hud-model-card ${selCls}" data-id="${esc(n.id)}">
+                <div class="gh-model-card-top">
+                  <span class="gh-id">${esc(n.id)}</span>
+                  <span class="gh-title">${esc(n.title)}</span>
+                  <span class="gh-agent">
+                    <span class="gh-avatar" style="background:${colHex}">${esc((n.owner || "A").slice(0, 1).toUpperCase())}</span>
+                    <span class="gh-role-name">${esc(n.owner)}</span>
+                  </span>
+                  <span class="status-pill ${esc(n.status)}">${esc(n.status.toUpperCase())}</span>
+                </div>
+                <div class="gh-model-card-controls">
+                  ${renderNodeModelPicker(n)}
+                  ${renderStageActionsHtml(n, "node-stage-actions")}
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+        bindModelSelectContainer(els.glassHudBody, ver);
+        bindStageActionButtons(els.glassHudBody);
       }
+
+      els.glassHudBody.querySelectorAll(".glass-hud-row, .glass-hud-gate-card, .glass-hud-model-card").forEach((el) => {
+        el.addEventListener("click", (e) => {
+          if (e.target.closest("button, select, input, a")) return;
+          selectStageNode(el.dataset.id);
+        });
+      });
     }
   }
 
@@ -1793,7 +1667,7 @@
     if (els.dagScroll) els.dagScroll.style.display = isDeleg ? "none" : "";
     if (els.canvasHint) {
       els.canvasHint.textContent = isDeleg
-        ? "Drag to orbit 3D office · Click any stage pill or 3D agent to spotlight, inspect & control"
+        ? "Drag to orbit 3D office · Click any agent or floating HUD row to inspect & control"
         : "Click any agent card to inspect live file edits, commits & logs";
     }
     if (state.data) {
@@ -2989,16 +2863,32 @@
       if (state.office3d) state.office3d.resetCamera();
     });
   }
-  if (els.btnOffice3dExpand && els.office3dStage) {
+  if (els.btnOffice3dExpand) {
     els.btnOffice3dExpand.addEventListener("click", () => {
-      const exp = els.office3dStage.classList.toggle("expanded");
-      els.btnOffice3dExpand.textContent = exp ? "⤡ Compact" : "⤢ Expand";
-      if (state.office3d) setTimeout(() => state.office3d.resize(), 220);
+      state.glassHudHidden = !state.glassHudHidden;
+      els.btnOffice3dExpand.textContent = state.glassHudHidden ? "◫ Show HUD" : "◫ Hide HUD";
+      if (state.data) renderDelegationView(state.data);
     });
   }
-  if (els.btnSpotlightAuto) {
-    els.btnSpotlightAuto.addEventListener("click", () => {
-      state.spotlightPinnedId = null;
+  if (els.glassHudTabs) {
+    els.glassHudTabs.querySelectorAll(".glass-hud-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.glassHudTab = btn.dataset.hudTab;
+        state.glassHudCollapsed = false;
+        if (state.data) renderDelegationView(state.data);
+      });
+    });
+  }
+  if (els.glassHudModelPill) {
+    els.glassHudModelPill.addEventListener("click", () => {
+      state.glassHudTab = state.glassHudTab === "models" ? "active" : "models";
+      state.glassHudCollapsed = false;
+      if (state.data) renderDelegationView(state.data);
+    });
+  }
+  if (els.btnGlassHudCollapse) {
+    els.btnGlassHudCollapse.addEventListener("click", () => {
+      state.glassHudCollapsed = !state.glassHudCollapsed;
       if (state.data) renderDelegationView(state.data);
     });
   }
