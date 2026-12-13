@@ -2117,7 +2117,7 @@ ARCH_STEP_COLD_RE = re.compile(
     re.IGNORECASE,
 )
 ARCH_STEP_APPROVED_RE = re.compile(
-    r"\[ARCHITECT-STEP\]\s*APPROVED:\s*pushed=(\w+)(?:\s+delegated_decisions=(\d+))?",
+    r"\[ARCHITECT-STEP\]\s*(?:PUSHED|APPROVED):\s*pushed=(\w+)(?:\s+delegated_decisions=(\d+))?",
     re.IGNORECASE,
 )
 SPEC_APPROVED_RE = re.compile(r"^\s*\*{0,2}Status\s*:?\*{0,2}\s*:?\s*Approved\b", re.IGNORECASE | re.MULTILINE)
@@ -2625,8 +2625,7 @@ def parse_architect_substeps(
         cold_status = "pending"
         cold_detail = "Read-only review"
 
-    # 4. Approve, Push & Delegated Product Decisions
-    spec_approved = bool(spec_text and SPEC_APPROVED_RE.search(spec_text))
+    # 4. Push & Direct Handoff (no separate technical-spec approval step required)
     app_m = list(ARCH_STEP_APPROVED_RE.finditer(log_text))
     delegated_count = 0
     if app_m:
@@ -2637,24 +2636,24 @@ def parse_architect_substeps(
         delegated_count = len(re.findall(r"Delegated\s+Architect\s+Decision", spec_text, re.I))
 
     pushed = bool(app_m and app_m[-1].group(1).lower() in ("yes", "true", "1")) or ("git push" in log_text and arch_status == "completed")
-    if spec_approved and (pushed or arch_status == "completed"):
-        approve_status = "completed"
-        approve_detail = "Approved & Pushed" if pushed else "Approved"
-    elif spec_approved:
-        approve_status = "running" if arch_status == "running" else "completed"
-        approve_detail = "Approved"
+    if pushed or (arch_status == "completed" and has_spec):
+        handoff_status = "completed"
+        handoff_detail = "Pushed · Ready for Orch" if pushed else "Ready for Orchestrator"
+    elif arch_status == "running" and gates_status == "completed" and cold_status == "completed":
+        handoff_status = "running"
+        handoff_detail = "Pushing & handing off..."
     elif arch_status == "failed":
-        approve_status = "failed"
-        approve_detail = "Not approved"
+        handoff_status = "failed"
+        handoff_detail = "Handoff blocked"
     else:
-        approve_status = "pending"
-        approve_detail = "Pending approval"
+        handoff_status = "pending"
+        handoff_detail = "Auto-handoff after review"
 
     substeps = [
         {"id": "draft", "label": "Draft Spec", "status": draft_status, "detail": draft_detail},
         {"id": "gates", "label": "Quality Gates", "status": gates_status, "detail": gates_detail},
         {"id": "cold-review", "label": "Cold Review", "status": cold_status, "detail": cold_detail},
-        {"id": "approve", "label": "Approve & Push", "status": approve_status, "detail": approve_detail},
+        {"id": "handoff", "label": "Push & Handoff", "status": handoff_status, "detail": handoff_detail},
     ]
 
     return {
@@ -2669,8 +2668,7 @@ def parse_architect_substeps(
             "summary": cold_summary,
         },
         "approval": {
-            "status": approve_status,
-            "spec_approved": spec_approved,
+            "status": handoff_status,
             "pushed": pushed,
             "delegated_decisions": delegated_count,
             "handoff_note": handoff_note,
@@ -3212,7 +3210,7 @@ def collect_state(
             f"Technical Spec, Gates & Cold Review ({version})",
             "Software Architect",
             "software-architect",
-            f"Drafts docs/specs/{version}-technical-spec.md from {version}-spec PR, runs requirements-architecture & security-privacy gates + cold read-only sub-agent review, resolves findings, approves & pushes.",
+            f"Drafts docs/specs/{version}-technical-spec.md from {version}-spec PR, runs requirements-architecture & security-privacy gates + cold read-only sub-agent review, resolves findings, pushes & hands off directly to Orchestrator.",
             ["PR-SPEC"],
             1,
             "Software Architect",

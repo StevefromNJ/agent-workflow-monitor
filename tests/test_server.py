@@ -399,7 +399,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                         "- **Decision:** **PASS** (exit code `0`)",
                         "- **Findings:** Critical=0, High=0, Medium=0, Low=0",
                         "[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=RESOLVED findings=3 summary=Fixed ARCH-004 owns overlap and PT-15 threshold",
-                        "[ARCHITECT-STEP] APPROVED: pushed=yes delegated_decisions=1",
+                        "[ARCHITECT-STEP] PUSHED: pushed=yes delegated_decisions=1",
                     ]
                 )
                 + "\n",
@@ -408,9 +408,9 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             details = server.parse_architect_substeps(
                 orch_dir=orch,
                 arch_runs=[{"rel_path": "v0.2.0/SOFTWARE-ARCHITECT-20261213-020000.log"}],
-                arch_state={"status": "completed", "handoff_note": "Technical spec verified (Approved + quality gates PASS)."},
+                arch_state={"status": "completed", "handoff_note": "Technical spec verified (quality gates PASS) — handing off to Orchestrator."},
                 arch_status="completed",
-                spec_text="# v0.2.0 Technical Spec\n**Status:** Approved\nDelegated Architect Decision: Capped lanterns at 40.\n",
+                spec_text="# v0.2.0 Technical Spec\nDelegated Architect Decision: Capped lanterns at 40.\n",
                 spec_tickets=[{"id": "ARCH-001"}, {"id": "ARCH-002"}],
             )
             by_step = {s["id"]: s for s in details["substeps"]}
@@ -422,7 +422,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(by_step["cold-review"]["status"], "completed")
             self.assertEqual(details["cold_review"]["passes"], 1)
             self.assertEqual(details["cold_review"]["findings"], 3)
-            self.assertEqual(by_step["approve"]["status"], "completed")
+            self.assertEqual(by_step["handoff"]["status"], "completed")
             self.assertEqual(details["approval"]["delegated_decisions"], 1)
 
     def test_ticket_and_review_stage_substeps_extract_shift_left_gates(self) -> None:
