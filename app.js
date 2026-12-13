@@ -88,7 +88,6 @@
     autoStartPrs: document.getElementById("auto-start-prs"),
     autoStartLabel: document.getElementById("auto-start-label"),
     autoRefresh: document.getElementById("auto-refresh"),
-    btnPmChat: document.getElementById("btn-pm-chat"),
     pmChatDrawer: document.getElementById("pm-chat-drawer"),
     pmChatSub: document.getElementById("pm-chat-sub"),
     pmChatMessages: document.getElementById("pm-chat-messages"),
@@ -1311,6 +1310,16 @@
     }
   }
 
+  function openAgentInHub(agentId) {
+    state.hubSelectedAgent = agentId || "default";
+    if (window.innerWidth <= 768 && els.mobileNav) {
+      const agTab = els.mobileNav.querySelector('[data-view="agents"]');
+      if (agTab) agTab.click();
+    } else {
+      setActivePage("agents");
+    }
+  }
+
   function ensureOffice3D() {
     if (state.office3d || !els.office3dCanvasHost || !els.office3dOverlay) return;
     if (typeof window.createAgentOffice3D !== "function") return;
@@ -1322,7 +1331,7 @@
           if (nodeId) {
             selectStageNode(nodeId);
           } else if (roleKey === "product-manager") {
-            setPmChatOpen(true);
+            openAgentInHub("product-manager");
           }
         }
       );
@@ -2471,15 +2480,7 @@
     els.inspBody.scrollTop = prevInspScroll;
     const openPmBtn = document.getElementById("btn-insp-open-pm");
     if (openPmBtn) {
-      openPmBtn.addEventListener("click", () => {
-        if (window.innerWidth <= 768 && els.mobileNav) {
-          state.hubSelectedAgent = "product-manager";
-          const agTab = els.mobileNav.querySelector('[data-view="agents"]');
-          if (agTab) agTab.click();
-        } else {
-          setPmChatOpen(true);
-        }
-      });
+      openPmBtn.addEventListener("click", () => openAgentInHub("product-manager"));
     }
     bindModelSelectContainer(els.inspBody, d.project && d.project.version ? d.project.version : "");
     bindStageActionButtons(els.inspBody);
@@ -2760,9 +2761,6 @@
     if (ev.key === "Escape") closeLightbox();
   });
 
-  if (els.btnPmChat) {
-    els.btnPmChat.addEventListener("click", () => setPmChatOpen(!state.pmChatOpen));
-  }
   if (els.btnPmClose) {
     els.btnPmClose.addEventListener("click", () => setPmChatOpen(false));
   }

@@ -1,0 +1,1020 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { execFileSync } from "node:child_process";
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const INDEX_HTML = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
+const APP_JS = fs.readFileSync(path.join(ROOT, "app.js"), "utf8");
+const OFFICE3D_JS = fs.readFileSync(path.join(ROOT, "office3d.js"), "utf8");
+const STYLES_CSS = fs.readFileSync(path.join(ROOT, "styles.css"), "utf8");
+
+// ---------- Lightweight HTML-parsing DOM harness for real app.js execution ----------
+
+const VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+
+function decodeHtml(s) {
+  return String(s)
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function parseAttributes(raw) {
+  const attrs = new Map();
+  const re = /([A-Za-z0-9_:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    const name = m[1].toLowerCase();
+    const val = m[2] ?? m[3] ?? m[4] ?? "";
+    attrs.set(name, decodeHtml(val));
+  }
+  return attrs;
+}
+
+class MiniClassList {
+  constructor(el) {
+    this.el = el;
+  }
+  _set() {
+    const raw = this.el.getAttribute("class") || "";
+    return new Set(raw.split(/\s+/).filter(Boolean));
+  }
+  _save(set) {
+    this.el.setAttribute("class", Array.from(set).join(" "));
+  }
+  add(...names) {
+    const s = this._set();
+    for (const n of names) if (n) s.add(n);
+    this._save(s);
+  }
+  remove(...names) {
+    const s = this._set();
+    for (const n of names) s.delete(n);
+    this._save(s);
+  }
+  contains(name) {
+    return this._set().has(name);
+  }
+  toggle(name, force) {
+    const s = this._set();
+    const shouldHave = force !== undefined ? Boolean(force) : !s.has(name);
+    if (shouldHave) s.add(name);
+    else s.delete(name);
+    this._save(s);
+    return shouldHave;
+  }
+}
+
+class MiniElement {
+  constructor(tagName, ownerDocument) {
+    this.tagName = tagName.toUpperCase();
+    this.ownerDocument = ownerDocument;
+    this.attributes = new Map();
+    this.children = [];
+    this.parentElement = null;
+    this.style = {};
+    this._text = "";
+    this._value = undefined;
+    this._checked = undefined;
+    this._listeners = new Map();
+    this.scrollTop = 0;
+    this.scrollHeight = 400;
+    this.scrollWidth = 900;
+    this.clientHeight = 400;
+    this.clientWidth = 900;
+    this.classList = new MiniClassList(this);
+    this.dataset = new Proxy(
+      {},
+      {
+        get: (_, prop) => {
+          const attr = "data-" + String(prop).replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+          return this.attributes.get(attr);
+        },
+        set: (_, prop, val) => {
+          const attr = "data-" + String(prop).replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+          this.attributes.set(attr, String(val));
+          return true;
+        },
+      }
+    );
+  }
+
+  get id() {
+    return this.attributes.get("id") || "";
+  }
+  set id(v) {
+    this.attributes.set("id", String(v));
+  }
+  get className() {
+    return this.attributes.get("class") || "";
+  }
+  set className(v) {
+    this.attributes.set("class", String(v));
+  }
+  get disabled() {
+    return this.attributes.has("disabled");
+  }
+  set disabled(v) {
+    if (v) this.attributes.set("disabled", "");
+    else this.attributes.delete("disabled");
+  }
+  get checked() {
+    if (this._checked !== undefined) return this._checked;
+    return this.attributes.has("checked");
+  }
+  set checked(v) {
+    this._checked = Boolean(v);
+    if (v) this.attributes.set("checked", "");
+    else this.attributes.delete("checked");
+  }
+  get value() {
+    if (this._value !== undefined) return this._value;
+    if (this.tagName === "SELECT") {
+      const opts = this.querySelectorAll("option");
+      const sel = opts.find((o) => o.attributes.has("selected")) || opts[0];
+      return sel ? sel.value : "";
+    }
+    if (this.attributes.has("value")) return this.attributes.get("value");
+    return this.textContent;
+  }
+  set value(v) {
+    this._value = String(v);
+    if (this.tagName === "SELECT") {
+      for (const o of this.querySelectorAll("option")) {
+        if (o.value === this._value) o.attributes.set("selected", "");
+        else o.attributes.delete("selected");
+      }
+    }
+  }
+  get src() {
+    return this.attributes.get("src") || "";
+  }
+  set src(v) {
+    this.attributes.set("src", String(v));
+  }
+  get options() {
+    return this.querySelectorAll("option");
+  }
+  get textContent() {
+    if (!this.children.length) return this._text;
+    return this._text + this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(v) {
+    this.children = [];
+    this._text = String(v ?? "");
+  }
+  get innerHTML() {
+    return this._rawHtml || this.textContent;
+  }
+  set innerHTML(html) {
+    this._rawHtml = String(html ?? "");
+    this.children = [];
+    this._text = "";
+    this._value = undefined;
+    parseHtmlInto(this._rawHtml, this, this.ownerDocument);
+  }
+
+  getAttribute(name) {
+    const k = name.toLowerCase();
+    return this.attributes.has(k) ? this.attributes.get(k) : null;
+  }
+  setAttribute(name, value) {
+    this.attributes.set(name.toLowerCase(), String(value));
+  }
+  appendChild(child) {
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+  getBoundingClientRect() {
+    return { left: 10, top: 10, right: 210, bottom: 110, width: 200, height: 100 };
+  }
+  focus() {
+    this.ownerDocument.activeElement = this;
+  }
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, []);
+    this._listeners.get(type).push(fn);
+  }
+  dispatchEvent(ev) {
+    ev.target = ev.target || this;
+    let stopped = false;
+    ev.stopPropagation = () => {
+      stopped = true;
+    };
+    ev.preventDefault = () => {};
+    let cur = this;
+    while (cur && !stopped) {
+      ev.currentTarget = cur;
+      const list = cur._listeners.get(ev.type) || [];
+      for (const fn of list) fn(ev);
+      cur = cur.parentElement;
+    }
+  }
+  click() {
+    this.dispatchEvent({ type: "click", target: this });
+  }
+
+  matchesSingle(part) {
+    // Parse tag, #id, .class, [attr] or [attr="val"]
+    let rem = part.trim();
+    if (!rem || rem === "*") return true;
+    const tagM = rem.match(/^([A-Za-z][A-Za-z0-9-]*)/);
+    if (tagM) {
+      if (this.tagName !== tagM[1].toUpperCase()) return false;
+      rem = rem.slice(tagM[0].length);
+    }
+    const tokenRe = /#([A-Za-z0-9_-]+)|\.([A-Za-z0-9_-]+)|\[([A-Za-z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
+    let tm;
+    while ((tm = tokenRe.exec(rem))) {
+      if (tm[1] && this.id !== tm[1]) return false;
+      if (tm[2] && !this.classList.contains(tm[2])) return false;
+      if (tm[3]) {
+        const attrName = tm[3].toLowerCase();
+        if (!this.attributes.has(attrName)) return false;
+        const expected = tm[4] ?? tm[5] ?? tm[6];
+        if (expected !== undefined && this.attributes.get(attrName) !== expected) return false;
+      }
+    }
+    return true;
+  }
+
+  matches(selector) {
+    return selector.split(",").some((sel) => {
+      const chain = sel.trim().split(/\s+/).filter(Boolean);
+      if (!chain.length) return false;
+      if (!this.matchesSingle(chain[chain.length - 1])) return false;
+      let cur = this.parentElement;
+      for (let i = chain.length - 2; i >= 0; i--) {
+        let found = false;
+        while (cur) {
+          if (cur.matchesSingle(chain[i])) {
+            found = true;
+            cur = cur.parentElement;
+            break;
+          }
+          cur = cur.parentElement;
+        }
+        if (!found) return false;
+      }
+      return true;
+    });
+  }
+
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (ch.matches(selector)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+function parseHtmlInto(html, root, doc) {
+  const cleaned = html.replace(/<!--[\s\S]*?-->/g, "");
+  const tokenRe = /<(\/)?([A-Za-z][A-Za-z0-9-]*)([^>]*?)(\/)?>|([^<]+)/g;
+  const stack = [root];
+  let m;
+  while ((m = tokenRe.exec(cleaned))) {
+    if (m[5] !== undefined) {
+      const txt = decodeHtml(m[5]);
+      if (txt) stack[stack.length - 1]._text += txt;
+      continue;
+    }
+    const isClose = Boolean(m[1]);
+    const tag = m[2].toLowerCase();
+    const attrStr = m[3] || "";
+    const selfClose = Boolean(m[4]) || VOID_TAGS.has(tag);
+    if (isClose) {
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].tagName === tag.toUpperCase()) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    const el = new MiniElement(tag, doc);
+    for (const [k, v] of parseAttributes(attrStr)) {
+      el.attributes.set(k, v);
+    }
+    stack[stack.length - 1].appendChild(el);
+    if (!selfClose && tag !== "script" && tag !== "style") {
+      stack.push(el);
+    }
+  }
+}
+
+function createMockRuntime(customStateOverrides = {}) {
+  const doc = {
+    activeElement: null,
+    root: null,
+    createElement(tag) {
+      return new MiniElement(tag, doc);
+    },
+    getElementById(id) {
+      return doc.root.querySelector(`#${id}`);
+    },
+    querySelector(sel) {
+      return doc.root.querySelector(sel);
+    },
+    querySelectorAll(sel) {
+      return doc.root.querySelectorAll(sel);
+    },
+  };
+  doc.root = new MiniElement("document", doc);
+  const htmlWithCsrf = INDEX_HTML.replace(
+    "</head>",
+    '<meta name="csrf-token" content="test-csrf-token" /></head>'
+  );
+  parseHtmlInto(htmlWithCsrf, doc.root, doc);
+  doc.body = doc.querySelector("body") || doc.root;
+  doc.activeElement = doc.body;
+
+  const apiCalls = [];
+  const savedOverrides = {
+    version: "v0.2.0",
+    roles: {},
+    sources: {},
+  };
+
+  let automationEnabled = false;
+  let hubMessages = [
+    {
+      role: "assistant",
+      text: "Look-lock deck ready: docs/references/v0.2.0/option-a.png",
+      ts: "2026-12-13T00:10:00Z",
+      images: ["docs/references/v0.2.0/option-a.png"],
+      pdf_versions: ["v0.2.0"],
+    },
+  ];
+
+  const baseState = () => ({
+    server_time_utc: "2026-12-13T00:55:00Z",
+    projects: [
+      {
+        id: "the-winds-of-murim",
+        name: "the-winds-of-murim",
+        display_name: "zunsxl/the-winds-of-murim",
+        path: "/home/andylam/Projects/the-winds-of-murim",
+        local_cloned: true,
+        active_count: 1,
+      },
+    ],
+    project: {
+      id: "the-winds-of-murim",
+      name: "the-winds-of-murim",
+      display_name: "zunsxl/the-winds-of-murim",
+      path: "/home/andylam/Projects/the-winds-of-murim",
+      version: "v0.2.0",
+      version_source: "github",
+      versions: ["v0.2.0"],
+      local_cloned: true,
+    },
+    pipeline: {
+      has_pipeline_runner: true,
+      orchestrator_toolkit: true,
+      has_quality_gates: true,
+      has_art_review: true,
+      has_code_review: true,
+      ue_playtest_config: "Development",
+      use_win_mirror: false,
+    },
+    automation: { enabled: automationEnabled, running: false },
+    watchdog: { state: "RUNNING", heartbeat_seq: 12, tick_ms: 420, disk_free_gb: { repo: 800.5 } },
+    watchdog_health: { healthy: true, version: "5.1.0", state: "RUNNING", pid_alive: true, stale: false },
+    summary: { running: 1, completed: 1, ready: 2, blocked: 0, failed: 0, total: 4 },
+    run_overrides: savedOverrides,
+    nodes: [
+      {
+        id: "PR-SPEC",
+        kind: "pipeline",
+        title: "PR #19: v0.2.0: Specify Shuangjin Port City",
+        owner: "Product Manager",
+        role_key: "",
+        group_index: 0,
+        group_name: "Spec PR",
+        status: "completed",
+        branch: "v0.2.0-spec",
+        depends_on: [],
+        runs: [],
+        git: { exists: false },
+      },
+      {
+        id: "SOFTWARE-ARCHITECT",
+        kind: "pipeline",
+        title: "Technical Spec, Gates & Cold Review (v0.2.0)",
+        owner: "Software Architect",
+        role_key: "software-architect",
+        provider: savedOverrides.roles["software-architect"]?.provider || "antigravity",
+        model: savedOverrides.roles["software-architect"]?.model || "gemini-4-neon",
+        thinking: savedOverrides.roles["software-architect"]?.thinking || "high",
+        model_source: savedOverrides.sources["software-architect"] || "default",
+        group_index: 1,
+        group_name: "Software Architect",
+        status: "ready",
+        branch: "v0.2.0-spec",
+        depends_on: ["PR-SPEC"],
+        brief_rel_path: "v0.2.0/briefs/SOFTWARE-ARCHITECT.md",
+        brief_bytes: 1024,
+        runs: [{ run_id: "arch-1", rel_path: "v0.2.0/SOFTWARE-ARCHITECT.log", dispatch_utc: "2026-12-13T00:01:00Z", duration_sec: 45, exit_code: 0 }],
+        git: { exists: true, dirty_count: 0, commits: [] },
+        substeps: [
+          { id: "draft", label: "Draft Spec", status: "completed", detail: "1 ticket" },
+          { id: "gates", label: "Quality Gates", status: "completed", detail: "RA: PASS · SP: PASS" },
+          { id: "cold-review", label: "Cold Review", status: "completed", detail: "Pass 1 · PASS (0 findings)" },
+        ],
+        architect_details: {
+          substeps: [
+            { id: "draft", label: "Draft Spec", status: "completed", detail: "1 ticket" },
+            { id: "gates", label: "Quality Gates", status: "completed", detail: "RA: PASS · SP: PASS" },
+            { id: "cold-review", label: "Cold Review", status: "completed", detail: "Pass 1 · PASS (0 findings)" },
+          ],
+          gates: [
+            { key: "RA", name: "Requirements & Architecture", decision: "PASS", findings: { critical: 0, high: 0, medium: 0, low: 0 } },
+            { key: "SP", name: "Security & Privacy", decision: "PASS", findings: { critical: 0, high: 0, medium: 0, low: 0 } },
+          ],
+          cold_review: { status: "completed", passes: 1, verdict: "PASS", findings: 0, summary: "Clean spec" },
+          approval: { status: "completed", pushed: true, delegated_decisions: 1, handoff_note: "Pushed" },
+        },
+        cold_review_stage: {
+          id: "ARCHITECT-COLD-REVIEW",
+          role_key: "architect-cold-review",
+          label: "Independent Cold Review",
+          status: "ready",
+          provider: savedOverrides.roles["architect-cold-review"]?.provider || "antigravity",
+          model: savedOverrides.roles["architect-cold-review"]?.model || "gemini-4-neon",
+          thinking: savedOverrides.roles["architect-cold-review"]?.thinking || "high",
+          model_source: savedOverrides.sources["architect-cold-review"] || "default",
+          runs: [],
+        },
+      },
+      {
+        id: "ORCHESTRATOR",
+        kind: "pipeline",
+        title: "Execution Pipeline Handoff (v0.2.0)",
+        owner: "Orchestrator",
+        role_key: "orchestrator",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        thinking: "high",
+        group_index: 2,
+        group_name: "Orchestrator",
+        status: "running",
+        branch: "v0.2.0-impl",
+        depends_on: ["SOFTWARE-ARCHITECT"],
+        live: { elapsed_sec: 120, idle_sec: 4, fs_idle_sec: 2, attempt: 1, pattern_alerts: [] },
+        runs: [],
+        git: { exists: true, dirty_count: 1, commits: [] },
+      },
+      {
+        id: "ARCH-001",
+        kind: "ticket",
+        title: "Core Models & Runtime",
+        owner: "Implementer",
+        role_key: "implementer",
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        thinking: "high",
+        group_index: 3,
+        group_name: "Wave 1",
+        status: "ready",
+        next_wave: true,
+        depends_on: ["ORCHESTRATOR"],
+        runs: [],
+        git: { exists: false },
+      },
+    ],
+    edges: [
+      { from: "PR-SPEC", to: "SOFTWARE-ARCHITECT", active: false, done: true },
+      { from: "SOFTWARE-ARCHITECT", to: "ORCHESTRATOR", active: true, done: false },
+      { from: "ORCHESTRATOR", to: "ARCH-001", active: true, done: false },
+    ],
+    timeline: [
+      { time: "2026-12-13T00:05:00Z", ticket: "SOFTWARE-ARCHITECT", role: "software-architect", type: "complete", model: "gemini-4-neon", message: "Technical spec verified" },
+    ],
+    ticks: [{ seq: 12, time: "2026-12-13T00:54:55Z", active: 1, tick_ms: 420, win: 0 }],
+    alerts: ["Sample alert line"],
+    processes: [{ pid: 9999, cpu: 2.5, mem: 1.2, cmd: "pi-profile orchestrator" }],
+    ...customStateOverrides,
+  });
+
+  const modelCatalog = {
+    providers: {
+      antigravity: ["gemini-4-neon", "gemini-4-hydrogen"],
+      "openai-codex": ["gpt-6.3-astra", "gpt-5.4"],
+      "google-ai-ultra": ["gemini-2.5-pro"],
+    },
+    thinking_levels: ["off", "minimal", "low", "medium", "high", "xhigh"],
+    defaults: {
+      "software-architect": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      "architect-cold-review": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      orchestrator: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      implementer: { provider: "antigravity", model: "gemini-4-hydrogen", thinking: "high" },
+    },
+  };
+
+  const mockFetch = async (url, opts = {}) => {
+    const method = (opts.method || "GET").toUpperCase();
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    apiCalls.push({ method, url, body, headers: opts.headers || {} });
+
+    if (url.startsWith("/api/state")) {
+      return { ok: true, status: 200, json: async () => baseState() };
+    }
+    if (url.startsWith("/api/models")) {
+      return { ok: true, status: 200, json: async () => modelCatalog };
+    }
+    if (url.startsWith("/api/github/prs")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          repo: "zunsxl/the-winds-of-murim",
+          checked_utc: "2026-12-13T00:55:00Z",
+          prs: [
+            {
+              number: 19,
+              title: "v0.2.0: Specify Shuangjin Port City",
+              branch: "v0.2.0-spec",
+              version: "v0.2.0",
+              url: "https://github.com/zunsxl/the-winds-of-murim/pull/19",
+              head_sha: "abc123",
+              pipeline_status: "idle",
+              spec_overrides: {},
+              has_product_spec: true,
+            },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith("/api/usage")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          providers: [
+            { status: "ok", label: "OpenAI Codex (7d)", used_pct: 18, remaining_pct: 82, reset_in_sec: 432000, sublabel: "prolite · 82% left" },
+            { status: "ok", label: "Antigravity · Gemini", used_pct: 4, remaining_pct: 96, reset_in_sec: 14400, sublabel: "96% left" },
+          ],
+          system: [
+            { label: "CPU", used_pct: 12, value_text: "12%" },
+            { label: "GPU (RTX 5080)", used_pct: 15, value_text: "15%" },
+          ],
+        }),
+      };
+    }
+    if (url === "/api/pipeline/overrides" && method === "POST") {
+      savedOverrides.roles[body.role] = { provider: body.provider, model: body.model, thinking: body.thinking };
+      savedOverrides.sources[body.role] = "custom";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ saved: true, version: body.version, roles: savedOverrides.roles, sources: savedOverrides.sources }),
+      };
+    }
+    if (url === "/api/stage/action" && method === "POST") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, action: body.action, stage: body.stage_id, pid: 4242 }) };
+    }
+    if (url === "/api/automation" && method === "POST") {
+      automationEnabled = Boolean(body.enabled);
+      return { ok: true, status: 200, json: async () => ({ enabled: automationEnabled }) };
+    }
+    if (url.startsWith("/api/log")) {
+      return { ok: true, status: 200, json: async () => ({ content: "[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=PASS findings=0" }) };
+    }
+    if (url.startsWith("/api/brief")) {
+      return { ok: true, status: 200, json: async () => ({ content: "# Context Packet for SOFTWARE-ARCHITECT" }) };
+    }
+    if (url.startsWith("/api/agent-chat/profiles")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          profiles: [
+            { id: "default", label: "Default Assistant", description: "General pi agent", available: true, busy: false, defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "medium" } },
+            { id: "product-manager", label: "Product Manager", description: "Spec & look-lock PM", available: true, busy: false, defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" } },
+          ],
+        }),
+      };
+    }
+    if (url.startsWith("/api/agent-chat/send") && method === "POST") {
+      hubMessages = [...hubMessages, { role: "user", text: body.message, ts: "2026-12-13T00:56:00Z" }];
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          available: true,
+          busy: false,
+          label: "Product Manager",
+          description: "Spec & look-lock PM",
+          defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+          messages: hubMessages,
+        }),
+      };
+    }
+    if (url.startsWith("/api/agent-chat/reset") && method === "POST") {
+      hubMessages = [];
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          available: true,
+          busy: false,
+          label: "Product Manager",
+          description: "Spec & look-lock PM",
+          defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+          messages: [],
+        }),
+      };
+    }
+    if (url.startsWith("/api/agent-chat")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          available: true,
+          busy: false,
+          label: "Product Manager",
+          description: "Spec & look-lock PM",
+          defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+          messages: hubMessages,
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  const office3dCalls = { created: 0, updates: 0, resetCamera: 0, resize: 0, onSelectAgent: null };
+  const winListeners = new Map();
+  const windowObj = {
+    innerWidth: 1440,
+    innerHeight: 900,
+    location: { search: "", pathname: "/" },
+    history: { replaceState() {} },
+    scrollTo() {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of winListeners.get(ev.type) || []) fn(ev);
+    },
+    createAgentOffice3D(host, overlay, onSelectAgent) {
+      office3dCalls.created++;
+      office3dCalls.onSelectAgent = onSelectAgent;
+      return {
+        updateFromState() {
+          office3dCalls.updates++;
+        },
+        resetCamera() {
+          office3dCalls.resetCamera++;
+        },
+        resize() {
+          office3dCalls.resize++;
+        },
+      };
+    },
+  };
+
+  const timers = [];
+  const sandbox = {
+    window: windowObj,
+    document: doc,
+    fetch: mockFetch,
+    URLSearchParams,
+    CustomEvent: class CustomEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    },
+    console,
+    setTimeout: (fn) => {
+      timers.push(fn);
+      return timers.length;
+    },
+    clearTimeout() {},
+    setInterval: () => 1,
+    clearInterval() {},
+    requestAnimationFrame: (fn) => fn(),
+    encodeURIComponent,
+    decodeURIComponent,
+    Math,
+    Date,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Promise,
+  };
+  sandbox.globalThis = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(APP_JS, sandbox, { filename: "app.js" });
+
+  async function flush() {
+    for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+  }
+
+  return { doc, windowObj, apiCalls, office3dCalls, savedOverrides, flush };
+}
+
+// ---------- Component Tests ----------
+
+test("HTML/CSS/JS structural integrity and removal of top-right PM Chat button", () => {
+  // 1. PM chat top-right button must be removed everywhere
+  assert.doesNotMatch(INDEX_HTML, /id="btn-pm-chat"/);
+  assert.doesNotMatch(APP_JS, /getElementById\("btn-pm-chat"\)/);
+  assert.doesNotMatch(STYLES_CSS, /#btn-pm-chat|\.btn-pm-chat/);
+
+  // 2. Every static getElementById in app.js (excluding dynamically rendered ones) exists in index.html
+  const dynamicIds = new Set([
+    "btn-start-pipeline",
+    "btn-stop-pipeline",
+    "btn-insp-open-pm",
+    "insp-log-box",
+    "btn-refresh-usage",
+    "pr-picker-select",
+  ]);
+  const idMatches = [...APP_JS.matchAll(/document\.getElementById\("([^"]+)"\)/g)].map((m) => m[1]);
+  assert.ok(idMatches.length > 20, "Expected static element lookups in app.js");
+  for (const id of new Set(idMatches)) {
+    if (dynamicIds.has(id)) continue;
+    assert.ok(INDEX_HTML.includes(`id="${id}"`), `Missing #${id} in index.html (referenced by app.js)`);
+  }
+
+  // 3. Index has Three.js importmap + module script for office3d.js + app.js
+  assert.match(INDEX_HTML, /<script type="importmap">/);
+  assert.match(INDEX_HTML, /<script type="module" src="\/office3d\.js"><\/script>/);
+  assert.match(INDEX_HTML, /<script src="\/app\.js"><\/script>/);
+
+  // 4. CSS balanced braces & key dark-mode / component classes exist
+  const opens = (STYLES_CSS.match(/\{/g) || []).length;
+  const closes = (STYLES_CSS.match(/\}/g) || []).length;
+  assert.equal(opens, closes, "Unbalanced braces in styles.css");
+  for (const cls of [".delegation-view", ".office3d-stage", ".glass-hud", ".cold-review-subpanel", ".agent-hub-view", ".dag-scroll"]) {
+    assert.ok(STYLES_CSS.includes(cls), `Missing ${cls} in styles.css`);
+  }
+});
+
+test("office3d.js syntax, 9 role agents, dark twilight palette, and ready event", () => {
+  execFileSync(process.execPath, ["--check", path.join(ROOT, "office3d.js")]);
+  execFileSync(process.execPath, ["--check", path.join(ROOT, "app.js")]);
+
+  for (const role of [
+    "product-manager",
+    "software-architect",
+    "orchestrator",
+    "implementer",
+    "technical-artist",
+    "character-artist",
+    "designer",
+    "art-reviewer",
+    "code-reviewer",
+  ]) {
+    assert.ok(OFFICE3D_JS.includes(role), `office3d.js missing role visual: ${role}`);
+  }
+  assert.match(OFFICE3D_JS, /0x151e30/);
+  assert.match(OFFICE3D_JS, /window\.createAgentOffice3D\s*=/);
+  assert.match(OFFICE3D_JS, /new CustomEvent\("office3d-ready"\)/);
+});
+
+test("Boot, Topbar, Hub Strip, Usage Strip, and PR Launch Bar components", async () => {
+  const { doc, apiCalls, office3dCalls, flush } = createMockRuntime();
+  await flush();
+
+  assert.equal(doc.getElementById("btn-pm-chat"), null);
+  assert.equal(doc.getElementById("project-name").textContent, "zunsxl/the-winds-of-murim");
+  assert.ok(doc.getElementById("watchdog-dot").classList.contains("alive"));
+  assert.match(doc.getElementById("hub-watchdog").textContent, /v5\.1\.0/);
+  assert.match(doc.getElementById("hub-disk").textContent, /800\.5 GB/);
+
+  // Usage & quotas rendered + refresh usage button works
+  const usageHtml = doc.getElementById("usage-strip").innerHTML;
+  assert.match(usageHtml, /OpenAI Codex/);
+  assert.match(usageHtml, /RTX 5080/);
+  const refreshUsageBtn = doc.getElementById("btn-refresh-usage");
+  assert.ok(refreshUsageBtn, "Expected dynamically rendered #btn-refresh-usage");
+  refreshUsageBtn.click();
+  await flush();
+  assert.ok(apiCalls.some((c) => c.url.includes("/api/usage") && c.url.includes("refresh=1")));
+
+  // PR launch bar rendered
+  assert.match(doc.getElementById("pr-launch-bar").innerHTML, /PR #19/);
+
+  // 3D Office mounted & synced
+  assert.equal(office3dCalls.created, 1);
+  assert.ok(office3dCalls.updates >= 1);
+
+  // Auto-Start PRs toggle posts /api/automation
+  const autoCb = doc.getElementById("auto-start-prs");
+  autoCb.checked = true;
+  autoCb.dispatchEvent({ type: "change" });
+  await flush();
+  const autoPost = apiCalls.find((c) => c.url === "/api/automation" && c.method === "POST");
+  assert.ok(autoPost, "Expected POST /api/automation");
+  assert.equal(autoPost.body.enabled, true);
+});
+
+test("3D Studio HUD, Logs Rail, Glass HUD Tabs, and Model Selector sync (incl. Independent Cold Review)", async () => {
+  const { doc, apiCalls, office3dCalls, flush } = createMockRuntime();
+  await flush();
+
+  // Reset View & Hide/Show HUD controls
+  doc.getElementById("btn-office3d-reset").click();
+  assert.equal(office3dCalls.resetCamera, 1);
+
+  doc.getElementById("btn-office3d-expand").click();
+  assert.ok(doc.getElementById("glass-hud").classList.contains("hidden"));
+  doc.getElementById("btn-office3d-expand").click();
+  assert.ok(!doc.getElementById("glass-hud").classList.contains("hidden"));
+
+  // Logs rail tabs: ACTIVITY -> TECHNICAL
+  const techTab = doc.querySelector('.deleg-rail-tab[data-rail="technical"]');
+  techTab.click();
+  assert.match(doc.getElementById("deleg-rail-list").innerHTML, /WATCHDOG #12/);
+  assert.match(doc.getElementById("deleg-rail-list").innerHTML, /Sample alert line/);
+
+  // Glass HUD tabs: Active -> All Stages -> Gates -> Models
+  for (const tabName of ["all", "gates", "models"]) {
+    doc.querySelector(`.glass-hud-tab[data-hud-tab="${tabName}"]`).click();
+  }
+
+  // Models tab must render SOFTWARE-ARCHITECT and nested Independent Cold Review subpanel
+  const hudBody = doc.getElementById("glass-hud-body");
+  const coldPanel = hudBody.querySelector('.cold-review-subpanel[data-stage-sub="ARCHITECT-COLD-REVIEW"]');
+  assert.ok(coldPanel, "Expected nested Independent Cold Review subpanel in Models tab");
+
+  // Default for architect-cold-review must be antigravity / gemini-4-neon / high
+  const crProv = coldPanel.querySelector(".pr-sel-provider");
+  const crMod = coldPanel.querySelector(".pr-sel-model");
+  const crThink = coldPanel.querySelector(".pr-sel-thinking");
+  assert.equal(crProv.value, "antigravity");
+  assert.equal(crMod.value, "gemini-4-neon");
+  assert.equal(crThink.value, "high");
+
+  // Switch provider to openai-codex and fire change: sibling Model dropdown MUST update & persist without snapping back!
+  crProv.value = "openai-codex";
+  crProv.dispatchEvent({ type: "change" });
+  await flush();
+
+  const ovPost = apiCalls.find((c) => c.url === "/api/pipeline/overrides" && c.body?.role === "architect-cold-review");
+  assert.ok(ovPost, "Expected POST /api/pipeline/overrides for architect-cold-review");
+  assert.deepEqual(
+    { provider: ovPost.body.provider, model: ovPost.body.model, thinking: ovPost.body.thinking },
+    { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "high" }
+  );
+
+  // Re-query after re-render and verify sibling model options & badge updated
+  const updatedPanel = hudBody.querySelector('.cold-review-subpanel[data-stage-sub="ARCHITECT-COLD-REVIEW"]');
+  assert.equal(updatedPanel.querySelector(".pr-sel-provider").value, "openai-codex");
+  assert.equal(updatedPanel.querySelector(".pr-sel-model").value, "gpt-6.3-astra");
+  assert.match(updatedPanel.innerHTML, /Custom/);
+
+  // Click Start on ARCHITECT-COLD-REVIEW and verify POST /api/stage/action receives updated model
+  updatedPanel.querySelector('.btn-stage-start[data-stage-id="ARCHITECT-COLD-REVIEW"]').click();
+  await flush();
+  const stagePost = apiCalls.find((c) => c.url === "/api/stage/action" && c.body?.stage_id === "ARCHITECT-COLD-REVIEW");
+  assert.ok(stagePost, "Expected POST /api/stage/action for ARCHITECT-COLD-REVIEW");
+  assert.equal(stagePost.body.action, "start");
+  assert.equal(stagePost.body.role, "architect-cold-review");
+  assert.equal(stagePost.body.provider, "openai-codex");
+  assert.equal(stagePost.body.model, "gpt-6.3-astra");
+  assert.equal(stagePost.body.thinking, "high");
+});
+
+test("Classic DAG view, Inspector Breakdown (Logs/Brief/Cold Review), and Bottom Drawer tabs", async () => {
+  const { doc, flush } = createMockRuntime();
+  await flush();
+
+  // Switch to Classic DAG
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  assert.equal(doc.getElementById("delegation-view").style.display, "none");
+  assert.ok(doc.getElementById("dag-columns").querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"]'));
+  assert.ok(
+    doc.getElementById("dag-columns").querySelector('.cold-review-subpanel[data-stage-sub="ARCHITECT-COLD-REVIEW"]'),
+    "Expected Independent Cold Review controls inside DAG SOFTWARE-ARCHITECT card"
+  );
+  assert.match(doc.getElementById("dag-edges").innerHTML, /<path /);
+
+  // Click SOFTWARE-ARCHITECT node card -> opens Inspector with Architect Breakdown & Cold Review controls
+  doc.getElementById("dag-columns").querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"]').click();
+  await flush();
+  const insp = doc.getElementById("inspector");
+  assert.ok(!insp.classList.contains("collapsed"));
+  assert.match(doc.getElementById("insp-body").innerHTML, /Architect Verification Breakdown/);
+  assert.match(doc.getElementById("insp-body").innerHTML, /Requirements &amp; Architecture/);
+  assert.ok(doc.getElementById("insp-body").querySelector('.cold-review-subpanel[data-stage-sub="ARCHITECT-COLD-REVIEW"]'));
+  assert.match(doc.getElementById("insp-log-box").textContent, /COLD-REVIEW: pass=1 status=PASS/);
+
+  // Switch Inspector doc subtab to Context Packet
+  doc.getElementById("insp-body").querySelector('.insp-subtab[data-doc="brief"]').click();
+  await flush();
+  assert.match(doc.getElementById("insp-log-box").textContent, /Context Packet for SOFTWARE-ARCHITECT/);
+
+  // Close Inspector
+  doc.getElementById("btn-close-inspector").click();
+  assert.ok(insp.classList.contains("collapsed"));
+
+  // Bottom drawer tabs & collapse toggle
+  doc.querySelector('.tab-btn[data-tab="watchdog"]').click();
+  assert.ok(doc.getElementById("tab-watchdog").classList.contains("active"));
+  doc.querySelector('.tab-btn[data-tab="processes"]').click();
+  assert.ok(doc.getElementById("tab-processes").classList.contains("active"));
+  assert.match(doc.getElementById("tab-processes").innerHTML, /pi-profile orchestrator/);
+  const tabsBody = doc.getElementById("tabs-body");
+  const wasCollapsed = tabsBody.classList.contains("collapsed");
+  doc.getElementById("btn-toggle-bottom").click();
+  assert.equal(tabsBody.classList.contains("collapsed"), !wasCollapsed);
+});
+
+test("Agent Hub page, PM shortcut routing from 3D office, chat send/reset, and image lightbox", async () => {
+  const { doc, windowObj, apiCalls, office3dCalls, flush } = createMockRuntime();
+  await flush();
+
+  // Clicking Product Manager agent in 3D office routes directly to Agent Hub with product-manager selected
+  office3dCalls.onSelectAgent(null, "product-manager");
+  await flush();
+
+  assert.equal(doc.querySelector(".app-shell").dataset.page, "agents");
+  assert.ok(doc.getElementById("agent-hub-list").innerHTML.includes("Product Manager"));
+  assert.match(doc.getElementById("hub-chat-messages").innerHTML, /option-a\.png/);
+
+  // Clicking inline image card opens lightbox; Escape closes it
+  const imgCard = doc.getElementById("hub-chat-messages").querySelector(".pm-img-card");
+  assert.ok(imgCard, "Expected inline look-lock image card in Agent Hub chat");
+  imgCard.click();
+  assert.equal(doc.getElementById("img-lightbox").style.display, "flex");
+  windowObj.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(doc.getElementById("img-lightbox").style.display, "none");
+
+  // Send a message in Agent Hub
+  const input = doc.getElementById("hub-chat-input");
+  input.value = "Draft v0.3.0 spec";
+  doc.getElementById("btn-hub-send").click();
+  await flush();
+  const sendCall = apiCalls.find((c) => c.url === "/api/agent-chat/send" && c.method === "POST");
+  assert.ok(sendCall, "Expected POST /api/agent-chat/send");
+  assert.equal(sendCall.body.message, "Draft v0.3.0 spec");
+
+  // Reset chat in Agent Hub
+  doc.getElementById("btn-hub-reset").click();
+  await flush();
+  assert.ok(apiCalls.some((c) => c.url === "/api/agent-chat/reset" && c.method === "POST"));
+});
+
+test("Mobile navigation bar and collapsible hub summary toggle", async () => {
+  const { doc, windowObj, flush } = createMockRuntime();
+  windowObj.innerWidth = 420;
+  await flush();
+
+  // Toggle mobile hub drawer
+  const hubToggle = doc.getElementById("btn-mobile-hub-toggle");
+  const hubStrip = doc.getElementById("hub-strip");
+  assert.ok(!hubStrip.classList.contains("mobile-open"));
+  hubToggle.click();
+  assert.ok(hubStrip.classList.contains("mobile-open"));
+
+  // Mobile nav switching across pipeline -> agents -> timeline -> watchdog -> processes
+  const shell = doc.querySelector(".app-shell");
+  doc.querySelector('.mobile-nav-btn[data-view="agents"]').click();
+  await flush();
+  assert.equal(shell.dataset.page, "agents");
+
+  doc.querySelector('.mobile-nav-btn[data-view="watchdog"]').click();
+  assert.equal(shell.dataset.page, "pipeline");
+  assert.ok(doc.getElementById("tab-watchdog").classList.contains("active"));
+
+  doc.querySelector('.mobile-nav-btn[data-view="processes"]').click();
+  assert.ok(doc.getElementById("tab-processes").classList.contains("active"));
+
+  doc.querySelector('.mobile-nav-btn[data-view="pipeline"]').click();
+  assert.equal(shell.dataset.page, "pipeline");
+});

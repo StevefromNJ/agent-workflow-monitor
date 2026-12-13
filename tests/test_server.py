@@ -861,6 +861,358 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
 
+    def test_static_assets_head_and_get_and_no_pm_chat_button(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "static-demo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".orchestrator").mkdir()
+
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = server.MonitorConfig([repo], [])
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for path, expected_ct in [
+                    ("/", "text/html"),
+                    ("/index.html", "text/html"),
+                    ("/styles.css", "text/css"),
+                    ("/app.js", "text/javascript"),
+                    ("/office3d.js", "text/javascript"),
+                ]:
+                    req_head = urllib.request.Request(f"{base}{path}", method="HEAD")
+                    with urllib.request.urlopen(req_head, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertIn(expected_ct, resp.headers.get("Content-Type", ""))
+                        self.assertEqual(resp.read(), b"")
+
+                    with urllib.request.urlopen(f"{base}{path}", timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = resp.read().decode("utf-8")
+                        self.assertGreater(len(body), 100)
+                        if path in ("/", "/index.html"):
+                            self.assertIn(f'name="csrf-token" content="{server.CSRF_TOKEN}"', body)
+                            self.assertNotIn('id="btn-pm-chat"', body)
+
+                # Favicon returns 204 No Content
+                with urllib.request.urlopen(f"{base}/favicon.ico", timeout=3) as resp:
+                    self.assertEqual(resp.status, 204)
+
+                # Unknown route returns 404
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/does-not-exist", timeout=3)
+                self.assertEqual(ctx.exception.code, 404)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+
+    def test_origin_validation_and_csrf_across_all_post_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "sec-demo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / ".orchestrator").mkdir()
+
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = server.MonitorConfig([repo], [])
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Every POST endpoint must reject missing CSRF with 403
+                for ep in (
+                    "/api/automation",
+                    "/api/pipeline/overrides",
+                    "/api/pipeline/stop",
+                    "/api/stage/action",
+                    "/api/agent-chat/reset",
+                    "/api/pm-chat/reset",
+                    "/api/project/clone",
+                ):
+                    req = urllib.request.Request(
+                        f"{base}{ep}",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req, timeout=3)
+                    self.assertEqual(ctx.exception.code, 403, f"Expected 403 without CSRF on {ep}")
+
+                # External untrusted Origin must be rejected even with a valid CSRF token
+                req_evil = urllib.request.Request(
+                    f"{base}/api/automation",
+                    data=json.dumps({"enabled": False}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-CSRF-Token": server.CSRF_TOKEN,
+                        "Origin": "https://evil.example.com",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_evil:
+                    urllib.request.urlopen(req_evil, timeout=3)
+                self.assertEqual(ctx_evil.exception.code, 403)
+
+                # Localhost & Tailscale Serve (via X-Forwarded-Host) origins are permitted
+                for ok_origin, extra_hdrs in [
+                    (f"http://127.0.0.1:{port}", {}),
+                    ("https://my-box.tail1234.ts.net", {"X-Forwarded-Host": "my-box.tail1234.ts.net"}),
+                ]:
+                    req_ok = urllib.request.Request(
+                        f"{base}/api/automation",
+                        data=json.dumps({"enabled": False}).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-CSRF-Token": server.CSRF_TOKEN,
+                            "Origin": ok_origin,
+                            **extra_hdrs,
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_ok, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertFalse(json.loads(resp.read().decode("utf-8"))["enabled"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+
+    def test_log_brief_project_file_and_pdf_endpoints_with_traversal_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "files-demo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            (orch / "v0.5.0" / "briefs").mkdir(parents=True)
+            (repo / "docs" / "references" / "v0.5.0").mkdir(parents=True)
+            (repo / "Saved" / "Logs" / "look-lock" / "v0.5.0").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            (orch / "v0.5.0" / "ARCH-001.log").write_text("line 1\nline 2\n", encoding="utf-8")
+            (orch / "v0.5.0" / "briefs" / "ARCH-001.md").write_text("# Brief ARCH-001\n", encoding="utf-8")
+            (repo / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
+            (repo / "docs" / "references" / "v0.5.0" / "mock.png").write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+            (repo / "Saved" / "Logs" / "look-lock" / "v0.5.0" / "v0.5.0-look-lock.pdf").write_bytes(b"%PDF-1.4\nFAKE")
+
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = server.MonitorConfig([repo], [])
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+
+                # Valid log & brief
+                log_res = json.loads(
+                    urllib.request.urlopen(f"{base}/api/log?project=files-demo&file=v0.5.0/ARCH-001.log", timeout=3).read().decode("utf-8")
+                )
+                self.assertIn("line 2", log_res["content"])
+
+                brief_res = json.loads(
+                    urllib.request.urlopen(f"{base}/api/brief?project=files-demo&file=v0.5.0/briefs/ARCH-001.md", timeout=3).read().decode("utf-8")
+                )
+                self.assertIn("# Brief ARCH-001", brief_res["content"])
+
+                # Path traversal blocked on /api/log and /api/brief
+                for bad_url in (
+                    f"{base}/api/log?project=files-demo&file=../../../secret.txt",
+                    f"{base}/api/brief?project=files-demo&file=../../../secret.txt",
+                    f"{base}/api/project-file?project=files-demo&path=secret.txt",
+                    f"{base}/api/project-file?project=files-demo&path=docs/references/../../secret.txt",
+                    f"{base}/api/pm-chat/pdf?project=files-demo&version=../../bad",
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(bad_url, timeout=3)
+                    self.assertIn(ctx.exception.code, (400, 403, 404), f"Traversal should fail on {bad_url}")
+
+                # Valid project image & look-lock PDF
+                with urllib.request.urlopen(
+                    f"{base}/api/project-file?project=files-demo&path=docs/references/v0.5.0/mock.png", timeout=3
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("image/png", resp.headers.get("Content-Type", ""))
+                    self.assertTrue(resp.read().startswith(b"\x89PNG"))
+
+                with urllib.request.urlopen(
+                    f"{base}/api/pm-chat/pdf?project=files-demo&version=v0.5.0", timeout=3
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn("application/pdf", resp.headers.get("Content-Type", ""))
+                    self.assertTrue(resp.read().startswith(b"%PDF"))
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+
+    def test_agent_chat_pm_chat_stage_stop_and_api_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "hub-http-demo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "agents").mkdir(parents=True)
+            (repo / "agents" / "product-manager.md").write_text("# PM\n", encoding="utf-8")
+            (orch / "v0.6.0").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            # Fake pipeline.py supporting stage-stop
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text(
+                "import json, sys\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'stage-stop':\n"
+                "    st = sys.argv[sys.argv.index('--stage') + 1] if '--stage' in sys.argv else ''\n"
+                "    print(json.dumps({'stopped': True, 'stage': st}))\n",
+                encoding="utf-8",
+            )
+
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = server.MonitorConfig([repo], [])
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                hdrs = {"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN}
+
+                # GET /api/projects, /api/usage, /api/automation, /api/agent-chat/profiles, /api/agent-chat
+                projs = json.loads(urllib.request.urlopen(f"{base}/api/projects", timeout=3).read().decode("utf-8"))
+                self.assertTrue(any(p["id"] == "hub-http-demo" for p in projs["projects"]))
+
+                usage = json.loads(urllib.request.urlopen(f"{base}/api/usage?project=hub-http-demo", timeout=3).read().decode("utf-8"))
+                self.assertIn("system", usage)
+
+                profs = json.loads(
+                    urllib.request.urlopen(f"{base}/api/agent-chat/profiles?project=hub-http-demo", timeout=3).read().decode("utf-8")
+                )
+                self.assertTrue(any(p["id"] == "default" for p in profs["profiles"]))
+
+                chat_st = json.loads(
+                    urllib.request.urlopen(f"{base}/api/agent-chat?project=hub-http-demo&agent=default", timeout=3).read().decode("utf-8")
+                )
+                self.assertTrue(chat_st["available"])
+
+                # Empty message to /api/agent-chat/send returns 400
+                req_empty = urllib.request.Request(
+                    f"{base}/api/agent-chat/send",
+                    data=json.dumps({"project": "hub-http-demo", "agent": "default", "message": "   "}).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_empty:
+                    urllib.request.urlopen(req_empty, timeout=3)
+                self.assertEqual(ctx_empty.exception.code, 400)
+
+                # Reset & stop on agent-chat and pm-chat return 200
+                for ep, body in [
+                    ("/api/agent-chat/reset", {"project": "hub-http-demo", "agent": "default"}),
+                    ("/api/agent-chat/stop", {"project": "hub-http-demo", "agent": "default"}),
+                    ("/api/pm-chat/reset", {"project": "hub-http-demo"}),
+                    ("/api/pm-chat/stop", {"project": "hub-http-demo"}),
+                ]:
+                    req = urllib.request.Request(f"{base}{ep}", data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+
+                # Stage stop via /api/stage/action works for ARCHITECT-COLD-REVIEW
+                req_stop = urllib.request.Request(
+                    f"{base}/api/stage/action",
+                    data=json.dumps(
+                        {
+                            "project": "hub-http-demo",
+                            "version": "v0.6.0",
+                            "stage_id": "ARCHITECT-COLD-REVIEW",
+                            "action": "stop",
+                        }
+                    ).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_stop, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(data["stopped"])
+                    self.assertEqual(data["action"], "stop")
+                    self.assertEqual(data["stage"], "ARCHITECT-COLD-REVIEW")
+
+                # Invalid stage_id / action / version return 400
+                for bad_payload in [
+                    {"project": "hub-http-demo", "version": "v0.6.0", "stage_id": "../bad", "action": "start"},
+                    {"project": "hub-http-demo", "version": "v0.6.0", "stage_id": "SOFTWARE-ARCHITECT", "action": "nuke"},
+                    {"project": "hub-http-demo", "version": "badver", "stage_id": "SOFTWARE-ARCHITECT", "action": "start"},
+                ]:
+                    req_bad = urllib.request.Request(
+                        f"{base}/api/stage/action",
+                        data=json.dumps(bad_payload).encode("utf-8"),
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                        urllib.request.urlopen(req_bad, timeout=3)
+                    self.assertEqual(ctx_bad.exception.code, 400)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+
+    def test_architect_cold_review_stage_runs_and_telemetry_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "cold-telemetry"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.7.0"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            ver.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            (repo / "docs" / "specs" / "v0.7.0.md").write_text("# Product Spec\n", encoding="utf-8")
+            (repo / "docs" / "specs" / "v0.7.0-technical-spec.md").write_text(
+                "# Technical Spec\n\n## Implementation Tickets\n"
+                "| Ticket ID | Title | Owner | Owns | Shared edits | Depends On | Verification |\n"
+                "| --- | --- | --- | --- | --- | --- | --- |\n"
+                "| ARCH-001 | Core | Implementer | `a.py` | — | — | `pytest` |\n",
+                encoding="utf-8",
+            )
+            (ver / "SOFTWARE-ARCHITECT-20261213-010000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    SOFTWARE-ARCHITECT\n"
+                "Run ID:       SOFTWARE-ARCHITECT-1\n"
+                "Role Profile: agents/software-architect.md (software-architect)\n"
+                "Runtime:      pi-profile (provider=antigravity, model=gemini-4-neon, thinking=high)\n"
+                "Dispatch UTC: 2026-12-13T01:00:00Z\n"
+                "===================================\n"
+                "[ARCHITECT-STEP] GATES: RA=PASS SP=PASS findings=0\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T01:05:00Z ===\n",
+                encoding="utf-8",
+            )
+            (ver / "ARCHITECT-COLD-REVIEW-20261213-010600.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    ARCHITECT-COLD-REVIEW\n"
+                "Run ID:       ARCHITECT-COLD-REVIEW-1\n"
+                "Role Profile: agents/software-architect.md (software-architect)\n"
+                "Runtime:      pi-profile (provider=antigravity, model=gemini-4-neon, thinking=high)\n"
+                "Dispatch UTC: 2026-12-13T01:06:00Z\n"
+                "===================================\n"
+                "[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=PASS findings=0 summary=Spec verified clean\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T01:08:00Z ===\n",
+                encoding="utf-8",
+            )
+
+            st = server.collect_state(repo, orch, "v0.7.0")
+            arch = next(n for n in st["nodes"] if n["id"] == "SOFTWARE-ARCHITECT")
+            self.assertEqual(len(arch["runs"]), 2)
+            self.assertEqual(arch["cold_review_stage"]["id"], "ARCHITECT-COLD-REVIEW")
+            self.assertEqual(arch["cold_review_stage"]["status"], "completed")
+            self.assertEqual(len(arch["cold_review_stage"]["runs"]), 1)
+            cr = arch["architect_details"]["cold_review"]
+            self.assertEqual(cr["verdict"], "PASS")
+            self.assertEqual(cr["passes"], 1)
+            self.assertEqual(cr["findings"], 0)
+            self.assertIn("Spec verified clean", cr["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

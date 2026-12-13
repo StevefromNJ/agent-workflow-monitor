@@ -2451,16 +2451,6 @@ html, body {
 .gate-blocked { color: var(--ready); font-weight: 700; }
 
 /* Product Manager Interactive Chat Drawer */
-.btn-pm-chat {
-  border-color: rgba(45, 212, 191, 0.45);
-  color: #5eead4;
-}
-
-.btn-pm-chat.active {
-  background: rgba(45, 212, 191, 0.18);
-  border-color: #2dd4bf;
-}
-
 .pm-chat-drawer {
   position: fixed;
   top: 0;
@@ -3295,7 +3285,6 @@ html, body {
     padding: 4px 4px calc(6px + env(safe-area-inset-bottom, 0px));
   }
 
-  #btn-pm-chat,
   .page-switch {
     display: none;
   }
