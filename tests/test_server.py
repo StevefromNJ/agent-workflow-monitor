@@ -308,10 +308,9 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                         "is_new": True,
                     }
                 ],
-                "github_versions": ["v0.2.0", "v0.1.6"],
+                "github_versions": ["v0.2.0"],
                 "version_meta": {
                     "v0.2.0": {"state": "OPEN", "pr_number": 19, "branch": "v0.2.0-spec", "url": ""},
-                    "v0.1.6": {"state": "MERGED", "pr_number": 16, "branch": "v0.1.6-spec", "url": ""},
                 },
                 "error": "",
             }
@@ -320,9 +319,18 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             with mock.patch.object(server, "fetch_github_spec_prs", return_value=fake_gh):
                 state = server.collect_state(repo, projects[0]["id"], projects)
             self.assertEqual(state["project"]["version_source"], "github")
-            self.assertEqual(state["project"]["versions"], ["v0.2.0", "v0.1.6"])
+            self.assertEqual(state["project"]["versions"], ["v0.2.0"])
             self.assertEqual(state["project"]["version"], "v0.2.0")
             self.assertNotIn("v9.9.9", state["project"]["versions"])
+
+            # When there are zero open PRs on GitHub, versions is empty and no stale nodes appear
+            empty_gh = dict(fake_gh, prs=[], github_versions=[], version_meta={})
+            server._CACHE.clear()
+            with mock.patch.object(server, "fetch_github_spec_prs", return_value=empty_gh):
+                state_empty = server.collect_state(repo, projects[0]["id"], projects)
+            self.assertEqual(state_empty["project"]["versions"], [])
+            self.assertEqual(state_empty["project"]["version"], "")
+            self.assertEqual(state_empty["nodes"], [])
 
 
 if __name__ == "__main__":

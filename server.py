@@ -750,7 +750,7 @@ def fetch_github_spec_prs(
             "--repo",
             slug,
             "--state",
-            "all",
+            "open",
             "--limit",
             "50",
             "--json",
@@ -772,14 +772,16 @@ def fetch_github_spec_prs(
             if not isinstance(item, dict):
                 continue
             head_ref = str(item.get("headRefName") or "")
-            pr_state = str(item.get("state") or "").upper()
+            pr_state = str(item.get("state") or "OPEN").upper()
+            if pr_state != "OPEN":
+                continue
             vm = GITHUB_PR_VERSION_RE.match(head_ref)
             if vm:
                 ver = vm.group(1)
                 gh_versions_set.add(ver)
                 cur = version_meta.get(ver)
-                # Prefer OPEN spec PR metadata over merged/closed PRs
-                if cur is None or (pr_state == "OPEN" and cur.get("state") != "OPEN"):
+                # Prefer spec PR metadata if both -spec and -impl PRs are open
+                if cur is None or SPEC_PR_BRANCH_RE.match(head_ref):
                     version_meta[ver] = {
                         "state": pr_state,
                         "pr_number": int(item.get("number") or 0),
@@ -787,8 +789,6 @@ def fetch_github_spec_prs(
                         "url": str(item.get("url") or ""),
                     }
 
-            if pr_state != "OPEN":
-                continue
             m = SPEC_PR_BRANCH_RE.match(head_ref)
             if not m:
                 continue
@@ -1488,11 +1488,12 @@ def collect_state(
         gh_snapshot = fetch_github_spec_prs(project_dir, orch_dir, force_refresh=False)
         versions = list(gh_snapshot.get("github_versions") or [])
         version_source = "github"
+        version = requested_version if (requested_version in versions) else (versions[0] if versions else "")
     else:
         gh_snapshot = _get_cached_github_prs(project_dir, orch_dir)
         versions = detect_versions(project_dir, orch_dir, worktrees)
         version_source = "local"
-    version = requested_version if (requested_version in versions) else (versions[0] if versions else "default")
+        version = requested_version if (requested_version in versions) else (versions[0] if versions else "default")
 
     pipeline_state = safe_read_json(orch_dir / version / "pipeline-state.json") or {}
     if pipeline_state.get("status") == "running":
@@ -1762,13 +1763,16 @@ def collect_state(
     # Pre-execution pipeline stages (Spec PR -> Software Architect -> Orchestrator)
     matching_pr = next((p for p in gh_snapshot.get("prs", []) if p.get("version") == version), None)
     has_pre_exec = bool(
-        pipeline.get("has_pipeline_runner")
-        or pipeline_state
-        or "SOFTWARE-ARCHITECT" in runs_by_ticket
-        or "ORCHESTRATOR" in runs_by_ticket
-        or "SOFTWARE-ARCHITECT" in active_meta
-        or "ORCHESTRATOR" in active_meta
-        or matching_pr
+        version
+        and (
+            pipeline.get("has_pipeline_runner")
+            or pipeline_state
+            or "SOFTWARE-ARCHITECT" in runs_by_ticket
+            or "ORCHESTRATOR" in runs_by_ticket
+            or "SOFTWARE-ARCHITECT" in active_meta
+            or "ORCHESTRATOR" in active_meta
+            or matching_pr
+        )
     )
     if has_pre_exec:
         group_shift = 3
@@ -2227,7 +2231,7 @@ def collect_state(
             "path": str(project_dir),
             "orch_dir": str(orch_dir),
             "version": version,
-            "versions": versions or [version],
+            "versions": versions if version_source == "github" else (versions or [version]),
             "version_source": version_source,
             "version_meta": gh_snapshot.get("version_meta") or {},
             "spec_path": str(spec_path) if spec_path else None,

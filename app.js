@@ -531,9 +531,10 @@
     // Header
     els.projectName.textContent = d.project.name;
     const pipe = d.pipeline || {};
-    const srcTag = d.project.version_source === "github" ? "  •  GitHub Versions" : "";
+    const srcTag = d.project.version_source === "github" ? "  •  GitHub Open PRs" : "";
     const toolkitTag = pipe.orchestrator_toolkit ? "  •  DAG Toolkit" : "";
-    els.projectSubtitle.textContent = `${d.project.path}  •  ${d.project.version}${srcTag}${toolkitTag}`;
+    const verDisplay = d.project.version || "No open PRs";
+    els.projectSubtitle.textContent = `${d.project.path}  •  ${verDisplay}${srcTag}${toolkitTag}`;
 
     const wd = d.watchdog || {};
     const wdh = d.watchdog_health || {};
@@ -560,25 +561,33 @@
       els.projectSelect.style.display = "none";
     }
 
-    // Version dropdown (tracked from GitHub PRs when repo has a GitHub remote)
+    // Version dropdown (tracked strictly from OPEN GitHub PRs when repo has a GitHub remote)
     const versions = d.project.versions || [];
     const vMeta = d.project.version_meta || {};
-    const verKey = versions
-      .map((v) => {
-        const m = vMeta[v];
-        return m ? `${v}:${m.state}:${m.pr_number}` : v;
-      })
-      .join("|");
+    const verKey = versions.length
+      ? versions
+          .map((v) => {
+            const m = vMeta[v];
+            return m ? `${v}:${m.state}:${m.pr_number}` : v;
+          })
+          .join("|")
+      : "__empty__";
     if (els.versionSelect.dataset.key !== verKey) {
       els.versionSelect.dataset.key = verKey;
-      els.versionSelect.innerHTML = versions
-        .map((v) => {
-          const m = vMeta[v];
-          const suffix = m && m.state === "OPEN" ? ` (PR #${m.pr_number} · OPEN)` : m && m.state ? ` (${m.state})` : "";
-          return `<option value="${esc(v)}" ${v === d.project.version ? "selected" : ""}>${esc(v)}${esc(suffix)}</option>`;
-        })
-        .join("");
-    } else {
+      if (!versions.length) {
+        els.versionSelect.innerHTML = `<option value="">No open PRs</option>`;
+        els.versionSelect.disabled = true;
+      } else {
+        els.versionSelect.disabled = false;
+        els.versionSelect.innerHTML = versions
+          .map((v) => {
+            const m = vMeta[v];
+            const suffix = m && m.pr_number ? ` (PR #${m.pr_number})` : "";
+            return `<option value="${esc(v)}" ${v === d.project.version ? "selected" : ""}>${esc(v)}${esc(suffix)}</option>`;
+          })
+          .join("");
+      }
+    } else if (versions.length) {
       els.versionSelect.value = d.project.version;
     }
 
@@ -682,7 +691,11 @@
     const cols = Array.from(colMap.values()).sort((a, b) => a.index - b.index);
 
     if (!cols.length) {
-      els.dagColumns.innerHTML = `<div class="empty-state" style="padding:32px;">No tasks or technical spec detected for <strong>${esc(d.project.name)}</strong> (${esc(d.project.version)}).</div>`;
+      const emptyMsg =
+        d.project.version_source === "github" && !d.project.version
+          ? `No open <code>vX.Y.Z-spec</code> / <code>vX.Y.Z-impl</code> pull requests detected on GitHub for <strong>${esc(d.project.name)}</strong>.`
+          : `No tasks or technical spec detected for <strong>${esc(d.project.name)}</strong> (${esc(d.project.version)}).`;
+      els.dagColumns.innerHTML = `<div class="empty-state" style="padding:32px;">${emptyMsg}</div>`;
       els.dagEdges.innerHTML = "";
       return;
     }
