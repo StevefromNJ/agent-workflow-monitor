@@ -3765,7 +3765,14 @@ class MonitorConfig:
         return HTTPStatus.OK, {"cloned": True, "path": str(dest), "slug": slug, "id": proj["id"]}
 
 
+class MonitorHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
 class WorkflowHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     config: MonitorConfig = MonitorConfig([], [])
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -3773,14 +3780,18 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
     def send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
-    def send_file(self, path: Path) -> None:
+    def send_file(self, path: Path, head_only: bool = False) -> None:
         if not path.is_file():
             self.send_error(HTTPStatus.NOT_FOUND, "Not found")
             return
@@ -3792,17 +3803,42 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             if "</head>" in html_str:
                 html_str = html_str.replace("</head>", f"  {meta_tag}\n</head>", 1)
             raw = html_str.encode("utf-8")
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header(
+                "Content-Type",
+                f"{mime or 'application/octet-stream'}; charset=utf-8"
+                if (mime or "").startswith("text/") or mime == "application/javascript"
+                else (mime or "application/octet-stream"),
+            )
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_HEAD(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path in ("/", "/index.html"):
+            self.send_file(APP_DIR / "index.html", head_only=True)
+            return
+        if path in ("/styles.css", "/app.js"):
+            self.send_file(APP_DIR / path.lstrip("/"), head_only=True)
+            return
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
         self.send_response(HTTPStatus.OK)
-        self.send_header(
-            "Content-Type",
-            f"{mime or 'application/octet-stream'}; charset=utf-8"
-            if (mime or "").startswith("text/") or mime == "application/javascript"
-            else (mime or "application/octet-stream"),
-        )
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(raw)
 
     def _verify_post_security(self) -> tuple[bool, str]:
         token = (self.headers.get("X-CSRF-Token") or "").strip()
@@ -3939,6 +3975,13 @@ class WorkflowHandler(BaseHTTPRequestHandler):
                 "truncated": truncated,
                 "content": content,
             })
+            return
+
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
             return
 
         if path == "/" or path == "/index.html":
@@ -4127,7 +4170,7 @@ def main() -> None:
     )
     watcher_thread.start()
 
-    server = ThreadingHTTPServer((args.host, args.port), WorkflowHandler)
+    server = MonitorHTTPServer((args.host, args.port), WorkflowHandler)
     print(
         f"Agent Workflow Monitor listening on http://localhost:{args.port} (projects: {watched_summary})",
         flush=True,
