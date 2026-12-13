@@ -42,6 +42,7 @@ Then open **http://localhost:8765** in your browser.
 - `POST /api/pipeline/stop` *(requires `X-CSRF-Token`)* — Stop an active pipeline run cleanly.
 - `POST /api/pipeline/overrides` *(requires `X-CSRF-Token`)* — Persist per-role model overrides (`run-overrides.json`).
 - `POST /api/stage/action` *(requires `X-CSRF-Token`)* — Execute `start`, `stop`, or `resume` on an individual pipeline stage (preserving worktree progress on stop/resume for mid-run model switches).
+- `GET /api/automation` / `POST /api/automation` *(requires `X-CSRF-Token`)* — Inspect or toggle **Auto-Start PRs** (off by default on launch; when enabled, automatically starts `Software Architect → Orchestrator` whenever a brand-new open `vX.Y.Z-spec` PR is detected on GitHub).
 - `GET /api/log?project=<id>&file=<rel>&tail=220` — Tail of a child agent log inside the project's orchestrator runtime directory.
 - `GET /api/brief?project=<id>&file=<rel>` — Compiled Ticket Context Packet markdown.
 

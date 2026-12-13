@@ -59,6 +59,15 @@ _GH_REPOS_LOCK = threading.Lock()
 _GH_REPOS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 GH_REPOS_CACHE_TTL_SEC = 60.0
 
+_AUTO_START_LOCK = threading.Lock()
+_AUTO_START_STATE: dict[str, Any] = {
+    "enabled": False,
+    "armed_utc": None,
+    "seen_keys": set(),
+    "last_event": None,
+}
+AUTO_START_POLL_SEC = 30.0
+
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: tuple[float, dict[str, Any]] | None = None
 MODELS_CACHE_TTL_SEC = 300.0
@@ -1584,6 +1593,110 @@ def run_stage_action(
         "pid": proc.pid,
         "log_file": str(runner_log),
     }
+
+
+def get_automation_snapshot() -> dict[str, Any]:
+    with _AUTO_START_LOCK:
+        return {
+            "enabled": bool(_AUTO_START_STATE["enabled"]),
+            "armed_utc": _AUTO_START_STATE["armed_utc"],
+            "seen_count": len(_AUTO_START_STATE["seen_keys"]),
+            "last_event": _AUTO_START_STATE["last_event"],
+        }
+
+
+def _pr_seen_key(project_id: str, pr: dict[str, Any]) -> str:
+    return f"{project_id}:{pr.get('version','')}:{pr.get('number',0)}:{pr.get('head_sha','')}"
+
+
+def set_automation_enabled(config: MonitorConfig, enabled: bool) -> dict[str, Any]:
+    """Enable or disable automatic pipeline start for newly detected open vX.Y.Z-spec PRs."""
+    if not enabled:
+        with _AUTO_START_LOCK:
+            _AUTO_START_STATE["enabled"] = False
+            _AUTO_START_STATE["armed_utc"] = None
+            _AUTO_START_STATE["seen_keys"] = set()
+        with _CACHE_LOCK:
+            _CACHE.clear()
+        return get_automation_snapshot()
+
+    # Snapshot already-open PRs so arming automation only triggers on genuinely NEW PRs / commits
+    seen: set[str] = set()
+    for proj in config.get_projects():
+        if not proj.get("local_cloned") or not proj.get("path"):
+            continue
+        p_dir = Path(proj["path"])
+        if not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
+            continue
+        o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
+        snap = fetch_github_spec_prs(p_dir, o_dir, force_refresh=False, github_slug=proj.get("github_slug") or None)
+        for pr in snap.get("prs", []):
+            seen.add(_pr_seen_key(proj["id"], pr))
+
+    with _AUTO_START_LOCK:
+        _AUTO_START_STATE["enabled"] = True
+        _AUTO_START_STATE["armed_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _AUTO_START_STATE["seen_keys"] = seen
+    with _CACHE_LOCK:
+        _CACHE.clear()
+    return get_automation_snapshot()
+
+
+def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = True) -> list[dict[str, Any]]:
+    """Scan local toolkit repos for newly opened vX.Y.Z-spec PRs and auto-start when armed."""
+    with _AUTO_START_LOCK:
+        if not _AUTO_START_STATE["enabled"]:
+            return []
+
+    started_events: list[dict[str, Any]] = []
+    for proj in config.get_projects():
+        if not proj.get("local_cloned") or not proj.get("path"):
+            continue
+        p_dir = Path(proj["path"])
+        if not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
+            continue
+        o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
+        snap = fetch_github_spec_prs(p_dir, o_dir, force_refresh=force_refresh, github_slug=proj.get("github_slug") or None)
+        for pr in snap.get("prs", []):
+            skey = _pr_seen_key(proj["id"], pr)
+            with _AUTO_START_LOCK:
+                if not _AUTO_START_STATE["enabled"] or skey in _AUTO_START_STATE["seen_keys"]:
+                    continue
+                _AUTO_START_STATE["seen_keys"].add(skey)
+
+            if pr.get("pipeline_status") == "running":
+                continue
+
+            status_code, resp = start_pipeline_run(
+                project_dir=p_dir,
+                orch_dir=o_dir,
+                version=str(pr.get("version") or ""),
+                branch=str(pr.get("branch") or ""),
+                pr_number=int(pr.get("number") or 0) or None,
+                head_sha=str(pr.get("head_sha") or ""),
+                overrides=pr.get("spec_overrides") if isinstance(pr.get("spec_overrides"), dict) else {},
+            )
+            ev = {
+                "time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "project": proj["id"],
+                "pr_number": pr.get("number"),
+                "version": pr.get("version"),
+                "started": status_code == HTTPStatus.OK,
+                "pid": resp.get("pid"),
+                "error": resp.get("error", ""),
+            }
+            with _AUTO_START_LOCK:
+                _AUTO_START_STATE["last_event"] = ev
+            started_events.append(ev)
+    return started_events
+
+
+def _automation_watcher_loop(config: MonitorConfig, stop_event: threading.Event) -> None:
+    while not stop_event.wait(AUTO_START_POLL_SEC):
+        try:
+            check_and_auto_start_new_prs(config, force_refresh=True)
+        except Exception:
+            continue
 
 
 def stop_pipeline_run(project_dir: Path, version: str) -> tuple[int, dict[str, Any]]:
@@ -3573,6 +3686,7 @@ def collect_state(
         "pipeline": pipeline,
         "pipeline_state": pipeline_state,
         "run_overrides": run_overrides,
+        "automation": get_automation_snapshot(),
         "github_prs": gh_snapshot,
         "dag_plan": {
             "next_wave": [w.get("ticket_id") for w in dag_plan.get("next_wave", [])],
@@ -3735,12 +3849,18 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json({"projects": self.config.get_projects()})
             return
 
+        if path == "/api/automation":
+            self.send_json(get_automation_snapshot())
+            return
+
         if path == "/api/github/prs":
             proj, _ = self.config.resolve_project(project_id)
             refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
             p_dir = Path(proj["path"]) if proj.get("path") else None
             o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
             data = fetch_github_spec_prs(p_dir, o_dir, force_refresh=refresh, github_slug=proj.get("github_slug") or None)
+            if get_automation_snapshot()["enabled"]:
+                check_and_auto_start_new_prs(self.config, force_refresh=False)
             self.send_json(data)
             return
 
@@ -3826,6 +3946,12 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         if body is None:
             self.send_json({"error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
+            return
+
+        if path == "/api/automation":
+            enabled = bool(body.get("enabled"))
+            snap = set_automation_enabled(self.config, enabled)
+            self.send_json(snap)
             return
 
         project_id = body.get("project")
@@ -3977,6 +4103,14 @@ def main() -> None:
     projects = WorkflowHandler.config.get_projects()
     watched_summary = ", ".join(f"{p['name']} ({p['path']})" for p in projects)
 
+    stop_event = threading.Event()
+    watcher_thread = threading.Thread(
+        target=_automation_watcher_loop,
+        args=(WorkflowHandler.config, stop_event),
+        daemon=True,
+    )
+    watcher_thread.start()
+
     server = ThreadingHTTPServer((args.host, args.port), WorkflowHandler)
     print(
         f"Agent Workflow Monitor listening on http://localhost:{args.port} (projects: {watched_summary})",
@@ -3987,6 +4121,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
         server.server_close()
 
 

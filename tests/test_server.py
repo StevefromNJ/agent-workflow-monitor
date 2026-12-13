@@ -502,6 +502,62 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(st["project"]["display_name"], "myorg/beta-remote")
             self.assertEqual(st["project"]["versions"], [])
 
+    def test_automation_toggle_off_by_default_and_auto_starts_only_new_prs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "auto-repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# stub\n", encoding="utf-8")
+
+            cfg = server.MonitorConfig([repo], [])
+            # Off by default
+            server.set_automation_enabled(cfg, False)
+            self.assertFalse(server.get_automation_snapshot()["enabled"])
+
+            existing_pr = {
+                "prs": [{"number": 10, "version": "v0.1.0", "branch": "v0.1.0-spec", "head_sha": "aaa", "pipeline_status": "idle", "spec_overrides": {}}],
+                "github_versions": ["v0.1.0"],
+                "version_meta": {},
+            }
+            new_pr = {
+                "prs": [
+                    {"number": 10, "version": "v0.1.0", "branch": "v0.1.0-spec", "head_sha": "aaa", "pipeline_status": "idle", "spec_overrides": {}},
+                    {"number": 11, "version": "v0.2.0", "branch": "v0.2.0-spec", "head_sha": "bbb", "pipeline_status": "idle", "spec_overrides": {"orchestrator": {"model": "gemini-4-neon"}}},
+                ],
+                "github_versions": ["v0.2.0", "v0.1.0"],
+                "version_meta": {},
+            }
+
+            with mock.patch.object(server, "fetch_github_spec_prs", return_value=existing_pr):
+                snap = server.set_automation_enabled(cfg, True)
+            self.assertTrue(snap["enabled"])
+            self.assertEqual(snap["seen_count"], 1)
+
+            # Polling with a brand-new PR #11 auto-starts ONLY PR #11 (not pre-existing PR #10)
+            launched: list[dict[str, object]] = []
+
+            def fake_start(**kwargs: object) -> tuple[int, dict[str, object]]:
+                launched.append(dict(kwargs))
+                return 200, {"started": True, "pid": 4242}
+
+            with (
+                mock.patch.object(server, "fetch_github_spec_prs", return_value=new_pr),
+                mock.patch.object(server, "start_pipeline_run", side_effect=fake_start),
+            ):
+                events = server.check_and_auto_start_new_prs(cfg, force_refresh=True)
+                # Second poll with same PRs must NOT double-launch
+                events_again = server.check_and_auto_start_new_prs(cfg, force_refresh=True)
+
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0]["pr_number"], 11)
+            self.assertEqual(events[0]["version"], "v0.2.0")
+            self.assertEqual(len(launched), 1)
+            self.assertEqual(events_again, [])
+
+            # Reset back to off
+            server.set_automation_enabled(cfg, False)
+
 
 if __name__ == "__main__":
     unittest.main()

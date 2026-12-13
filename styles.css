@@ -155,6 +155,21 @@ html, body {
   cursor: pointer;
 }
 
+.auto-start-toggle {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  font-weight: 600;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.auto-start-toggle.armed {
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--completed);
+}
+
 .btn-secondary {
   background: var(--bg-card);
   color: var(--text);

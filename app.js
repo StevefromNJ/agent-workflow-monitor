@@ -51,6 +51,9 @@
     versionSelect: document.getElementById("version-select"),
     summaryPills: document.getElementById("summary-pills"),
     updatedLabel: document.getElementById("updated-label"),
+    autoStartWrap: document.getElementById("auto-start-wrap"),
+    autoStartPrs: document.getElementById("auto-start-prs"),
+    autoStartLabel: document.getElementById("auto-start-label"),
     autoRefresh: document.getElementById("auto-refresh"),
     btnCheckPrs: document.getElementById("btn-check-prs"),
     btnRefresh: document.getElementById("btn-refresh"),
@@ -770,6 +773,21 @@
     const wdh = d.watchdog_health || {};
     const wdAlive = Boolean(wdh.healthy);
     els.watchdogDot.classList.toggle("alive", wdAlive);
+
+    // Sync Auto-Start PRs toggle with server state (off by default on boot)
+    if (d.automation && els.autoStartPrs && els.autoStartWrap) {
+      const armed = Boolean(d.automation.enabled);
+      els.autoStartPrs.checked = armed;
+      els.autoStartWrap.classList.toggle("armed", armed);
+      if (els.autoStartLabel) {
+        els.autoStartLabel.textContent = armed ? "Auto-Start: ON" : "Auto-Start PRs";
+      }
+      const ev = d.automation.last_event;
+      if (ev && ev.started && !state.prFeedback) {
+        state.prFeedback = `Auto-started PR #${ev.pr_number} (${ev.version}, PID ${ev.pid || "?"}) at ${ev.time_utc}`;
+        state.prFeedbackType = "ok";
+      }
+    }
 
     // Project dropdown (always visible across all GitHub owner repos + local projects)
     const projects = d.projects || [];
@@ -1653,6 +1671,44 @@
   els.autoRefresh.addEventListener("change", () => {
     state.autoRefresh = els.autoRefresh.checked;
   });
+
+  if (els.autoStartPrs) {
+    els.autoStartPrs.addEventListener("change", async () => {
+      const wantEnabled = els.autoStartPrs.checked;
+      els.autoStartPrs.disabled = true;
+      try {
+        const res = await fetch("/api/automation", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": CSRF_TOKEN,
+          },
+          body: JSON.stringify({ enabled: wantEnabled }),
+        });
+        const snap = await res.json();
+        if (!res.ok) {
+          els.autoStartPrs.checked = !wantEnabled;
+          state.prFeedback = snap.error || "Failed to toggle Auto-Start";
+          state.prFeedbackType = "err";
+        } else {
+          if (els.autoStartWrap) els.autoStartWrap.classList.toggle("armed", Boolean(snap.enabled));
+          if (els.autoStartLabel) els.autoStartLabel.textContent = snap.enabled ? "Auto-Start: ON" : "Auto-Start PRs";
+          state.prFeedback = snap.enabled
+            ? "Auto-Start armed: new open vX.Y.Z-spec PRs on GitHub will launch Software Architect -> Orchestrator automatically."
+            : "Auto-Start disabled.";
+          state.prFeedbackType = snap.enabled ? "ok" : "";
+        }
+        renderPrLaunchBar();
+      } catch (err) {
+        els.autoStartPrs.checked = !wantEnabled;
+        state.prFeedback = `Error toggling Auto-Start: ${err.message}`;
+        state.prFeedbackType = "err";
+        renderPrLaunchBar();
+      } finally {
+        els.autoStartPrs.disabled = false;
+      }
+    });
+  }
 
   els.btnCloseInspector.addEventListener("click", () => {
     els.inspector.classList.add("collapsed");
