@@ -47,6 +47,7 @@
     projectSubtitle: document.getElementById("project-subtitle"),
     watchdogDot: document.getElementById("watchdog-dot"),
     projectSelect: document.getElementById("project-select"),
+    btnCloneProject: document.getElementById("btn-clone-project"),
     versionSelect: document.getElementById("version-select"),
     summaryPills: document.getElementById("summary-pills"),
     updatedLabel: document.getElementById("updated-label"),
@@ -753,29 +754,44 @@
     if (!d) return;
 
     // Header
-    els.projectName.textContent = d.project.name;
+    els.projectName.textContent = d.project.display_name || d.project.name;
     const pipe = d.pipeline || {};
     const srcTag = d.project.version_source === "github" ? "  •  GitHub Open PRs" : "";
     const toolkitTag = pipe.orchestrator_toolkit ? "  •  DAG Toolkit" : "";
     const verDisplay = d.project.version || "No open PRs";
-    els.projectSubtitle.textContent = `${d.project.path}  •  ${verDisplay}${srcTag}${toolkitTag}`;
+    const locDisplay = d.project.local_cloned === false ? "GitHub only (not cloned locally)" : d.project.path;
+    els.projectSubtitle.textContent = `${locDisplay}  •  ${verDisplay}${srcTag}${toolkitTag}`;
+
+    if (els.btnCloneProject) {
+      els.btnCloneProject.style.display = d.project.local_cloned === false && d.project.github_slug ? "" : "none";
+    }
 
     const wd = d.watchdog || {};
     const wdh = d.watchdog_health || {};
     const wdAlive = Boolean(wdh.healthy);
     els.watchdogDot.classList.toggle("alive", wdAlive);
 
-    // Project dropdown (visible when > 1 project discovered)
+    // Project dropdown (always visible across all GitHub owner repos + local projects)
     const projects = d.projects || [];
-    if (projects.length > 1) {
+    if (projects.length) {
       els.projectSelect.style.display = "";
-      const projKey = projects.map((p) => `${p.id}:${p.active_count}:${p.watchdog_healthy}`).join("|");
+      const projKey = projects
+        .map((p) => `${p.id}:${p.active_count}:${p.watchdog_healthy}:${p.local_cloned}`)
+        .join("|");
       if (els.projectSelect.dataset.key !== projKey) {
         els.projectSelect.dataset.key = projKey;
         els.projectSelect.innerHTML = projects
           .map((p) => {
-            const indicator = p.active_count > 0 ? ` (${p.active_count} active)` : p.watchdog_healthy ? " (live)" : "";
-            return `<option value="${esc(p.id)}" ${p.id === d.project.id ? "selected" : ""}>${esc(p.name)}${esc(indicator)}</option>`;
+            const label = p.display_name || p.name;
+            const indicator =
+              p.local_cloned === false
+                ? " (GitHub only)"
+                : p.active_count > 0
+                  ? ` (${p.active_count} active)`
+                  : p.watchdog_healthy
+                    ? " (live)"
+                    : "";
+            return `<option value="${esc(p.id)}" ${p.id === d.project.id ? "selected" : ""}>${esc(label)}${esc(indicator)}</option>`;
           })
           .join("");
       } else {
@@ -1580,7 +1596,41 @@
     fetchState();
     fetchModels();
     fetchGithubPrs(true);
+    fetchUsage(false);
   });
+
+  if (els.btnCloneProject) {
+    els.btnCloneProject.addEventListener("click", async () => {
+      const slug = state.data && state.data.project && state.data.project.github_slug;
+      if (!slug) return;
+      els.btnCloneProject.disabled = true;
+      els.btnCloneProject.textContent = "Cloning...";
+      try {
+        const res = await fetch("/api/project/clone", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+          body: JSON.stringify({ project: state.projectId }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          state.prFeedback = data.error || `Clone failed (HTTP ${res.status})`;
+          state.prFeedbackType = "err";
+        } else {
+          state.prFeedback = `Cloned ${slug} to ${data.path}`;
+          state.prFeedbackType = "ok";
+          await fetchState();
+          await fetchModels();
+          await fetchGithubPrs(true);
+        }
+      } catch (err) {
+        state.prFeedback = `Clone error: ${err.message}`;
+        state.prFeedbackType = "err";
+      } finally {
+        els.btnCloneProject.disabled = false;
+        els.btnCloneProject.textContent = "Clone Locally";
+      }
+    });
+  }
 
   els.versionSelect.addEventListener("change", () => {
     state.version = els.versionSelect.value;

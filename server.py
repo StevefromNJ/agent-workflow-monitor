@@ -53,6 +53,12 @@ _USAGE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 USAGE_CACHE_TTL_SEC = 60.0
 _PREV_CPU_SAMPLE: tuple[int, int] | None = None
 
+_GH_OWNER_LOCK = threading.Lock()
+_GH_OWNER_CACHE: tuple[float, str | None] | None = None
+_GH_REPOS_LOCK = threading.Lock()
+_GH_REPOS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+GH_REPOS_CACHE_TTL_SEC = 60.0
+
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: tuple[float, dict[str, Any]] | None = None
 MODELS_CACHE_TTL_SEC = 300.0
@@ -251,14 +257,104 @@ def make_project_id(path: Path, existing_ids: set[str]) -> str:
     return f"{base}-{suffix}"
 
 
+def detect_github_owner(explicit_owner: str | None = None) -> str | None:
+    """Resolve GitHub owner from flag/env or authenticated `gh api user`."""
+    if explicit_owner and explicit_owner.strip():
+        return explicit_owner.strip()
+    env_owner = os.environ.get("WORKFLOW_GITHUB_OWNER", "").strip()
+    if env_owner:
+        return env_owner
+
+    global _GH_OWNER_CACHE
+    now = time.time()
+    with _GH_OWNER_LOCK:
+        if _GH_OWNER_CACHE and (now - _GH_OWNER_CACHE[0]) < 600.0:
+            return _GH_OWNER_CACHE[1]
+
+    gh_bin = shutil.which("gh")
+    login: str | None = None
+    if gh_bin:
+        out = run_cmd([gh_bin, "api", "user", "--jq", ".login"], timeout=5.0).strip()
+        if out and re.fullmatch(r"[A-Za-z0-9-]+", out):
+            login = out
+    with _GH_OWNER_LOCK:
+        _GH_OWNER_CACHE = (now, login)
+    return login
+
+
+def list_github_owner_repos(owner: str, force_refresh: bool = False) -> list[dict[str, Any]]:
+    """List all non-archived GitHub repositories under `owner` via `gh repo list`."""
+    if not owner:
+        return []
+    now = time.time()
+    key = owner.lower()
+    if not force_refresh:
+        with _GH_REPOS_LOCK:
+            cached = _GH_REPOS_CACHE.get(key)
+            if cached and (now - cached[0]) < GH_REPOS_CACHE_TTL_SEC:
+                return list(cached[1])
+
+    gh_bin = shutil.which("gh")
+    repos: list[dict[str, Any]] = []
+    if gh_bin:
+        raw = run_cmd(
+            [
+                gh_bin,
+                "repo",
+                "list",
+                owner,
+                "--limit",
+                "100",
+                "--json",
+                "name,nameWithOwner,url,isArchived,isPrivate,pushedAt",
+            ],
+            timeout=8.0,
+        )
+        if raw.strip():
+            try:
+                items = json.loads(raw)
+                for item in items:
+                    if not isinstance(item, dict) or item.get("isArchived"):
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    slug = str(item.get("nameWithOwner") or f"{owner}/{name}").strip()
+                    if not name:
+                        continue
+                    repos.append({
+                        "name": name,
+                        "slug": slug,
+                        "url": str(item.get("url") or f"https://github.com/{slug}"),
+                        "is_private": bool(item.get("isPrivate")),
+                        "pushed_at": str(item.get("pushedAt") or ""),
+                    })
+            except json.JSONDecodeError:
+                pass
+
+    with _GH_REPOS_LOCK:
+        _GH_REPOS_CACHE[key] = (now, repos)
+    return list(repos)
+
+
 def discover_projects(
     explicit_projects: list[Path],
     scan_roots: list[Path],
     explicit_orch_rel: str | None = None,
+    github_owner: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Build the deduplicated registry of monitored projects from explicit flags and scan roots."""
+    """Build the deduplicated registry of projects from local checkouts and GitHub owner repos."""
     seen_paths: set[Path] = set()
     ordered_paths: list[Path] = []
+    local_by_slug: dict[str, Path] = {}
+    local_by_name: dict[str, Path] = {}
+
+    def index_local_repo(p: Path) -> None:
+        resolved = p.resolve()
+        if not is_git_repo(resolved):
+            return
+        local_by_name.setdefault(resolved.name.lower(), resolved)
+        slug = _parse_github_slug(resolved)
+        if slug:
+            local_by_slug[slug.lower()] = resolved
 
     def add_path(p: Path) -> None:
         resolved = p.resolve()
@@ -268,11 +364,13 @@ def discover_projects(
 
     for p in explicit_projects:
         add_path(p)
+        index_local_repo(p)
 
     for root in scan_roots:
         r = root.resolve()
         if not r.is_dir():
             continue
+        index_local_repo(r)
         if looks_like_monitored_project(r, explicit_orch_rel):
             add_path(r)
         try:
@@ -282,11 +380,21 @@ def discover_projects(
         for child in children:
             if not child.is_dir() or child.name.startswith("."):
                 continue
+            index_local_repo(child)
             if looks_like_monitored_project(child, explicit_orch_rel):
                 add_path(child)
 
-    # Fallback: if nothing found, include current working directory if it is a git repo
-    if not ordered_paths:
+    gh_repos = list_github_owner_repos(github_owner) if github_owner else []
+    gh_by_slug = {r["slug"].lower(): r for r in gh_repos}
+
+    # Include local clones of any repo owned by `github_owner` even if not yet initialized with orchestrator logs
+    for r in gh_repos:
+        matched = local_by_slug.get(r["slug"].lower()) or local_by_name.get(r["name"].lower())
+        if matched:
+            add_path(matched)
+
+    # Fallback: if nothing found locally or on GitHub, include current working directory
+    if not ordered_paths and not gh_repos:
         cwd = Path.cwd().resolve()
         top = run_cmd(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], timeout=2.0).strip()
         if top:
@@ -296,6 +404,8 @@ def discover_projects(
 
     projects: list[dict[str, Any]] = []
     used_ids: set[str] = set()
+    included_slugs: set[str] = set()
+
     for p in ordered_paths:
         pid = make_project_id(p, used_ids)
         used_ids.add(pid)
@@ -307,20 +417,61 @@ def discover_projects(
             active_count = sum(
                 1 for f in (orch_dir / "active").glob("*.json") if not f.name.endswith(".exit.json")
             )
+        slug = _parse_github_slug(p)
+        if slug:
+            included_slugs.add(slug.lower())
+        gh_info = gh_by_slug.get((slug or "").lower())
         projects.append({
             "id": pid,
             "name": p.name,
+            "display_name": slug or p.name,
             "path": str(p),
             "orch_dir": str(orch_dir),
+            "github_slug": slug or "",
+            "github_url": (gh_info or {}).get("url") or (f"https://github.com/{slug}" if slug else ""),
+            "local_cloned": True,
             "watchdog_healthy": wd_health["healthy"],
             "watchdog_state": wd_health["state"],
             "active_count": active_count,
             "has_toolkit": (p / "tools" / "orchestrator" / "dispatch.py").is_file(),
+            "pushed_at": (gh_info or {}).get("pushed_at", ""),
         })
 
-    # Prefer projects with active agents or healthy watchdogs first if no explicit --project was given
+    # Add GitHub-only repos under `github_owner` that aren't cloned locally yet
+    for r in gh_repos:
+        if r["slug"].lower() in included_slugs:
+            continue
+        pid = re.sub(r"[^a-zA-Z0-9._-]+", "-", r["name"]).strip("-") or "repo"
+        if pid in used_ids:
+            pid = f"{pid}-gh"
+        used_ids.add(pid)
+        projects.append({
+            "id": pid,
+            "name": r["name"],
+            "display_name": r["slug"],
+            "path": "",
+            "orch_dir": "",
+            "github_slug": r["slug"],
+            "github_url": r["url"],
+            "local_cloned": False,
+            "watchdog_healthy": False,
+            "watchdog_state": "REMOTE",
+            "active_count": 0,
+            "has_toolkit": False,
+            "pushed_at": r.get("pushed_at", ""),
+        })
+
+    # Prefer active / toolkit / local projects first, then alphabetical
     if not explicit_projects and len(projects) > 1:
-        projects.sort(key=lambda item: (not item["watchdog_healthy"], -item["active_count"], not item["has_toolkit"], item["name"].lower()))
+        projects.sort(
+            key=lambda item: (
+                not item["watchdog_healthy"],
+                -item["active_count"],
+                not item["has_toolkit"],
+                not item["local_cloned"],
+                item["name"].lower(),
+            )
+        )
 
     return projects
 
@@ -993,7 +1144,7 @@ def _parse_github_slug(project_dir: Path) -> str | None:
 
 
 def _fetch_pr_product_spec_text(
-    project_dir: Path,
+    project_dir: Path | None,
     slug: str | None,
     version: str,
     branch: str,
@@ -1011,15 +1162,16 @@ def _fetch_pr_product_spec_text(
                 return base64.b64decode(raw_b64).decode("utf-8", errors="replace")
             except Exception:
                 pass
-    for ref in (head_sha, f"origin/{branch}", branch):
-        if not ref:
-            continue
-        out = run_cmd(["git", "-C", str(project_dir), "show", f"{ref}:{rel}"], timeout=3.0)
-        if out.strip():
-            return out
-    local_p = project_dir / rel
-    if local_p.is_file():
-        return local_p.read_text(encoding="utf-8", errors="replace")
+    if project_dir and project_dir.is_dir():
+        for ref in (head_sha, f"origin/{branch}", branch):
+            if not ref:
+                continue
+            out = run_cmd(["git", "-C", str(project_dir), "show", f"{ref}:{rel}"], timeout=3.0)
+            if out.strip():
+                return out
+        local_p = project_dir / rel
+        if local_p.is_file():
+            return local_p.read_text(encoding="utf-8", errors="replace")
     return ""
 
 
@@ -1032,20 +1184,21 @@ def _sort_versions_desc(versions: set[str] | list[str]) -> list[str]:
 
 
 def fetch_github_spec_prs(
-    project_dir: Path,
-    orch_dir: Path,
+    project_dir: Path | None,
+    orch_dir: Path | None,
     force_refresh: bool = False,
+    github_slug: str | None = None,
 ) -> dict[str, Any]:
-    """Poll GitHub via `gh pr list --state all` for versions (strictly GitHub) & open `vX.Y.Z-spec` PRs."""
+    """Poll GitHub via `gh pr list --state open` for open versions & `vX.Y.Z-spec` PRs."""
     now = time.time()
-    key = str(project_dir.resolve())
+    slug = (github_slug or "").strip() or (_parse_github_slug(project_dir) if project_dir and project_dir.is_dir() else None)
+    key = (slug or (str(project_dir.resolve()) if project_dir else "unknown")).lower()
     if not force_refresh:
         with _PR_CACHE_LOCK:
             cached = _PR_CACHE.get(key)
             if cached and (now - cached[0]) < PR_CACHE_TTL_SEC:
                 return _annotate_prs_with_pipeline_state(cached[1], orch_dir)
 
-    slug = _parse_github_slug(project_dir)
     if not slug:
         res = {
             "checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1155,12 +1308,12 @@ def fetch_github_spec_prs(
     return _annotate_prs_with_pipeline_state(res, orch_dir)
 
 
-def _annotate_prs_with_pipeline_state(payload: dict[str, Any], orch_dir: Path) -> dict[str, Any]:
+def _annotate_prs_with_pipeline_state(payload: dict[str, Any], orch_dir: Path | None) -> dict[str, Any]:
     out = dict(payload)
     annotated: list[dict[str, Any]] = []
     for pr in payload.get("prs", []):
         p = dict(pr)
-        pstate = safe_read_json(orch_dir / p["version"] / "pipeline-state.json") or {}
+        pstate = (safe_read_json(orch_dir / p["version"] / "pipeline-state.json") if orch_dir else None) or {}
         runner_pid = pstate.get("runner_pid")
         runner_alive = bool(isinstance(runner_pid, int) and pid_alive(runner_pid))
         status = str(pstate.get("status") or "idle")
@@ -2547,38 +2700,44 @@ def match_post_impl_stage(ticket_id: str, version: str) -> str | None:
 
 
 def collect_state(
-    project_dir: Path,
+    project_dir: Path | None,
     project_id: str,
     projects_list: list[dict[str, Any]],
     requested_version: str | None = None,
     explicit_orch_rel: str | None = None,
+    github_slug: str | None = None,
+    local_cloned: bool = True,
+    project_name_override: str | None = None,
+    github_url: str = "",
 ) -> dict[str, Any]:
     now = time.time()
-    cache_key = f"{project_dir}:{requested_version or 'auto'}"
+    cache_key = f"{github_slug or project_dir}:{requested_version or 'auto'}"
     with _CACHE_LOCK:
         cached = _CACHE.get(cache_key)
         if cached and (now - cached[0]) < CACHE_TTL_SEC:
             return cached[1]
 
-    orch_dir = resolve_orch_dir(project_dir, explicit_orch_rel)
-    worktrees = get_worktrees(project_dir)
-    gh_slug = _parse_github_slug(project_dir)
+    has_local = bool(local_cloned and project_dir is not None and project_dir.is_dir())
+    effective_dir = project_dir if (project_dir is not None) else Path.home()
+    orch_dir = resolve_orch_dir(effective_dir, explicit_orch_rel) if has_local else Path("/nonexistent-remote-orch")
+    worktrees = get_worktrees(effective_dir) if has_local else []
+    gh_slug = (github_slug or "").strip() or (_parse_github_slug(effective_dir) if has_local else None)
     if gh_slug:
-        gh_snapshot = fetch_github_spec_prs(project_dir, orch_dir, force_refresh=False)
+        gh_snapshot = fetch_github_spec_prs(effective_dir if has_local else None, orch_dir if has_local else None, force_refresh=False, github_slug=gh_slug)
         versions = list(gh_snapshot.get("github_versions") or [])
         version_source = "github"
         version = requested_version if (requested_version in versions) else (versions[0] if versions else "")
     else:
-        gh_snapshot = _get_cached_github_prs(project_dir, orch_dir)
-        versions = detect_versions(project_dir, orch_dir, worktrees)
+        gh_snapshot = _get_cached_github_prs(effective_dir, orch_dir)
+        versions = detect_versions(effective_dir, orch_dir, worktrees)
         version_source = "local"
         version = requested_version if (requested_version in versions) else (versions[0] if versions else "default")
 
-    pipeline_state = safe_read_json(orch_dir / version / "pipeline-state.json") if version else {}
+    pipeline_state = safe_read_json(orch_dir / version / "pipeline-state.json") if (has_local and version) else {}
     pipeline_state = pipeline_state or {}
-    run_overrides = safe_read_json(orch_dir / version / "run-overrides.json") if version else {}
+    run_overrides = safe_read_json(orch_dir / version / "run-overrides.json") if (has_local and version) else {}
     run_overrides = run_overrides if isinstance(run_overrides, dict) else {}
-    role_defaults = get_role_defaults(project_dir)
+    role_defaults = get_role_defaults(effective_dir) if has_local else {k: dict(v) for k, v in FALLBACK_ROLE_DEFAULTS.items()}
     matching_pr = next((p for p in gh_snapshot.get("prs", []) if p.get("version") == version), None)
     spec_overrides_map = (matching_pr.get("spec_overrides") or {}) if isinstance(matching_pr, dict) else {}
     saved_roles_map = (run_overrides.get("roles") or {}) if isinstance(run_overrides.get("roles"), dict) else {}
@@ -2640,9 +2799,12 @@ def collect_state(
             all_runs.append(meta)
 
     # Parse technical spec & enrich with project's tools/orchestrator toolkit when present
-    spec_path, spec_text = read_tech_spec_text(project_dir, worktrees, version)
-    spec_tickets, spec_groups = parse_tech_spec(spec_text)
-    parsed_toolkit_specs, orch_mods = enrich_tickets_with_toolkit(project_dir, spec_path, spec_text, spec_tickets)
+    if has_local:
+        spec_path, spec_text = read_tech_spec_text(effective_dir, worktrees, version)
+        spec_tickets, spec_groups = parse_tech_spec(spec_text)
+        parsed_toolkit_specs, orch_mods = enrich_tickets_with_toolkit(effective_dir, spec_path, spec_text, spec_tickets)
+    else:
+        spec_path, spec_text, spec_tickets, spec_groups, parsed_toolkit_specs, orch_mods = None, "", [], [], [], None
 
     ticket_group_map: dict[str, dict[str, Any]] = {}
     for idx, g in enumerate(spec_groups):
@@ -2657,12 +2819,12 @@ def collect_state(
     impl_wt = next((w for w in worktrees if w.get("branch") == f"{version}-impl"), None)
     impl_merged_branches: set[str] = set()
     impl_base_sha: str | None = impl_wt.get("head") if impl_wt else None
-    if not impl_base_sha and is_git_repo(project_dir):
-        sha = run_cmd(["git", "-C", str(project_dir), "rev-parse", "--verify", f"{version}-impl"], timeout=3.0).strip()
+    if not impl_base_sha and has_local and is_git_repo(effective_dir):
+        sha = run_cmd(["git", "-C", str(effective_dir), "rev-parse", "--verify", f"{version}-impl"], timeout=3.0).strip()
         if sha:
             impl_base_sha = sha
-    if impl_base_sha and is_git_repo(project_dir):
-        merged_out = run_cmd(["git", "-C", str(project_dir), "branch", "--merged", f"{version}-impl"], timeout=3.0)
+    if impl_base_sha and has_local and is_git_repo(effective_dir):
+        merged_out = run_cmd(["git", "-C", str(effective_dir), "branch", "--merged", f"{version}-impl"], timeout=3.0)
         for line in merged_out.splitlines():
             b = line.strip().lstrip("*+ ").strip()
             if b:
@@ -2866,7 +3028,31 @@ def collect_state(
                 "done": n["status"] in done_states and node_status_map.get(dep) in done_states,
             })
 
-    pipeline = inspect_pipeline_config(project_dir, list(active_meta.values()))
+    pipeline = (
+        inspect_pipeline_config(effective_dir, list(active_meta.values()))
+        if has_local
+        else {
+            "orchestrator_toolkit": False,
+            "has_pipeline_runner": False,
+            "has_uproject": False,
+            "has_quality_gates": False,
+            "has_art_review": False,
+            "has_design_review": False,
+            "has_code_review": False,
+            "ue_step_chaining": False,
+            "mirror_script": False,
+            "mirror_configured": False,
+            "mirror_enabled": False,
+            "mirror_dir": "",
+            "mirror_exists": False,
+            "warm_intermediate": False,
+            "warm_cooked": False,
+            "warm_ddc": False,
+            "ddc_dir": "",
+            "playtest_config": "",
+            "batch_playtest": False,
+        }
+    )
 
     # Pre-execution pipeline stages (Spec PR -> Software Architect -> Orchestrator)
     has_pre_exec = bool(
@@ -2891,7 +3077,7 @@ def collect_state(
         orch_state = stages_state.get("ORCHESTRATOR") or {}
 
         has_prod_spec_file = bool(
-            (project_dir / "docs" / "specs" / f"{version}.md").is_file()
+            (has_local and (effective_dir / "docs" / "specs" / f"{version}.md").is_file())
             or (matching_pr and matching_pr.get("has_product_spec"))
             or spec_path
         )
@@ -3364,14 +3550,19 @@ def collect_state(
         "next_wave": len(dag_plan.get("next_wave", [])),
     }
 
+    proj_name = project_name_override or (effective_dir.name if has_local else (gh_slug.split("/")[-1] if gh_slug else project_id))
     payload = {
         "server_time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "projects": projects_list,
         "project": {
             "id": project_id,
-            "name": project_dir.name,
-            "path": str(project_dir),
-            "orch_dir": str(orch_dir),
+            "name": proj_name,
+            "display_name": gh_slug or proj_name,
+            "path": str(effective_dir) if has_local else "",
+            "orch_dir": str(orch_dir) if has_local else "",
+            "github_slug": gh_slug or "",
+            "github_url": github_url or (f"https://github.com/{gh_slug}" if gh_slug else ""),
+            "local_cloned": has_local,
             "version": version,
             "versions": versions if version_source == "github" else (versions or [version]),
             "version_source": version_source,
@@ -3392,7 +3583,7 @@ def collect_state(
         },
         "ticks": ticks,
         "alerts": alert_lines[-20:][::-1],
-        "processes": get_live_processes(project_dir.name),
+        "processes": get_live_processes(proj_name) if has_local else [],
         "worktrees": worktrees,
         "groups": spec_groups,
         "nodes": nodes,
@@ -3412,21 +3603,54 @@ class MonitorConfig:
         explicit_projects: list[Path],
         scan_roots: list[Path],
         explicit_orch_rel: str | None = None,
+        github_owner: str | None = None,
     ) -> None:
         self.explicit_projects = explicit_projects
         self.scan_roots = scan_roots
         self.explicit_orch_rel = explicit_orch_rel
+        self.github_owner = github_owner
 
     def get_projects(self) -> list[dict[str, Any]]:
-        return discover_projects(self.explicit_projects, self.scan_roots, self.explicit_orch_rel)
+        owner = self.github_owner
+        if owner is None and not self.explicit_projects:
+            owner = detect_github_owner()
+        return discover_projects(
+            self.explicit_projects,
+            self.scan_roots,
+            self.explicit_orch_rel,
+            github_owner=owner,
+        )
 
     def resolve_project(self, requested_id: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         projects = self.get_projects()
         if requested_id:
             for item in projects:
-                if item["id"] == requested_id:
+                if item["id"] == requested_id or item.get("github_slug") == requested_id:
                     return item, projects
         return projects[0], projects
+
+    def clone_github_project(self, proj: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        slug = str(proj.get("github_slug") or "").strip()
+        if not slug:
+            return HTTPStatus.BAD_REQUEST, {"error": "Project has no GitHub slug"}
+        repo_name = slug.split("/")[-1]
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", repo_name):
+            return HTTPStatus.BAD_REQUEST, {"error": f"Invalid repository name: {repo_name}"}
+        target_root = self.scan_roots[0] if self.scan_roots else (Path.home() / "Projects")
+        target_root.mkdir(parents=True, exist_ok=True)
+        dest = (target_root / repo_name).resolve()
+        if dest.exists():
+            return HTTPStatus.CONFLICT, {"error": f"Destination already exists: {dest}"}
+        gh_bin = shutil.which("gh")
+        cmd = [gh_bin, "repo", "clone", slug, str(dest)] if gh_bin else ["git", "clone", f"https://github.com/{slug}.git", str(dest)]
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=180, check=False)
+        if proc.returncode != 0:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": proc.stderr.strip() or proc.stdout.strip() or "Clone failed"}
+        with _CACHE_LOCK:
+            _CACHE.clear()
+        with _GH_REPOS_LOCK:
+            _GH_REPOS_CACHE.clear()
+        return HTTPStatus.OK, {"cloned": True, "path": str(dest), "slug": slug, "id": proj["id"]}
 
 
 class WorkflowHandler(BaseHTTPRequestHandler):
@@ -3516,30 +3740,39 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         if path == "/api/github/prs":
             proj, _ = self.config.resolve_project(project_id)
             refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
-            data = fetch_github_spec_prs(Path(proj["path"]), Path(proj["orch_dir"]), force_refresh=refresh)
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
+            data = fetch_github_spec_prs(p_dir, o_dir, force_refresh=refresh, github_slug=proj.get("github_slug") or None)
             self.send_json(data)
             return
 
         if path == "/api/models":
             proj, _ = self.config.resolve_project(project_id)
-            self.send_json(list_available_models(Path(proj["path"])))
+            p_dir = Path(proj["path"]) if proj.get("path") else Path.home()
+            self.send_json(list_available_models(p_dir))
             return
 
         if path == "/api/usage":
             proj, _ = self.config.resolve_project(project_id)
             refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
-            self.send_json(collect_usage_snapshot(Path(proj["path"]), force_refresh=refresh))
+            p_dir = Path(proj["path"]) if proj.get("path") else Path.home()
+            self.send_json(collect_usage_snapshot(p_dir, force_refresh=refresh))
             return
 
         if path == "/api/state":
             version = qs.get("version", [None])[0]
             proj, projects = self.config.resolve_project(project_id)
+            p_dir = Path(proj["path"]) if proj.get("path") else None
             data = collect_state(
-                Path(proj["path"]),
+                p_dir,
                 project_id=proj["id"],
                 projects_list=projects,
                 requested_version=version,
                 explicit_orch_rel=self.config.explicit_orch_rel,
+                github_slug=proj.get("github_slug") or None,
+                local_cloned=bool(proj.get("local_cloned", True)),
+                project_name_override=proj.get("name"),
+                github_url=str(proj.get("github_url") or ""),
             )
             self.send_json(data)
             return
@@ -3599,6 +3832,16 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         project_id = body.get("project")
         proj, _ = self.config.resolve_project(str(project_id) if project_id else None)
+
+        if path == "/api/project/clone":
+            status_code, resp = self.config.clone_github_project(proj)
+            self.send_json(resp, status=status_code)
+            return
+
+        if not proj.get("local_cloned", True) or not proj.get("path"):
+            self.send_json({"error": f"Project {proj.get('display_name') or proj['name']} is not cloned locally yet. Click 'Clone Locally' first."}, status=HTTPStatus.BAD_REQUEST)
+            return
+
         project_dir = Path(proj["path"])
         orch_dir = Path(proj["orch_dir"])
 
@@ -3689,6 +3932,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=os.environ.get("WORKFLOW_ORCH_DIR") or None,
         help="Optional relative or absolute path override for the orchestrator runtime directory.",
     )
+    parser.add_argument(
+        "--github-owner",
+        default=os.environ.get("WORKFLOW_GITHUB_OWNER") or None,
+        help="GitHub user/org whose repositories populate the project selector (defaults to authenticated `gh` user).",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     return parser
@@ -3726,6 +3974,7 @@ def main() -> None:
         explicit_projects=explicit_projects,
         scan_roots=scan_roots,
         explicit_orch_rel=args.orch_dir,
+        github_owner=args.github_owner,
     )
     projects = WorkflowHandler.config.get_projects()
     watched_summary = ", ".join(f"{p['name']} ({p['path']})" for p in projects)

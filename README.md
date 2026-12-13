@@ -3,7 +3,7 @@
 A zero-dependency local web dashboard and autonomous pipeline control plane for multi-agent orchestrator workflows across any Git repository.
 
 ## Features
-- **Project-Agnostic & Multi-Repo:** Auto-discovers Git repositories under `--scan-root` (or watches explicit `--project` paths) with a live project switcher in the top bar.
+- **Project-Agnostic & GitHub Owner Discovery:** Auto-discovers **all** non-archived GitHub repositories under your authenticated GitHub account (or `--github-owner <user>` / `WORKFLOW_GITHUB_OWNER`) alongside local checkouts under `--scan-root`, with a persistent project switcher in the top bar and one-click **Clone Locally** for remote-only repos.
 - **GitHub Open-PR Version Selector & Spec PR Watcher:** For GitHub repositories, tracks versions strictly from **open** remote GitHub PRs (`gh pr list --state open`) rather than closed PRs or local branches/files, surfaces open `vX.Y.Z-spec` PRs with `## Workflow Model Overrides` parsed from `docs/specs/vX.Y.Z.md` (reverting unset roles to repo defaults), populates live provider/model/thinking dropdowns from `pi --list-models`, and provides one-click **Start Pipeline** / **Stop Pipeline** controls.
 - **Unified End-to-End Pipeline Graph:** Visualizes `Spec PR → Software Architect → Orchestrator → Execution Pipeline (ARCH-NNN / TASK-NNN DAG) → Stage 1 Gates & Visual Review → Stage 2 Code Review → Release Gate`.
 - **Watchdog v5.0 / v5.1 Telemetry:** Displays watchdog health, heartbeat latency sparkline, live per-agent elapsed/idle/FS-idle metrics, process tree counts, bridge rescues, and alerts.

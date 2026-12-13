@@ -463,6 +463,45 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertIn("SP: PASS", by_step["gates"]["detail"])
             self.assertEqual(by_step["merge"]["status"], "completed")
 
+    def test_github_owner_project_discovery_merges_local_and_remote_only_repos(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            local_repo = base / "alpha-repo"
+            local_repo.mkdir()
+            subprocess.run(["git", "-C", str(local_repo), "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", str(local_repo), "remote", "add", "origin", "https://github.com/myorg/alpha-repo.git"],
+                check=True,
+            )
+            fake_repos = [
+                {"name": "alpha-repo", "slug": "myorg/alpha-repo", "url": "https://github.com/myorg/alpha-repo", "is_private": False, "pushed_at": ""},
+                {"name": "beta-remote", "slug": "myorg/beta-remote", "url": "https://github.com/myorg/beta-remote", "is_private": False, "pushed_at": ""},
+            ]
+            with mock.patch.object(server, "list_github_owner_repos", return_value=fake_repos):
+                projects = server.discover_projects([], [base], github_owner="myorg")
+            by_id = {p["id"]: p for p in projects}
+            self.assertIn("alpha-repo", by_id)
+            self.assertIn("beta-remote", by_id)
+            self.assertTrue(by_id["alpha-repo"]["local_cloned"])
+            self.assertFalse(by_id["beta-remote"]["local_cloned"])
+            self.assertEqual(by_id["beta-remote"]["github_slug"], "myorg/beta-remote")
+
+            # collect_state works cleanly on a GitHub-only (not cloned locally) repo
+            server._CACHE.clear()
+            empty_gh = {"checked_utc": "2026-12-13T02:00:00Z", "repo": "myorg/beta-remote", "prs": [], "github_versions": [], "version_meta": {}, "error": ""}
+            with mock.patch.object(server, "fetch_github_spec_prs", return_value=empty_gh):
+                st = server.collect_state(
+                    None,
+                    project_id="beta-remote",
+                    projects_list=projects,
+                    github_slug="myorg/beta-remote",
+                    local_cloned=False,
+                    project_name_override="beta-remote",
+                )
+            self.assertFalse(st["project"]["local_cloned"])
+            self.assertEqual(st["project"]["display_name"], "myorg/beta-remote")
+            self.assertEqual(st["project"]["versions"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
