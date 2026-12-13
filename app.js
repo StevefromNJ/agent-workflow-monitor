@@ -65,6 +65,10 @@
     prFeedback: "",
     prFeedbackType: "",
     pipelineBusy: false,
+    stageBusy: new Set(),
+    stateFetchSeq: 0,
+    stateFetchInFlight: false,
+    lastAutoEventKey: "",
   };
 
   const els = {
@@ -1133,17 +1137,30 @@
     `;
   }
 
+  function stageBusyKey(stageId, versionOverride = "") {
+    const ver = versionOverride || (state.data && state.data.project && state.data.project.version) || state.version || "";
+    return `${state.projectId || ""}:${ver}:${stageId}`;
+  }
+
   async function triggerStageAction(stageId, roleKey, action) {
     const d = state.data;
     const version = (d && d.project && d.project.version) || state.version || "";
+    const busyKey = stageBusyKey(stageId, version);
+    if (state.stageBusy.has(busyKey)) return;
     const activePr = (state.githubPrs || []).find((p) => p.version === version) || null;
     const sel = roleKey ? resolveRoleSelection(activePr, roleKey) : { provider: "", model: "", thinking: "" };
     const actionVerb =
       action === "stop" ? "Stopping" : action === "reset" ? "Resetting" : action === "resume" ? "Resuming" : "Starting";
 
+    state.stageBusy.add(busyKey);
     state.prFeedback = `${actionVerb} ${stageId}${action !== "stop" && action !== "reset" && sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : ""}...`;
     state.prFeedbackType = "";
     renderPrLaunchBar();
+    if (state.data) {
+      renderDelegationView(state.data);
+      renderDAG(state.data);
+      renderInspector(state.data);
+    }
 
     try {
       const res = await fetch("/api/stage/action", {
@@ -1200,7 +1217,14 @@
     } catch (err) {
       state.prFeedback = `Error on ${stageId} ${action}: ${err.message}`;
       state.prFeedbackType = "err";
-      renderPrLaunchBar();
+    } finally {
+      state.stageBusy.delete(busyKey);
+      renderPrLaunchBar(true);
+      if (state.data && !isUserEditingSelect()) {
+        renderDelegationView(state.data);
+        renderDAG(state.data);
+        renderInspector(state.data);
+      }
     }
   }
 
@@ -1323,6 +1347,11 @@
       state.prFeedback = `Auto-start toggle failed: ${err}`;
       state.prFeedbackType = "err";
       renderPrLaunchBar(true);
+      if (state.data) {
+        renderDelegationView(state.data);
+        renderDAG(state.data);
+        renderInspector(state.data);
+      }
     }
   }
 
@@ -1348,12 +1377,13 @@
     const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
     if (!hasRunner) return "";
     const isRunning = n.status === "running";
+    const isBusy = state.stageBusy.has(stageBusyKey(n.id));
     return `
       <div class="${extraClass}">
-        <button class="btn-stage btn-stage-start" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="start" ${isRunning ? "disabled" : ""} title="Start fresh with the selected model">Start</button>
-        <button class="btn-stage btn-stage-stop" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="stop" ${!isRunning ? "disabled" : ""} title="Stop running stage (preserves worktree so you can switch models & Resume)">Stop</button>
-        <button class="btn-stage btn-stage-resume" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="resume" ${isRunning ? "disabled" : ""} title="Resume stage from existing worktree using the selected model">Resume</button>
-        <button class="btn-stage btn-stage-reset" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="reset" title="Reset stage back to before it ever ran (stops if active, clears logs/state/overrides & removes its isolated worktree)">Reset</button>
+        <button class="btn-stage btn-stage-start" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="start" ${isRunning || isBusy ? "disabled" : ""} title="Start fresh with the selected model">Start</button>
+        <button class="btn-stage btn-stage-stop" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="stop" ${!isRunning || isBusy ? "disabled" : ""} title="Stop running stage (preserves worktree so you can switch models & Resume)">Stop</button>
+        <button class="btn-stage btn-stage-resume" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="resume" ${isRunning || isBusy ? "disabled" : ""} title="Resume stage from existing worktree using the selected model">Resume</button>
+        <button class="btn-stage btn-stage-reset" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="reset" ${isBusy ? "disabled" : ""} title="Reset stage back to before it ever ran (stops if active, clears logs/state/overrides & removes its isolated worktree)">Reset</button>
       </div>
     `;
   }
@@ -1481,7 +1511,7 @@
 
   async function startPipelineForPr(pr) {
     state.pipelineBusy = true;
-    state.prFeedback = `Starting Software Architect -> Orchestrator pipeline for ${pr.version}...`;
+    state.prFeedback = `Starting Product Manager -> Software Architect -> Orchestrator pipeline for ${pr.version}...`;
     state.prFeedbackType = "";
     renderPrLaunchBar();
 
@@ -1515,11 +1545,20 @@
         state.prFeedbackType = "err";
       } else {
         state.version = pr.version;
-        state.selectedId = "SOFTWARE-ARCHITECT";
-        state.prFeedback = `Pipeline launched (PID ${data.pid}) — starting Software Architect for ${pr.version}.`;
+        state.prFeedback = `Pipeline launched (PID ${data.pid}) for ${pr.version}.`;
         state.prFeedbackType = "ok";
         await fetchGithubPrs(false);
         await fetchState();
+        const pmNode = ((state.data && state.data.nodes) || []).find((n) => n.id === "PRODUCT-MANAGER");
+        const targetStage = pmNode && pmNode.status !== "completed" && pmNode.status !== "merged"
+          ? "PRODUCT-MANAGER"
+          : "SOFTWARE-ARCHITECT";
+        if (state.data && (state.data.nodes || []).some((n) => n.id === targetStage)) {
+          state.selectedId = targetStage;
+          renderDelegationView(state.data);
+          renderDAG(state.data);
+          renderInspector(state.data);
+        }
       }
     } catch (err) {
       state.prFeedback = `Error starting pipeline: ${err.message}`;
@@ -1567,12 +1606,17 @@
     }
   }
 
-  async function fetchState() {
+  async function fetchState({ background = false } = {}) {
+    if (background && state.stateFetchInFlight) return;
+    const seq = ++state.stateFetchSeq;
+    state.stateFetchInFlight = true;
     const url = `/api/state${buildQuery({ project: state.projectId, version: state.version })}`;
     try {
       const res = await fetch(url, { cache: "no-store" });
+      if (seq !== state.stateFetchSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (seq !== state.stateFetchSeq) return;
       state.data = data;
       state.projectId = data.project.id;
       state.version = data.project.version;
@@ -1592,7 +1636,12 @@
         }
       }
     } catch (err) {
+      if (seq !== state.stateFetchSeq) return;
       els.projectSubtitle.textContent = `Error connecting: ${err.message}`;
+    } finally {
+      if (seq === state.stateFetchSeq) {
+        state.stateFetchInFlight = false;
+      }
     }
   }
 
@@ -2072,9 +2121,23 @@
 
     if (d.automation) {
       const ev = d.automation.last_event;
-      if (ev && ev.started && !state.prFeedback) {
-        state.prFeedback = `Auto-started PR #${ev.pr_number} (${ev.version}, PID ${ev.pid || "?"}) at ${ev.time_utc}`;
-        state.prFeedbackType = "ok";
+      if (ev && (!ev.project || ev.project === d.project.id)) {
+        const evKey = `${ev.time_utc || ""}:${ev.project || ""}:${ev.version || ""}:${ev.stage || ev.pr_number || ""}:${ev.pid || ""}:${ev.started ? 1 : 0}`;
+        if (evKey !== state.lastAutoEventKey) {
+          state.lastAutoEventKey = evKey;
+          const targetLabel = ev.stage
+            ? ev.stage
+            : ev.pr_number != null
+              ? `PR #${ev.pr_number}`
+              : ev.version || "pipeline";
+          if (ev.started) {
+            state.prFeedback = `Auto-started ${targetLabel} (${ev.version}, PID ${ev.pid || "?"}) at ${ev.time_utc}`;
+            state.prFeedbackType = "ok";
+          } else if (ev.error) {
+            state.prFeedback = `Auto-start failed for ${targetLabel} (${ev.version}): ${ev.error}`;
+            state.prFeedbackType = "err";
+          }
+        }
       }
     }
 
@@ -3684,7 +3747,7 @@
   });
   setInterval(() => {
     updateClock();
-    if (state.autoRefresh) fetchState();
+    if (state.autoRefresh) fetchState({ background: true });
   }, 3000);
   setInterval(() => {
     if (state.autoRefresh) fetchGithubPrs(false);

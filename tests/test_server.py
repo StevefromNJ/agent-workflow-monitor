@@ -2080,6 +2080,584 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 else:
                     server.os.environ["WORKFLOW_AUTO_START_FILE"] = prev_env
 
+    def test_e2e_full_execution_pipeline_lifecycle_over_http(self) -> None:
+        """Full E2E test over real HTTP + real git repo + subprocess pipeline runner from PM -> Release Gate."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "e2e-proj"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.10.0"
+            active_dir = orch / "active"
+            ver.mkdir(parents=True)
+            active_dir.mkdir(parents=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "quality-gates").mkdir(parents=True)
+            (repo / "quality-gates" / "run_gates.py").write_text("# gates\n", encoding="utf-8")
+            (repo / "agents").mkdir(parents=True)
+            for ag in ("designer.md", "art-reviewer.md", "code-reviewer.md"):
+                (repo / "agents" / ag).write_text(f"# {ag}\n", encoding="utf-8")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v0.10.0.md").write_text("# Product Spec v0.10.0\n", encoding="utf-8")
+            (repo / "docs" / "specs" / "v0.10.0-technical-spec.md").write_text(
+                "\n".join(
+                    [
+                        "# v0.10.0 Technical Spec",
+                        "",
+                        "## Implementation Tickets",
+                        "| ID | Title | Owner | Scope | Depends On | ACs | Checks |",
+                        "|---|---|---|---|---|---|---|",
+                        "| ARCH-001 | Core Engine | Implementer | Build core | None | AC-01 | T-CORE-01 |",
+                        "| ARCH-002A | Followup Polish | Technical Artist | Polish shaders | ARCH-001 | AC-02 | LINT-ART-01 |",
+                        "",
+                        "### Execution Plan",
+                        "| Group | Tickets | Parallel | Notes |",
+                        "|---|---|---|---|",
+                        "| 1 | ARCH-001 | No | Base |",
+                        "| 2 | ARCH-002A | No | Dependent suffixed ticket |",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Initialize a real Git repo with main, v0.10.0-impl, and a merged ticket branch v0.10.0-impl-ARCH-001
+            def git(*args: str) -> str:
+                res = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=True,
+                )
+                return res.stdout.strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.email", "e2e@example.com")
+            git("config", "user.name", "E2E Runner")
+            git("add", ".")
+            git("commit", "-q", "-m", "initial commit")
+            base_sha = git("rev-parse", "HEAD")
+            git("checkout", "-q", "-b", "v0.10.0-impl")
+            # Simulate ARCH-001 branch with a real commit that gets merged back into v0.10.0-impl
+            git("checkout", "-q", "-b", "v0.10.0-impl-ARCH-001")
+            (repo / "arch001.txt").write_text("implemented\n", encoding="utf-8")
+            git("add", "arch001.txt")
+            git("commit", "-q", "-m", "ARCH-001: core implementation")
+            git("checkout", "-q", "v0.10.0-impl")
+            git("merge", "-q", "--no-ff", "v0.10.0-impl-ARCH-001", "-m", "Merge ARCH-001")
+
+            # Realistic stub pipeline.py that simulates long-running STAGE1-GATES (no active/*.json!) & quick stages
+            invocations_file = root / "invocations.jsonl"
+            stage1_hold_flag = root / "hold-stage1.flag"
+            pipeline_py = repo / "tools" / "orchestrator" / "pipeline.py"
+            pipeline_py.write_text(
+                "import json, os, sys, time\n"
+                "from pathlib import Path\n"
+                f"INV = Path({str(invocations_file)!r})\n"
+                f"HOLD = Path({str(stage1_hold_flag)!r})\n"
+                "argv = sys.argv[1:]\n"
+                "cmd = argv[0] if argv else ''\n"
+                "def opt(name, default=''):\n"
+                "    return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else default\n"
+                "repo = Path(opt('--repo-root', os.getcwd()))\n"
+                "ver = opt('--version', 'v0.10.0')\n"
+                "stage = opt('--stage', '')\n"
+                "ver_dir = repo / 'Saved' / 'Logs' / 'orchestrator' / ver\n"
+                "ver_dir.mkdir(parents=True, exist_ok=True)\n"
+                "with INV.open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'cmd': cmd, 'stage': stage, 'ver': ver, 'argv': argv}) + '\\n')\n"
+                "if cmd == 'stage-stop':\n"
+                "    print(json.dumps({'stopped': True, 'stage': stage, 'version': ver}))\n"
+                "    sys.exit(0)\n"
+                "if cmd == 'stage-reset':\n"
+                "    print(json.dumps({'reset': True, 'stage': stage, 'version': ver}))\n"
+                "    sys.exit(0)\n"
+                "if cmd == 'stop':\n"
+                "    print(json.dumps({'stopped': True, 'version': ver}))\n"
+                "    sys.exit(0)\n"
+                "if cmd == 'stage-start' and stage == 'STAGE1-GATES':\n"
+                "    # Real pipeline.py writes STAGE1-GATES log WITHOUT creating active/STAGE1-GATES.json\n"
+                "    lp = ver_dir / f'STAGE1-GATES-{int(time.time())}.log'\n"
+                "    lp.write_text('=== ORCHESTRATOR CHILD DISPATCH ===\\nTicket ID: STAGE1-GATES\\n===================================\\nRunning gates...\\n', encoding='utf-8')\n"
+                "    while HOLD.exists():\n"
+                "        time.sleep(0.05)\n"
+                "    with lp.open('a', encoding='utf-8') as fh:\n"
+                "        fh.write('## Gate: Code Quality\\n**Decision:** **PASS**\\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:00:00Z ===\\n')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+
+            # Record ARCH-001 (merged) + ARCH-002A (completed) clean exit logs
+            (ver / "ARCH-001-20261213-140000.log").write_text(
+                f"=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                f"Ticket ID: ARCH-001\n"
+                f"Run ID: arch001-run1\n"
+                f"Branch: v0.10.0-impl-ARCH-001\n"
+                f"Base SHA: {base_sha}\n"
+                f"===================================\n"
+                f"=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T14:05:00Z ===\n",
+                encoding="utf-8",
+            )
+            (ver / "ARCH-002A-20261213-141000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID: ARCH-002A\n"
+                "Run ID: arch002a-run1\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T14:15:00Z ===\n",
+                encoding="utf-8",
+            )
+
+            auto_file = root / "auto-start.json"
+            cfg = server.MonitorConfig([repo], [])
+            prev_cfg = server.WorkflowHandler.config
+            prev_auto_env = server.os.environ.get("WORKFLOW_AUTO_START_FILE")
+            server.os.environ["WORKFLOW_AUTO_START_FILE"] = str(auto_file)
+            server.WorkflowHandler.config = cfg
+            httpd = server.MonitorHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+
+            def get_json(path: str) -> tuple[int, dict[str, object]]:
+                try:
+                    with urllib.request.urlopen(f"{base}{path}", timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            def post_json(path: str, payload: dict[str, object]) -> tuple[int, dict[str, object]]:
+                req = urllib.request.Request(
+                    f"{base}{path}",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            try:
+                for sid in server.PRIMARY_AUTO_START_STAGES:
+                    server.set_stage_auto_start(cfg, sid, False)
+                with server._CACHE_LOCK:
+                    server._CACHE.clear()
+
+                # 1. Verify merged ticket detection (ARCH-001 ahead_count=1 vs base_sha STILL reports merged!)
+                #    and suffixed ticket ID parsing (ARCH-002A depends_on ARCH-001 -> Group 2)
+                code, st = get_json("/api/state?project=e2e-proj&version=v0.10.0")
+                self.assertEqual(code, 200)
+                by_id = {n["id"]: n for n in st["nodes"]}
+                self.assertEqual(by_id["ARCH-001"]["status"], "merged")
+                self.assertEqual(by_id["ARCH-002A"]["status"], "completed")
+                self.assertEqual(by_id["ARCH-002A"]["depends_on"], ["ARCH-001"])
+                self.assertEqual(by_id["STAGE1-GATES"]["status"], "ready")
+                self.assertEqual(by_id["REVIEW-DESIGN"]["status"], "ready")
+                self.assertEqual(by_id["REVIEW-ART"]["status"], "ready")
+                self.assertEqual(by_id["CODE-REVIEW"]["status"], "blocked")
+                self.assertEqual(by_id["RELEASE-LOCK"]["status"], "blocked")
+
+                # 2. Start long-running STAGE1-GATES (which writes log without active/*.json):
+                #    must report status="running" (NOT "failed"!) and reject duplicate launch with 409!
+                stage1_hold_flag.write_text("hold\n", encoding="utf-8")
+                code, s1_start = post_json(
+                    "/api/stage/action",
+                    {"project": "e2e-proj", "version": "v0.10.0", "stage_id": "STAGE1-GATES", "action": "start", "role": "orchestrator"},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(s1_start["ok"])
+                # Wait briefly for STAGE1-GATES stub to write its partial log without exit footer
+                deadline = time.time() + 3.0
+                while time.time() < deadline and not list(ver.glob("STAGE1-GATES-*.log")):
+                    time.sleep(0.05)
+
+                with server._CACHE_LOCK:
+                    server._CACHE.clear()
+                code, st_live = get_json("/api/state?project=e2e-proj&version=v0.10.0")
+                self.assertEqual(code, 200)
+                by_id_live = {n["id"]: n for n in st_live["nodes"]}
+                self.assertEqual(by_id_live["STAGE1-GATES"]["status"], "running")
+
+                # Duplicate start while STAGE1-GATES is live must return 409 Conflict
+                dup_code, dup_resp = post_json(
+                    "/api/stage/action",
+                    {"project": "e2e-proj", "version": "v0.10.0", "stage_id": "STAGE1-GATES", "action": "start", "role": "orchestrator"},
+                )
+                self.assertEqual(dup_code, 409)
+                self.assertTrue(dup_resp.get("already_running"))
+
+                # Stop STAGE1-GATES cleanly -> terminates server-tracked process group
+                stop_code, stop_resp = post_json(
+                    "/api/stage/action",
+                    {"project": "e2e-proj", "version": "v0.10.0", "stage_id": "STAGE1-GATES", "action": "stop"},
+                )
+                self.assertEqual(stop_code, 200)
+                self.assertTrue(stop_resp.get("stopped"))
+                stage1_hold_flag.unlink(missing_ok=True)
+                # Wait for stopped process to exit
+                deadline = time.time() + 3.0
+                while time.time() < deadline and server._find_live_stage_pid(orch, "v0.10.0", "STAGE1-GATES", project_dir=repo) is not None:
+                    time.sleep(0.05)
+                self.assertIsNone(server._find_live_stage_pid(orch, "v0.10.0", "STAGE1-GATES", project_dir=repo))
+
+                # 3. Complete Stage 1 (STAGE1-GATES + DESIGN-REVIEW + ART-REVIEW), enable CODE-REVIEW Auto-start,
+                #    verify handoff fires AND subsequent GET /api/state returns valid JSON with full projects list!
+                (ver / "QUALITY-GATES-v0.10.0-20261213-150100.log").write_text(
+                    "Ticket ID: QUALITY-GATES-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:01:30Z ===\n",
+                    encoding="utf-8",
+                )
+                (ver / "DESIGN-REVIEW-v0.10.0-20261213-150100.log").write_text(
+                    "Ticket ID: DESIGN-REVIEW-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:01:30Z ===\n",
+                    encoding="utf-8",
+                )
+                (ver / "ART-REVIEW-v0.10.0-20261213-150100.log").write_text(
+                    "Ticket ID: ART-REVIEW-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:01:30Z ===\n",
+                    encoding="utf-8",
+                )
+                with server._CACHE_LOCK:
+                    server._CACHE.clear()
+
+                auto_code, auto_resp = post_json("/api/automation", {"stage": "CODE-REVIEW", "enabled": True})
+                self.assertEqual(auto_code, 200)
+                self.assertTrue(auto_resp["stages"]["CODE-REVIEW"])
+                self.assertEqual(auto_resp["last_event"]["stage"], "CODE-REVIEW")
+                self.assertTrue(auto_resp["last_event"]["started"])
+
+                # CRITICAL regression check: GET /api/state immediately after handoff MUST NOT crash or lose projects!
+                code, st_after_handoff = get_json("/api/state?project=e2e-proj")
+                self.assertEqual(code, 200)
+                self.assertEqual(st_after_handoff["project"]["id"], "e2e-proj")
+                self.assertIsInstance(st_after_handoff["projects"], list)
+                self.assertGreaterEqual(len(st_after_handoff["projects"]), 1)
+
+                # 4. Complete CODE-REVIEW & create RELEASE-LOCK-v0.10.0 log + git tag -> maps to RELEASE-LOCK (no remediation node!)
+                (ver / "CODE-REVIEW-v0.10.0-20261213-150500.log").write_text(
+                    "Ticket ID: CODE-REVIEW-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:06:00Z ===\n",
+                    encoding="utf-8",
+                )
+                (ver / "RELEASE-LOCK-v0.10.0-20261213-151000.log").write_text(
+                    "Ticket ID: RELEASE-LOCK-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:11:00Z ===\n",
+                    encoding="utf-8",
+                )
+                git("tag", "v0.10.0")
+                with server._CACHE_LOCK:
+                    server._CACHE.clear()
+                code, st_final = get_json("/api/state?project=e2e-proj&version=v0.10.0")
+                self.assertEqual(code, 200)
+                final_ids = [n["id"] for n in st_final["nodes"]]
+                self.assertNotIn("RELEASE-LOCK-v0.10.0", final_ids)
+                by_id_final = {n["id"]: n for n in st_final["nodes"]}
+                self.assertEqual(by_id_final["CODE-REVIEW"]["status"], "completed")
+                self.assertEqual(by_id_final["RELEASE-LOCK"]["status"], "completed")
+                self.assertEqual(len(by_id_final["RELEASE-LOCK"]["runs"]), 1)
+                self.assertEqual(by_id_final["RELEASE-LOCK"]["stage_details"]["metrics"][0]["value"], "v0.10.0")
+
+                # 5. HTTP input validation returns 400 cleanly instead of 500
+                bad_tail_code, _ = get_json("/api/log?project=e2e-proj&file=v0.10.0/ARCH-001-20261213-140000.log&tail=notanint")
+                self.assertEqual(bad_tail_code, 400)
+                bad_pr_code, _ = post_json(
+                    "/api/stage/action",
+                    {"project": "e2e-proj", "version": "v0.10.0", "stage_id": "ARCH-001", "action": "start", "pr_number": "abc"},
+                )
+                self.assertEqual(bad_pr_code, 400)
+
+                for sid in server.PRIMARY_AUTO_START_STAGES:
+                    server.set_stage_auto_start(cfg, sid, False)
+            finally:
+                stage1_hold_flag.unlink(missing_ok=True)
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+                if prev_auto_env is None:
+                    server.os.environ.pop("WORKFLOW_AUTO_START_FILE", None)
+                else:
+                    server.os.environ["WORKFLOW_AUTO_START_FILE"] = prev_auto_env
+
+    def test_e2e_post_exec_duplicate_guard_stop_reset_and_version_isolation(self) -> None:
+        """Verify multi-version isolation, mapped review stop/reset cleanup, re-run handoffs, and override filtering."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "iso-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver1 = orch / "v0.1.0"
+            ver2 = orch / "v0.2.0"
+            active_dir = orch / "active"
+            ver1.mkdir(parents=True)
+            ver2.mkdir(parents=True)
+            active_dir.mkdir(parents=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text(
+                'import json; print(json.dumps({"stopped": True, "reset": True}))\n',
+                encoding="utf-8",
+            )
+            (repo / "quality-gates").mkdir(parents=True)
+            (repo / "quality-gates" / "run_gates.py").write_text("# gates\n", encoding="utf-8")
+            (repo / "agents").mkdir(parents=True)
+            (repo / "agents" / "designer.md").write_text("# designer\n", encoding="utf-8")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            spec_body = (
+                "## Implementation Tickets\n"
+                "| ID | Title | Owner | Scope | Depends On |\n"
+                "|---|---|---|---|---|\n"
+                "| ARCH-001 | Core | Implementer | Base | None |\n"
+            )
+            (repo / "docs" / "specs" / "v0.1.0-technical-spec.md").write_text(spec_body, encoding="utf-8")
+            (repo / "docs" / "specs" / "v0.2.0-technical-spec.md").write_text(spec_body, encoding="utf-8")
+
+            subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "iso@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Iso"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            # Create a real worktree & branch matching pipeline.py's REVIEW-DESIGN naming: twom-DESIGN-REVIEW-v0.2.0
+            rev_wt = root / "twom-DESIGN-REVIEW-v0.2.0"
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "v0.2.0-impl-DESIGN-REVIEW-v0.2.0", str(rev_wt)],
+                check=True,
+            )
+
+            # 1. Version isolation & dead-PID filtering in active/*.json
+            (active_dir / "ARCH-001.json").write_text(
+                json.dumps({"ticket_id": "ARCH-001", "branch": "v0.1.0-impl-ARCH-001", "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+            (active_dir / "DESIGN-REVIEW-v0.2.0.json").write_text(
+                json.dumps({"ticket_id": "DESIGN-REVIEW-v0.2.0", "branch": "v0.2.0-impl-DESIGN-REVIEW-v0.2.0", "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+            (active_dir / "STALE-DEAD.json").write_text(
+                json.dumps({"ticket_id": "STALE-DEAD", "branch": "v0.2.0-impl-STALE-DEAD", "pid": 999997}),
+                encoding="utf-8",
+            )
+
+            projects = server.discover_projects([repo], [])
+            with server._CACHE_LOCK:
+                server._CACHE.clear()
+            st_v2 = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.2.0")
+            by_v2 = {n["id"]: n for n in st_v2["nodes"]}
+            # ARCH-001 is live on v0.1.0, so it must NOT show as running on v0.2.0
+            self.assertEqual(by_v2["ARCH-001"]["status"], "ready")
+            # Mapped REVIEW-DESIGN active marker MUST show REVIEW-DESIGN running on v0.2.0
+            self.assertEqual(by_v2["REVIEW-DESIGN"]["status"], "running")
+            # Dead-PID stale active marker must NOT spawn a running node
+            self.assertNotIn("STALE-DEAD", by_v2)
+
+            # 2. Duplicate start on REVIEW-DESIGN must be rejected with 409 because DESIGN-REVIEW-v0.2.0.json is live!
+            dup_code, dup_resp = server.run_stage_action(repo, orch, "v0.2.0", "REVIEW-DESIGN", "start", role="designer")
+            self.assertEqual(dup_code, 409)
+            self.assertEqual(dup_resp["pid"], os.getpid())
+
+            # 3. stop_pipeline_run("v0.2.0") must terminate ONLY v0.2.0 workers and preserve v0.1.0's active worker!
+            with mock.patch.object(server, "_terminate_pgid_or_pid", return_value=True):
+                stop_code, stop_resp = server.stop_pipeline_run(repo, "v0.2.0", orch_dir=orch)
+            self.assertEqual(stop_code, 200)
+            self.assertTrue((active_dir / "ARCH-001.json").is_file(), "v0.1.0 worker must not be touched when stopping v0.2.0")
+            self.assertFalse((active_dir / "DESIGN-REVIEW-v0.2.0.json").exists(), "v0.2.0 worker must be cleaned up")
+
+            # 4. stage-reset on REVIEW-DESIGN must remove mapped worktree twom-DESIGN-REVIEW-v0.2.0 & its branch!
+            res_code, res_resp = server.run_stage_action(repo, orch, "v0.2.0", "REVIEW-DESIGN", "reset", role="designer")
+            self.assertEqual(res_code, 200)
+            self.assertTrue(res_resp["reset"])
+            self.assertFalse(rev_wt.exists(), "Mapped review worktree twom-DESIGN-REVIEW-v0.2.0 should be removed on reset")
+            br_out = subprocess.run(
+                ["git", "-C", str(repo), "branch", "--list", "v0.2.0-impl-DESIGN-REVIEW-v0.2.0"],
+                stdout=subprocess.PIPE,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(br_out, "")
+
+            # 5. Upstream ticket reset + re-run (new run_id) must re-trigger downstream STAGE1-GATES Auto-start!
+            (active_dir / "ARCH-001.json").unlink(missing_ok=True)
+            (ver2 / "ARCH-001-20261213-160000.log").write_text(
+                "Ticket ID: ARCH-001\nRun ID: run-first\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T16:01:00Z ===\n",
+                encoding="utf-8",
+            )
+            auto_file = root / "auto-start-iso.json"
+            cfg = server.MonitorConfig([repo], [])
+            prev_env = server.os.environ.get("WORKFLOW_AUTO_START_FILE")
+            server.os.environ["WORKFLOW_AUTO_START_FILE"] = str(auto_file)
+            launched_stages: list[tuple[str, str]] = []
+
+            def fake_launch(**kwargs: object) -> tuple[int, dict[str, object]]:
+                launched_stages.append((str(kwargs.get("version")), str(kwargs.get("stage_id"))))
+                return 200, {"ok": True, "pid": 8282}
+
+            try:
+                for sid in server.PRIMARY_AUTO_START_STAGES:
+                    server.set_stage_auto_start(cfg, sid, False)
+                with server._CACHE_LOCK:
+                    server._CACHE.clear()
+                with mock.patch.object(server, "run_stage_action", side_effect=fake_launch):
+                    server.set_stage_auto_start(cfg, "STAGE1-GATES", True)
+                self.assertEqual(launched_stages, [("v0.2.0", "STAGE1-GATES")])
+
+                # Now reset ARCH-001 and re-run it with a new Run ID -> STAGE1-GATES must auto-start again!
+                (ver2 / "ARCH-001-20261213-160000.log").unlink()
+                (ver2 / "ARCH-001-20261213-161000.log").write_text(
+                    "Ticket ID: ARCH-001\nRun ID: run-second\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T16:11:00Z ===\n",
+                    encoding="utf-8",
+                )
+                with server._CACHE_LOCK:
+                    server._CACHE.clear()
+                with mock.patch.object(server, "run_stage_action", side_effect=fake_launch):
+                    server.check_and_auto_start_handoffs(cfg)
+                self.assertEqual(launched_stages, [("v0.2.0", "STAGE1-GATES"), ("v0.2.0", "STAGE1-GATES")])
+
+                # 6. GitHub-backed repo guard: closed/stale local ver1 (v0.1.0) must NEVER trigger using open v0.2.0!
+                launched_stages.clear()
+                fake_gh = {
+                    "checked_utc": "2026-12-13T16:20:00Z",
+                    "repo": "owner/iso-repo",
+                    "prs": [],
+                    "github_versions": ["v0.2.0"],
+                    "version_meta": {"v0.2.0": {"state": "OPEN", "pr_number": 9, "branch": "v0.2.0-impl", "url": ""}},
+                    "error": "",
+                }
+                with (
+                    mock.patch.object(server, "_parse_github_slug", return_value="owner/iso-repo"),
+                    mock.patch.object(server, "fetch_github_spec_prs", return_value=fake_gh),
+                    mock.patch.object(server, "run_stage_action", side_effect=fake_launch),
+                ):
+                    with server._CACHE_LOCK:
+                        server._CACHE.clear()
+                    server.check_and_auto_start_handoffs(cfg)
+                self.assertTrue(
+                    all(v == "v0.2.0" for v, _ in launched_stages),
+                    f"Closed local version v0.1.0 must never launch handoffs on GitHub-backed repo: {launched_stages}",
+                )
+
+                # 7. start_pipeline_run strips source="default" entries from run-overrides.json
+                (ver2 / "run-overrides.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "v0.2.0",
+                            "roles": {
+                                "orchestrator": {"provider": "openai-codex", "model": "stale-default", "thinking": "low"},
+                                "implementer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "xhigh"},
+                            },
+                            "sources": {"orchestrator": "default", "implementer": "custom"},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                code_sp, _ = server.start_pipeline_run(repo, orch, "v0.2.0", "v0.2.0-spec", 9, "", {})
+                self.assertEqual(code_sp, 200)
+                ui_ov = json.loads((ver2 / "ui-overrides.json").read_text(encoding="utf-8"))
+                self.assertNotIn("orchestrator", ui_ov["roles"])
+                self.assertIn("implementer", ui_ov["roles"])
+
+                for sid in server.PRIMARY_AUTO_START_STAGES:
+                    server.set_stage_auto_start(cfg, sid, False)
+            finally:
+                if prev_env is None:
+                    server.os.environ.pop("WORKFLOW_AUTO_START_FILE", None)
+                else:
+                    server.os.environ["WORKFLOW_AUTO_START_FILE"] = prev_env
+
+    def test_e2e_review_regressions_token_matching_prerelease_and_stop_fallback(self) -> None:
+        """Verify exact ps token matching, pre-release versions, cross-version reset safety, and stage-stop fallback."""
+        # 1. Pre-release version extraction must preserve -rc1 and ignore leaf filenames
+        self.assertEqual(server._extract_version_from_text("v0.2.0-rc1"), "v0.2.0-rc1")
+        self.assertEqual(server._extract_version_from_text("v0.2.0-rc1-spec"), "v0.2.0-rc1")
+        self.assertEqual(server._extract_version_from_text("v0.2.0-rc1-impl-ARCH-001"), "v0.2.0-rc1")
+        self.assertEqual(server._extract_version_from_text("v0.2.0-impl-DESIGN-REVIEW-v0.2.0"), "v0.2.0")
+        self.assertEqual(server._extract_version_from_text("/repo/Saved/Logs/orchestrator/v0.2.0-rc1/ARCH-001.log"), "v0.2.0-rc1")
+        self.assertEqual(server._extract_version_from_text("/orch/v0.2.0-ARCH-001.log"), "v0.2.0")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "tok-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver1 = orch / "v0.1.0"
+            ver2 = orch / "v0.2.0"
+            active_dir = orch / "active"
+            ver1.mkdir(parents=True)
+            ver2.mkdir(parents=True)
+            active_dir.mkdir(parents=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            # Stub pipeline.py where stage-stop exits 1 (simulating old branch / error)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text(
+                "import sys\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'stage-stop':\n"
+                "    sys.stderr.write('unsupported subcommand\\n')\n"
+                "    sys.exit(1)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            (repo / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            # 2. Exact token matching in _find_live_ps_stage_pid:
+            #    ARCH-1 must NOT match ARCH-10; stage-stop must NOT match stage-start; completed PM must NOT match run
+            fake_procs = [
+                {
+                    "pid": os.getpid(),
+                    "_full_cmd": f"python3 {repo}/tools/orchestrator/pipeline.py stage-start --repo-root {repo} --version v0.2.0 --stage ARCH-10 --mode start",
+                },
+                {
+                    "pid": os.getpid(),
+                    "_full_cmd": f"python3 {repo}/tools/orchestrator/pipeline.py stage-stop --repo-root {repo} --version v0.2.0 --stage ARCH-2",
+                },
+                {
+                    "pid": os.getpid(),
+                    "_full_cmd": f"python3 {repo}/tools/orchestrator/pipeline.py run --repo-root {repo} --version v0.2.0 --branch v0.2.0-spec",
+                },
+            ]
+            self.assertIsNone(server._find_live_ps_stage_pid(repo, "v0.2.0", "ARCH-1", live_procs=fake_procs))
+            self.assertEqual(server._find_live_ps_stage_pid(repo, "v0.2.0", "ARCH-10", live_procs=fake_procs), os.getpid())
+            self.assertIsNone(server._find_live_ps_stage_pid(repo, "v0.2.0", "ARCH-2", live_procs=fake_procs))
+            self.assertIsNone(
+                server._find_live_ps_stage_pid(
+                    repo,
+                    "v0.2.0",
+                    "PRODUCT-MANAGER",
+                    live_procs=fake_procs,
+                    pipeline_state={"stages": {"PRODUCT-MANAGER": {"status": "completed"}}},
+                )
+            )
+            self.assertEqual(
+                server._find_live_ps_stage_pid(
+                    repo,
+                    "v0.2.0",
+                    "PRODUCT-MANAGER",
+                    live_procs=fake_procs,
+                    pipeline_state={"stages": {"PRODUCT-MANAGER": {"status": "pending"}}},
+                ),
+                os.getpid(),
+            )
+
+            # 3. Resetting ARCH-001 on v0.2.0 MUST NOT delete v0.1.0's active/ARCH-001.json OR twom-ARCH-001 on v0.1.0!
+            wt_v1 = root / "twom-ARCH-001"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "v0.1.0-impl-ARCH-001", str(wt_v1)], check=True)
+            (active_dir / "ARCH-001.json").write_text(
+                json.dumps({"ticket_id": "ARCH-001", "branch": "v0.1.0-impl-ARCH-001", "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+            res_code, _ = server.run_stage_action(repo, orch, "v0.2.0", "ARCH-001", "reset")
+            self.assertEqual(res_code, 200)
+            self.assertTrue((active_dir / "ARCH-001.json").is_file(), "Reset on v0.2.0 must not delete v0.1.0 active marker")
+            self.assertTrue(wt_v1.is_dir(), "Reset on v0.2.0 must not remove v0.1.0 worktree twom-ARCH-001")
+
+            # 4. stage-stop safety net MUST still clean active workers and return 200 even when pipeline.py stage-stop exits 1
+            (active_dir / "DESIGN-REVIEW-v0.2.0.json").write_text(
+                json.dumps({"ticket_id": "DESIGN-REVIEW-v0.2.0", "branch": "v0.2.0-impl-DESIGN-REVIEW-v0.2.0", "pid": 999992}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(server, "_terminate_pgid_or_pid", return_value=True):
+                st_code, st_resp = server.run_stage_action(repo, orch, "v0.2.0", "REVIEW-DESIGN", "stop")
+            self.assertEqual(st_code, 200)
+            self.assertTrue(st_resp.get("stopped"))
+            self.assertFalse((active_dir / "DESIGN-REVIEW-v0.2.0.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

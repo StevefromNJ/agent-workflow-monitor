@@ -337,7 +337,7 @@ function parseHtmlInto(html, root, doc) {
   }
 }
 
-function createMockRuntime(customStateOverrides = {}) {
+function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
   const doc = {
     activeElement: null,
     root: null,
@@ -608,6 +608,11 @@ function createMockRuntime(customStateOverrides = {}) {
     const method = (opts.method || "GET").toUpperCase();
     const body = opts.body ? JSON.parse(opts.body) : null;
     apiCalls.push({ method, url, body, headers: opts.headers || {} });
+
+    if (typeof fetchInterceptor === "function") {
+      const intercepted = await fetchInterceptor({ url, method, body, opts, baseState });
+      if (intercepted !== undefined) return intercepted;
+    }
 
     if (url.startsWith("/api/state")) {
       return { ok: true, status: 200, json: async () => baseState() };
@@ -1641,4 +1646,131 @@ test("Stage 1 Gates & Visual Review, Stage 2 Code Review, and Release Gate rende
       `Expected ${sid} Auto-start row to show armed state`
     );
   }
+});
+
+test("Execution pipeline frontend guards: stale fetchState ignored, stageBusy prevents double-click, Auto-start error recovers, handoff banner formats stage name", async () => {
+  let resolveSlowState = null;
+  let resolveSlowAction = null;
+  let failAutomation = false;
+
+  const customInterceptor = async ({ url, method, body, baseState }) => {
+    if (url.startsWith("/api/state") && url.includes("version=v0.1.0")) {
+      // Simulate slow response for v0.1.0 that resolves AFTER user switches to v0.2.0
+      return await new Promise((resolve) => {
+        resolveSlowState = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            json: async () => {
+              const st = baseState();
+              st.project = { ...st.project, version: "v0.1.0", versions: ["v0.2.0", "v0.1.0"] };
+              return st;
+            },
+          });
+      });
+    }
+    if (url.startsWith("/api/state") && url.includes("version=v0.2.0")) {
+      const st = baseState();
+      st.project = { ...st.project, version: "v0.2.0", versions: ["v0.2.0", "v0.1.0"] };
+      return { ok: true, status: 200, json: async () => st };
+    }
+    if (url === "/api/stage/action" && method === "POST" && body.stage_id === "ARCH-001") {
+      return await new Promise((resolve) => {
+        resolveSlowAction = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, action: body.action, stage: body.stage_id, pid: 7777 }),
+          });
+      });
+    }
+    if (url === "/api/automation" && method === "POST" && failAutomation) {
+      throw new Error("Simulated network failure");
+    }
+    return undefined;
+  };
+
+  const { doc, apiCalls, flush } = createMockRuntime(
+    {
+      automation: {
+        enabled: false,
+        stages: {
+          "PRODUCT-MANAGER": false,
+          "SOFTWARE-ARCHITECT": false,
+          ORCHESTRATOR: false,
+          "STAGE1-GATES": false,
+          "REVIEW-DESIGN": false,
+          "REVIEW-ART": false,
+          "CODE-REVIEW": true,
+          "RELEASE-LOCK": false,
+        },
+        last_event: {
+          time_utc: "2026-12-13T19:00:00Z",
+          project: "the-winds-of-murim",
+          pr_number: null,
+          version: "v0.2.0",
+          stage: "CODE-REVIEW",
+          started: true,
+          pid: 9191,
+          error: "",
+        },
+      },
+    },
+    customInterceptor
+  );
+  await flush();
+
+  // 1. Auto-start handoff feedback must show stage name (never "PR #null")
+  const prBar = doc.getElementById("pr-launch-bar");
+  assert.match(prBar.innerHTML, /Auto-started CODE-REVIEW \(v0\.2\.0, PID 9191\)/);
+  assert.doesNotMatch(prBar.innerHTML, /PR #null/);
+
+  // 2. Out-of-order stale fetchState for v0.1.0 must NOT overwrite newer v0.2.0 state
+  const verSel = doc.getElementById("version-select");
+  verSel.innerHTML = `<option value="v0.2.0">v0.2.0</option><option value="v0.1.0">v0.1.0</option>`;
+  verSel.value = "v0.1.0";
+  verSel.dispatchEvent({ type: "change" });
+  verSel.value = "v0.2.0";
+  verSel.dispatchEvent({ type: "change" });
+  await flush();
+  assert.ok(resolveSlowState, "Expected slow v0.1.0 state fetch to be pending");
+  resolveSlowState();
+  await flush();
+  assert.match(doc.getElementById("project-subtitle").textContent, /v0\.2\.0/);
+  assert.doesNotMatch(doc.getElementById("project-subtitle").textContent, /v0\.1\.0/);
+
+  // 3. Stage action busy guard disables buttons while in flight & suppresses duplicate clicks
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  const dag = doc.getElementById("dag-columns");
+  const startBtn = dag.querySelector('.btn-stage-start[data-stage-id="ARCH-001"]');
+  assert.ok(startBtn && !startBtn.disabled, "ARCH-001 Start should initially be enabled");
+  startBtn.click();
+  await flush();
+
+  const busyStartBtn = dag.querySelector('.btn-stage-start[data-stage-id="ARCH-001"]');
+  const busyResetBtn = dag.querySelector('.btn-stage-reset[data-stage-id="ARCH-001"]');
+  assert.ok(busyStartBtn.disabled, "ARCH-001 Start button must be disabled while action is in flight");
+  assert.ok(busyResetBtn.disabled, "ARCH-001 Reset button must be disabled while action is in flight");
+  // Attempting a second click while busy must NOT send another POST
+  busyStartBtn.click();
+  await flush();
+  const archCalls = apiCalls.filter((c) => c.url === "/api/stage/action" && c.body?.stage_id === "ARCH-001");
+  assert.equal(archCalls.length, 1, "Duplicate click while stageBusy must not issue a second POST");
+  resolveSlowAction();
+  await flush();
+  assert.ok(
+    !dag.querySelector('.btn-stage-reset[data-stage-id="ARCH-001"]').disabled,
+    "ARCH-001 buttons should re-enable after stage action settles"
+  );
+
+  // 4. Failed Auto-start toggle must re-enable and revert the checkbox cleanly
+  failAutomation = true;
+  const orchAutoInput = dag.querySelector('.stage-auto-start-input[data-stage-id="ORCHESTRATOR"]');
+  assert.ok(orchAutoInput && !orchAutoInput.checked);
+  orchAutoInput.checked = true;
+  orchAutoInput.dispatchEvent({ type: "change" });
+  await flush();
+  const recoveredInput = dag.querySelector('.stage-auto-start-input[data-stage-id="ORCHESTRATOR"]');
+  assert.ok(recoveredInput && !recoveredInput.disabled, "Auto-start checkbox must re-enable after network error");
+  assert.equal(recoveredInput.checked, false, "Auto-start checkbox must revert to server state after network error");
 });
