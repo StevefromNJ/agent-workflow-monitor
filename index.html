@@ -46,6 +46,10 @@
     </header>
 
     <!-- Orchestrator Hub Strip -->
+    <button id="btn-mobile-hub-toggle" class="mobile-hub-toggle" type="button">
+      <span>Watchdog &amp; Environment Summary</span>
+      <span id="mobile-hub-summary">Tap to expand ▾</span>
+    </button>
     <section class="hub-strip" id="hub-strip">
       <div class="hub-card">
         <div class="hub-label">Orchestrator &amp; Watchdog</div>
@@ -136,6 +140,26 @@
         <div class="tab-panel" id="tab-processes"></div>
       </div>
     </footer>
+
+    <!-- Mobile Bottom Navigation Bar (visible <= 768px) -->
+    <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation">
+      <button class="mobile-nav-btn active" data-view="pipeline" type="button">
+        <span class="mnav-ico">◈</span>
+        <span>Pipeline</span>
+      </button>
+      <button class="mobile-nav-btn" data-view="timeline" type="button">
+        <span class="mnav-ico">◷</span>
+        <span>Activity</span>
+      </button>
+      <button class="mobile-nav-btn" data-view="watchdog" type="button">
+        <span class="mnav-ico">◉</span>
+        <span>Watchdog</span>
+      </button>
+      <button class="mobile-nav-btn" data-view="processes" type="button">
+        <span class="mnav-ico">⚙</span>
+        <span>Procs</span>
+      </button>
+    </nav>
   </div>
 
   <script src="/app.js"></script>

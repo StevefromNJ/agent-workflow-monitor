@@ -43,6 +43,7 @@
   };
 
   const els = {
+    appShell: document.querySelector(".app-shell"),
     projectName: document.getElementById("project-name"),
     projectSubtitle: document.getElementById("project-subtitle"),
     watchdogDot: document.getElementById("watchdog-dot"),
@@ -57,6 +58,10 @@
     autoRefresh: document.getElementById("auto-refresh"),
     btnCheckPrs: document.getElementById("btn-check-prs"),
     btnRefresh: document.getElementById("btn-refresh"),
+    btnMobileHubToggle: document.getElementById("btn-mobile-hub-toggle"),
+    mobileHubSummary: document.getElementById("mobile-hub-summary"),
+    hubStrip: document.getElementById("hub-strip"),
+    mobileNav: document.getElementById("mobile-nav"),
     usageStrip: document.getElementById("usage-strip"),
     prLaunchBar: document.getElementById("pr-launch-bar"),
     hubWatchdog: document.getElementById("hub-watchdog"),
@@ -866,6 +871,10 @@
     } else {
       els.hubWatchdog.textContent = "IDLE / Offline";
     }
+    if (els.mobileHubSummary) {
+      const isOpen = els.hubStrip && els.hubStrip.classList.contains("mobile-open");
+      els.mobileHubSummary.textContent = `${wd.state || "IDLE"} · ${isOpen ? "Hide ▴" : "Details ▾"}`;
+    }
 
     // Hub strip: Active Agents
     const runningNodes = (d.nodes || []).filter((n) => n.status === "running");
@@ -1145,6 +1154,10 @@
   }
 
   function drawEdges(d) {
+    if (window.innerWidth <= 768) {
+      els.dagEdges.innerHTML = "";
+      return;
+    }
     const stageRect = els.dagStage.getBoundingClientRect();
     const svg = els.dagEdges;
     svg.setAttribute("width", String(els.dagStage.scrollWidth));
@@ -1736,11 +1749,40 @@
     });
   });
 
+  if (els.btnMobileHubToggle && els.hubStrip) {
+    els.btnMobileHubToggle.addEventListener("click", () => {
+      els.hubStrip.classList.toggle("mobile-open");
+      if (state.data && els.mobileHubSummary) {
+        const isOpen = els.hubStrip.classList.contains("mobile-open");
+        const wdSt = (state.data.watchdog && state.data.watchdog.state) || "IDLE";
+        els.mobileHubSummary.textContent = `${wdSt} · ${isOpen ? "Hide ▴" : "Details ▾"}`;
+      }
+    });
+  }
+
+  if (els.mobileNav && els.appShell) {
+    els.appShell.dataset.mobileView = "pipeline";
+    els.mobileNav.querySelectorAll(".mobile-nav-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const view = btn.dataset.view;
+        els.appShell.dataset.mobileView = view;
+        els.mobileNav.querySelectorAll(".mobile-nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        if (view !== "pipeline") {
+          document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === view));
+          document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${view}`));
+          els.tabsBody.classList.remove("collapsed");
+          els.inspector.classList.add("collapsed");
+        }
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      });
+    });
+  }
+
   window.addEventListener("resize", () => {
     if (state.data) drawEdges(state.data);
   });
 
-  if (window.innerWidth <= 900 && els.inspector) {
+  if (window.innerWidth <= 768 && els.inspector) {
     els.inspector.classList.add("collapsed");
   }
 
