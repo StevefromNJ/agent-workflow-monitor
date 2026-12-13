@@ -1946,6 +1946,219 @@ def find_brief_file(orch_dir: Path, version: str, ticket_id: str, active_meta: d
     return None, 0
 
 
+GATE_SECTION_RE = re.compile(
+    r"##\s+Gate:\s*(?P<name>[^\n]+)\n(?P<body>(?:(?!##\s+Gate:)[\s\S])*?)(?=\n##\s+Gate:|\Z)",
+    re.MULTILINE,
+)
+GATE_DECISION_RE = re.compile(r"\*\*Decision:\*\*\s*\*\*(PASS|FAIL|BLOCKED)\*\*", re.IGNORECASE)
+GATE_FINDINGS_RE = re.compile(
+    r"\*\*Findings:\*\*\s*Critical=(\d+),\s*High=(\d+),\s*Medium=(\d+),\s*Low=(\d+)",
+    re.IGNORECASE,
+)
+ARCH_STEP_GATES_RE = re.compile(
+    r"\[ARCHITECT-STEP\]\s*GATES:\s*RA=(PASS|FAIL|BLOCKED)\s+SP=(PASS|FAIL|BLOCKED)(?:\s+findings=(\d+))?",
+    re.IGNORECASE,
+)
+ARCH_STEP_COLD_RE = re.compile(
+    r"\[ARCHITECT-STEP\]\s*COLD-REVIEW:\s*pass=(\d+)\s+status=([A-Z_-]+)(?:\s+findings=(\d+))?(?:\s+summary=(.+))?",
+    re.IGNORECASE,
+)
+ARCH_STEP_APPROVED_RE = re.compile(
+    r"\[ARCHITECT-STEP\]\s*APPROVED:\s*pushed=(\w+)(?:\s+delegated_decisions=(\d+))?",
+    re.IGNORECASE,
+)
+SPEC_APPROVED_RE = re.compile(r"^\s*\*{0,2}Status\s*:?\*{0,2}\s*:?\s*Approved\b", re.IGNORECASE | re.MULTILINE)
+
+
+def parse_architect_substeps(
+    orch_dir: Path,
+    arch_runs: list[dict[str, Any]],
+    arch_state: dict[str, Any],
+    arch_status: str,
+    spec_text: str,
+    spec_tickets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Extract live Draft, Quality Gates, Cold Review, and Approve/Push telemetry for Software Architect."""
+    log_text = ""
+    if arch_runs:
+        latest_rel = arch_runs[-1].get("rel_path")
+        if latest_rel:
+            lp = orch_dir / latest_rel
+            if lp.is_file():
+                try:
+                    size = lp.stat().st_size
+                    with lp.open("rb") as fh:
+                        if size > 262144:
+                            fh.seek(size - 262144)
+                        log_text = fh.read().decode("utf-8", errors="replace")
+                except OSError:
+                    log_text = ""
+
+    # 1. Draft Technical Spec
+    has_spec = bool(spec_text and spec_text.strip())
+    ticket_cnt = len(spec_tickets)
+    if has_spec:
+        draft_status = "completed"
+        draft_detail = f"{ticket_cnt} ticket{'s' if ticket_cnt != 1 else ''}" if ticket_cnt else "Spec written"
+    elif arch_status == "running":
+        draft_status = "running"
+        draft_detail = "Drafting spec..."
+    elif arch_status == "failed":
+        draft_status = "failed"
+        draft_detail = "No spec produced"
+    else:
+        draft_status = "pending"
+        draft_detail = "Pending"
+
+    # 2. Deterministic Quality Gates (requirements-architecture + security-privacy)
+    gates_map: dict[str, dict[str, Any]] = {}
+    gate_runs = 0
+    for m in GATE_SECTION_RE.finditer(log_text):
+        gname = m.group("name").strip()
+        body = m.group("body")
+        dec_m = GATE_DECISION_RE.search(body)
+        if not dec_m:
+            continue
+        decision = dec_m.group(1).upper()
+        f_m = GATE_FINDINGS_RE.search(body)
+        findings = (
+            {
+                "critical": int(f_m.group(1)),
+                "high": int(f_m.group(2)),
+                "medium": int(f_m.group(3)),
+                "low": int(f_m.group(4)),
+            }
+            if f_m
+            else None
+        )
+        key = "RA" if "requirement" in gname.lower() or "architecture" in gname.lower() else ("SP" if "security" in gname.lower() else gname[:12])
+        gates_map[key] = {"key": key, "name": gname, "decision": decision, "findings": findings}
+        gate_runs += 1
+
+    for gm in ARCH_STEP_GATES_RE.finditer(log_text):
+        gates_map.setdefault("RA", {"key": "RA", "name": "Requirements & Architecture", "decision": gm.group(1).upper(), "findings": None})
+        gates_map["RA"]["decision"] = gm.group(1).upper()
+        gates_map.setdefault("SP", {"key": "SP", "name": "Security & Privacy", "decision": gm.group(2).upper(), "findings": None})
+        gates_map["SP"]["decision"] = gm.group(2).upper()
+        gate_runs = max(gate_runs, 1)
+
+    handoff_note = str(arch_state.get("handoff_note") or "")
+    if not gates_map and "quality gates PASS" in handoff_note:
+        gates_map["RA"] = {"key": "RA", "name": "Requirements & Architecture", "decision": "PASS", "findings": None}
+        gates_map["SP"] = {"key": "SP", "name": "Security & Privacy", "decision": "PASS", "findings": None}
+        gate_runs = 1
+
+    if gates_map:
+        all_pass = all(g["decision"] == "PASS" for g in gates_map.values())
+        any_fail = any(g["decision"] in ("FAIL", "BLOCKED") for g in gates_map.values())
+        gates_status = "completed" if all_pass else ("running" if (arch_status == "running" and any_fail) else "failed")
+        gates_detail = " · ".join(f"{k}: {g['decision']}" for k, g in gates_map.items())
+    elif "run_gates.py" in log_text and arch_status == "running":
+        gates_status = "running"
+        gates_detail = "Running gates..."
+    elif arch_status == "completed" and has_spec:
+        gates_status = "completed"
+        gates_detail = "Verified"
+    else:
+        gates_status = "pending"
+        gates_detail = "RA & SP gates"
+
+    # 3. Cold Independent Sub-Agent Review (readOnly: true)
+    cold_passes = 0
+    cold_findings: int | None = None
+    cold_summary = ""
+    cold_verdict = ""
+    for cm in ARCH_STEP_COLD_RE.finditer(log_text):
+        cold_passes = max(cold_passes, int(cm.group(1)))
+        cold_verdict = cm.group(2).upper()
+        if cm.group(3) is not None:
+            cold_findings = int(cm.group(3))
+        if cm.group(4):
+            cold_summary = cm.group(4).strip()[:220]
+
+    raw_cold_mentions = bool(
+        re.search(r"(?:readOnly\s*[:=]\s*true|cold\s+(?:sub-?agent|independent)\s+review|subagent)", log_text, re.I)
+    )
+    if cold_verdict:
+        if cold_verdict in ("PASS", "RESOLVED", "APPROVED", "CLEAN"):
+            cold_status = "completed"
+        elif arch_status == "running":
+            cold_status = "running"
+        else:
+            cold_status = "failed"
+        f_txt = f" ({cold_findings} findings)" if cold_findings is not None else ""
+        cold_detail = f"Pass {cold_passes} · {cold_verdict}{f_txt}"
+    elif raw_cold_mentions:
+        if arch_status == "running":
+            cold_status = "running"
+            cold_detail = "Cold review active..."
+        elif arch_status == "completed":
+            cold_status = "completed"
+            cold_detail = "Completed"
+        else:
+            cold_status = "failed"
+            cold_detail = "Interrupted"
+        cold_passes = max(cold_passes, 1)
+    elif arch_status == "completed" and has_spec:
+        cold_status = "completed"
+        cold_detail = "Completed"
+    else:
+        cold_status = "pending"
+        cold_detail = "Read-only review"
+
+    # 4. Approve, Push & Delegated Product Decisions
+    spec_approved = bool(spec_text and SPEC_APPROVED_RE.search(spec_text))
+    app_m = list(ARCH_STEP_APPROVED_RE.finditer(log_text))
+    delegated_count = 0
+    if app_m:
+        last_a = app_m[-1]
+        if last_a.group(2):
+            delegated_count = int(last_a.group(2))
+    if delegated_count == 0 and spec_text:
+        delegated_count = len(re.findall(r"Delegated\s+Architect\s+Decision", spec_text, re.I))
+
+    pushed = bool(app_m and app_m[-1].group(1).lower() in ("yes", "true", "1")) or ("git push" in log_text and arch_status == "completed")
+    if spec_approved and (pushed or arch_status == "completed"):
+        approve_status = "completed"
+        approve_detail = "Approved & Pushed" if pushed else "Approved"
+    elif spec_approved:
+        approve_status = "running" if arch_status == "running" else "completed"
+        approve_detail = "Approved"
+    elif arch_status == "failed":
+        approve_status = "failed"
+        approve_detail = "Not approved"
+    else:
+        approve_status = "pending"
+        approve_detail = "Pending approval"
+
+    substeps = [
+        {"id": "draft", "label": "Draft Spec", "status": draft_status, "detail": draft_detail},
+        {"id": "gates", "label": "Quality Gates", "status": gates_status, "detail": gates_detail},
+        {"id": "cold-review", "label": "Cold Review", "status": cold_status, "detail": cold_detail},
+        {"id": "approve", "label": "Approve & Push", "status": approve_status, "detail": approve_detail},
+    ]
+
+    return {
+        "substeps": substeps,
+        "gates": list(gates_map.values()),
+        "gate_runs": gate_runs,
+        "cold_review": {
+            "status": cold_status,
+            "passes": cold_passes,
+            "verdict": cold_verdict or ("COMPLETED" if cold_status == "completed" else ""),
+            "findings": cold_findings,
+            "summary": cold_summary,
+        },
+        "approval": {
+            "status": approve_status,
+            "spec_approved": spec_approved,
+            "pushed": pushed,
+            "delegated_decisions": delegated_count,
+            "handoff_note": handoff_note,
+        },
+    }
+
+
 def match_post_impl_stage(ticket_id: str, version: str) -> str | None:
     """Map real orchestrator post-impl run IDs (e.g. CODE-REVIEW-v0.2.0) to canonical milestone nodes."""
     up = ticket_id.upper()
@@ -2456,6 +2669,16 @@ def collect_state(
             fallback_completed=bool(spec_tickets and not arch_state),
             prereq_done=(pr_status == "completed"),
         )
+        arch_telemetry = parse_architect_substeps(
+            orch_dir=orch_dir,
+            arch_runs=runs_by_ticket.get("SOFTWARE-ARCHITECT", []),
+            arch_state=arch_state,
+            arch_status=arch_node["status"],
+            spec_text=spec_text,
+            spec_tickets=spec_tickets,
+        )
+        arch_node["substeps"] = arch_telemetry["substeps"]
+        arch_node["architect_details"] = arch_telemetry
         any_ticket_activity = any(n["status"] in ("running", "completed", "merged", "failed") for n in nodes)
         all_tickets_done = bool(spec_tickets) and all(node_status_map.get(t["id"]) in done_states for t in spec_tickets)
         orch_node = build_pre_stage(

@@ -1006,6 +1006,23 @@
     `;
   }
 
+  function renderNodeSubsteps(n) {
+    if (!n.substeps || !n.substeps.length) return "";
+    const rows = n.substeps
+      .map(
+        (s) => `
+        <div class="substep-row" title="${esc(s.label)}: ${esc(s.detail)}">
+          <span class="substep-left">
+            <span class="substep-dot ${esc(s.status)}"></span>
+            <span>${esc(s.label)}</span>
+          </span>
+          <span class="substep-detail">${esc(s.detail)}</span>
+        </div>`
+      )
+      .join("");
+    return `<div class="node-substeps">${rows}</div>`;
+  }
+
   function renderNodeCard(n) {
     const selected = n.id === state.selectedId ? "selected" : "";
     const statusLabel = n.status === "merged" ? "MERGED" : n.status.toUpperCase();
@@ -1085,6 +1102,7 @@
           ${alertBadge}
         </div>
         <div class="node-title" title="${esc(n.title)}">${esc(n.title)}</div>
+        ${renderNodeSubsteps(n)}
         ${renderNodeModelPicker(n)}
         ${renderStageActionsHtml(n, "node-stage-actions")}
         <div class="node-footer">${footerHtml}</div>
@@ -1171,6 +1189,71 @@
         ${n.mirror_dir ? `<div style="margin-top:6px; font-size:11px; color:var(--text-dim);">Mirror: <code>${esc(n.mirror_dir)}</code></div>` : ""}
       </div>
     `;
+
+    if (n.architect_details) {
+      const ad = n.architect_details;
+      const stepsRows = (ad.substeps || [])
+        .map(
+          (s) => `
+          <div class="substep-row" style="padding:5px 8px; font-size:11.5px;">
+            <span class="substep-left">
+              <span class="substep-dot ${esc(s.status)}"></span>
+              <span>${esc(s.label)}</span>
+            </span>
+            <span class="substep-detail" style="max-width:none; font-size:11px;">${esc(s.detail)}</span>
+          </div>`
+        )
+        .join("");
+
+      const gatesList = ad.gates || [];
+      const gatesTable = gatesList.length
+        ? `
+          <table class="gate-mini-table">
+            <thead><tr><th>Gate</th><th>Decision</th><th>Findings (C/H/M/L)</th></tr></thead>
+            <tbody>
+              ${gatesList
+                .map((g) => {
+                  const cls = g.decision === "PASS" ? "gate-pass" : g.decision === "BLOCKED" ? "gate-blocked" : "gate-fail";
+                  const fStr = g.findings
+                    ? `${g.findings.critical}/${g.findings.high}/${g.findings.medium}/${g.findings.low}`
+                    : "—";
+                  return `<tr><td>${esc(g.name)}</td><td class="${cls}">${esc(g.decision)}</td><td>${esc(fStr)}</td></tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>`
+        : `<div style="font-size:11px; color:var(--text-dim); margin-top:4px;">No deterministic gate output recorded yet.</div>`;
+
+      const cr = ad.cold_review || {};
+      const crStatusLabel = cr.verdict || (cr.status ? cr.status.toUpperCase() : "PENDING");
+      const crFindingsStr = cr.findings != null ? ` • ${cr.findings} finding${cr.findings === 1 ? "" : "s"}` : "";
+      const crSummaryHtml = cr.summary
+        ? `<div style="margin-top:4px; font-size:11px; color:var(--text-muted);">${esc(cr.summary)}</div>`
+        : "";
+
+      const app = ad.approval || {};
+      const delTxt = app.delegated_decisions
+        ? `${app.delegated_decisions} delegated product decision${app.delegated_decisions === 1 ? "" : "s"} logged`
+        : "No delegated product decisions";
+      const handoffHtml = app.handoff_note
+        ? `<div style="margin-top:4px; font-size:11px; color:var(--text-muted);">${esc(app.handoff_note)}</div>`
+        : "";
+
+      sections += `
+        <div class="insp-section">
+          <h3>Architect Verification Breakdown</h3>
+          <div style="display:flex; flex-direction:column; gap:4px; margin-bottom:10px;">${stepsRows}</div>
+          <div class="kv-k" style="margin-top:6px;">Deterministic Quality Gates (RA + SP)</div>
+          ${gatesTable}
+          <div class="kv-grid" style="margin-top:10px;">
+            <div class="kv-item"><div class="kv-k">Cold Independent Review</div><div class="kv-v">${esc(crStatusLabel)}${cr.passes ? ` (Pass ${cr.passes})` : ""}${esc(crFindingsStr)}</div></div>
+            <div class="kv-item"><div class="kv-k">Delegated Decisions</div><div class="kv-v">${esc(delTxt)}</div></div>
+          </div>
+          ${crSummaryHtml}
+          ${handoffHtml}
+        </div>
+      `;
+    }
 
     if (n.role_key) {
       const activePr = (state.githubPrs || []).find((p) => p.version === (d.project && d.project.version)) || null;

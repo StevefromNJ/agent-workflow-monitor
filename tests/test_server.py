@@ -384,6 +384,47 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertTrue(any(b["id"] == "sys-disk" for b in snap["system"]))
             self.assertEqual(snap["providers"][0]["used_pct"], 11.0)
 
+    def test_parse_architect_substeps_extracts_gates_cold_review_and_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = Path(td)
+            log_p = orch / "v0.2.0" / "SOFTWARE-ARCHITECT-20261213-020000.log"
+            log_p.parent.mkdir(parents=True)
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "## Gate: Requirements & Architecture",
+                        "- **Decision:** **PASS** (exit code `0`)",
+                        "- **Findings:** Critical=0, High=0, Medium=1, Low=2",
+                        "## Gate: Security & Privacy",
+                        "- **Decision:** **PASS** (exit code `0`)",
+                        "- **Findings:** Critical=0, High=0, Medium=0, Low=0",
+                        "[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=RESOLVED findings=3 summary=Fixed ARCH-004 owns overlap and PT-15 threshold",
+                        "[ARCHITECT-STEP] APPROVED: pushed=yes delegated_decisions=1",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            details = server.parse_architect_substeps(
+                orch_dir=orch,
+                arch_runs=[{"rel_path": "v0.2.0/SOFTWARE-ARCHITECT-20261213-020000.log"}],
+                arch_state={"status": "completed", "handoff_note": "Technical spec verified (Approved + quality gates PASS)."},
+                arch_status="completed",
+                spec_text="# v0.2.0 Technical Spec\n**Status:** Approved\nDelegated Architect Decision: Capped lanterns at 40.\n",
+                spec_tickets=[{"id": "ARCH-001"}, {"id": "ARCH-002"}],
+            )
+            by_step = {s["id"]: s for s in details["substeps"]}
+            self.assertEqual(by_step["draft"]["status"], "completed")
+            self.assertEqual(by_step["draft"]["detail"], "2 tickets")
+            self.assertEqual(by_step["gates"]["status"], "completed")
+            self.assertIn("RA: PASS", by_step["gates"]["detail"])
+            self.assertIn("SP: PASS", by_step["gates"]["detail"])
+            self.assertEqual(by_step["cold-review"]["status"], "completed")
+            self.assertEqual(details["cold_review"]["passes"], 1)
+            self.assertEqual(details["cold_review"]["findings"], 3)
+            self.assertEqual(by_step["approve"]["status"], "completed")
+            self.assertEqual(details["approval"]["delegated_decisions"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
