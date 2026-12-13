@@ -1774,14 +1774,75 @@ def extract_pm_message_media(
     }
 
 
-def _pm_chat_dir(orch_dir: Path) -> Path:
-    return orch_dir / "pm-chat"
+AGENT_PROFILE_ORDER: tuple[str, ...] = (
+    "default",
+    "product-manager",
+    "software-architect",
+    "designer",
+    "orchestrator",
+    "implementer",
+    "technical-artist",
+    "character-artist",
+    "art-auditor",
+    "art-reviewer",
+    "code-reviewer",
+    "ask",
+)
 
 
-def _pm_chat_defaults(project_dir: Path) -> dict[str, str]:
-    defaults = {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"}
-    pf = project_dir / ".pi" / "profiles" / "product-manager.json"
-    if pf.is_file():
+def _normalize_agent_id(raw: str | None) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", (raw or "default").strip().lower()).strip("-")
+    return cleaned or "default"
+
+
+def _agent_chat_key(project_id: str, agent_id: str) -> str:
+    return f"{project_id}:{agent_id}"
+
+
+def _agent_chat_dir(orch_dir: Path | None, project_id: str, agent_id: str) -> Path:
+    if orch_dir is not None:
+        if agent_id == "product-manager":
+            return orch_dir / "pm-chat"
+        return orch_dir / "agent-chats" / agent_id
+    cache_root = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "agent-workflow-monitor" / "agent-chats"
+    return cache_root / project_id / agent_id
+
+
+def _load_pi_user_defaults() -> dict[str, str]:
+    defaults = {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "medium"}
+    settings_p = Path.home() / ".pi" / "agent" / "settings.json"
+    if settings_p.is_file():
+        data = safe_read_json(settings_p)
+        if isinstance(data, dict):
+            if data.get("defaultProvider"):
+                defaults["provider"] = str(data["defaultProvider"])
+            if data.get("defaultModel"):
+                defaults["model"] = str(data["defaultModel"])
+            if data.get("defaultThinkingLevel"):
+                defaults["thinking"] = str(data["defaultThinkingLevel"])
+    return defaults
+
+
+def _find_profile_json(project_dir: Path | None, agent_id: str) -> Path | None:
+    if agent_id == "default":
+        return None
+    if project_dir and project_dir.is_dir():
+        proj_p = project_dir / ".pi" / "profiles" / f"{agent_id}.json"
+        if proj_p.is_file():
+            return proj_p
+    global_p = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / f"{agent_id}.json"
+    if global_p.is_file():
+        return global_p
+    return None
+
+
+def _agent_chat_defaults(project_dir: Path | None, agent_id: str) -> dict[str, str]:
+    user_def = _load_pi_user_defaults()
+    if agent_id == "default":
+        return user_def
+    defaults = dict(FALLBACK_ROLE_DEFAULTS.get(agent_id) or user_def)
+    pf = _find_profile_json(project_dir, agent_id)
+    if pf:
         data = safe_read_json(pf)
         if isinstance(data, dict):
             if data.get("defaultProvider"):
@@ -1793,28 +1854,29 @@ def _pm_chat_defaults(project_dir: Path) -> dict[str, str]:
     return defaults
 
 
-def _load_pm_profile_instructions(project_dir: Path) -> str:
-    pf = project_dir / ".pi" / "profiles" / "product-manager.json"
-    if pf.is_file():
+def _load_agent_profile_instructions(project_dir: Path | None, agent_id: str) -> str:
+    if agent_id == "default":
+        return ""
+    pf = _find_profile_json(project_dir, agent_id)
+    if pf:
         data = safe_read_json(pf)
         if isinstance(data, dict) and data.get("instructions"):
             return str(data["instructions"]).strip()
-    md = project_dir / "agents" / "product-manager.md"
-    if md.is_file():
-        return "You are operating as the Product Manager. Read `agents/product-manager.md` in full and follow it strictly."
+    if project_dir and (project_dir / "agents" / f"{agent_id}.md").is_file():
+        return f"You are operating as `{agent_id}`. Read `agents/{agent_id}.md` in full and follow it strictly."
     return ""
 
 
-def _read_pm_history(orch_dir: Path) -> dict[str, Any]:
-    hist_p = _pm_chat_dir(orch_dir) / "history.json"
+def _read_agent_history(orch_dir: Path | None, project_id: str, agent_id: str) -> dict[str, Any]:
+    hist_p = _agent_chat_dir(orch_dir, project_id, agent_id) / "history.json"
     data = safe_read_json(hist_p)
     if isinstance(data, dict) and isinstance(data.get("messages"), list):
         return data
     return {"session_file": "", "messages": []}
 
 
-def _write_pm_history(orch_dir: Path, data: dict[str, Any]) -> None:
-    cdir = _pm_chat_dir(orch_dir)
+def _write_agent_history(orch_dir: Path | None, project_id: str, agent_id: str, data: dict[str, Any]) -> None:
+    cdir = _agent_chat_dir(orch_dir, project_id, agent_id)
     cdir.mkdir(parents=True, exist_ok=True)
     hist_p = cdir / "history.json"
     tmp = hist_p.with_suffix(".json.tmp." + str(os.getpid()))
@@ -1822,27 +1884,101 @@ def _write_pm_history(orch_dir: Path, data: dict[str, Any]) -> None:
     os.replace(tmp, hist_p)
 
 
-def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path | None) -> dict[str, Any]:
-    if project_dir is None or orch_dir is None or not project_dir.is_dir():
+def list_agent_chat_profiles(
+    project_id: str,
+    project_dir: Path | None,
+    orch_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Discover `default` + all project and global pi-profile-switch profiles for the Agent Hub."""
+    user_def = _load_pi_user_defaults()
+    profiles_map: dict[str, dict[str, Any]] = {
+        "default": {
+            "id": "default",
+            "label": "Default Assistant",
+            "description": "General-purpose pi.dev agent with your default configuration and full tools.",
+            "source": "default",
+            "defaults": user_def,
+        }
+    }
+
+    global_dir = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles"
+    search_dirs: list[tuple[str, Path]] = [("global", global_dir)]
+    if project_dir and project_dir.is_dir():
+        search_dirs.append(("project", project_dir / ".pi" / "profiles"))
+
+    for src_label, pdir in search_dirs:
+        if not pdir.is_dir():
+            continue
+        for jf in sorted(pdir.glob("*.json")):
+            aid = _normalize_agent_id(jf.stem)
+            data = safe_read_json(jf)
+            if not isinstance(data, dict):
+                continue
+            defs = dict(FALLBACK_ROLE_DEFAULTS.get(aid) or user_def)
+            if data.get("defaultProvider"):
+                defs["provider"] = str(data["defaultProvider"])
+            if data.get("defaultModel"):
+                defs["model"] = str(data["defaultModel"])
+            if data.get("defaultThinkingLevel"):
+                defs["thinking"] = str(data["defaultThinkingLevel"])
+            profiles_map[aid] = {
+                "id": aid,
+                "label": str(data.get("label") or aid.replace("-", " ").title()),
+                "description": str(data.get("description") or "").strip(),
+                "source": src_label,
+                "defaults": defs,
+            }
+
+    order_idx = {k: i for i, k in enumerate(AGENT_PROFILE_ORDER)}
+    ordered = sorted(profiles_map.values(), key=lambda x: (order_idx.get(x["id"], 999), x["label"].lower()))
+
+    with _PM_CHAT_LOCK:
+        for item in ordered:
+            key = _agent_chat_key(project_id, item["id"])
+            act = _PM_CHAT_ACTIVE.get(key)
+            item["busy"] = bool(act and act.get("busy"))
+            hist = _read_agent_history(orch_dir, project_id, item["id"])
+            item["message_count"] = len(hist.get("messages") or [])
+
+    return ordered
+
+
+def get_agent_chat_state(
+    project_id: str,
+    agent_id: str,
+    project_dir: Path | None,
+    orch_dir: Path | None,
+) -> dict[str, Any]:
+    aid = _normalize_agent_id(agent_id)
+    has_local = bool(project_dir is not None and project_dir.is_dir())
+    if not has_local and aid != "default":
         return {
             "available": False,
-            "reason": "Clone this repository locally to chat with its Product Manager.",
+            "agent_id": aid,
+            "reason": "Clone this repository locally to chat with repo-scoped profiles (or select Default Assistant).",
             "busy": False,
-            "defaults": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+            "defaults": _agent_chat_defaults(None, aid),
             "messages": [],
             "live_output": "",
             "elapsed_sec": 0,
             "error": "",
         }
 
-    has_pm = (project_dir / "agents" / "product-manager.md").is_file() or (
-        project_dir / ".pi" / "profiles" / "product-manager.json"
-    ).is_file()
-    defaults = _pm_chat_defaults(project_dir)
-    hist = _read_pm_history(orch_dir)
+    eff_orch = orch_dir if has_local else None
+    pf = _find_profile_json(project_dir if has_local else None, aid)
+    pf_data = safe_read_json(pf) if pf else None
+    label = "Default Assistant" if aid == "default" else str((pf_data or {}).get("label") or aid.replace("-", " ").title())
+    desc = (
+        "General-purpose pi.dev agent with your default configuration."
+        if aid == "default"
+        else str((pf_data or {}).get("description") or "").strip()
+    )
+    defaults = _agent_chat_defaults(project_dir if has_local else None, aid)
+    hist = _read_agent_history(eff_orch, project_id, aid)
+    chat_key = _agent_chat_key(project_id, aid)
 
     with _PM_CHAT_LOCK:
-        active = _PM_CHAT_ACTIVE.get(project_id)
+        active = _PM_CHAT_ACTIVE.get(chat_key)
         busy = bool(active and active.get("busy"))
         live_log_path = Path(active["log_file"]) if (active and active.get("log_file")) else None
         started_ts = float(active.get("started_ts") or 0.0) if active else 0.0
@@ -1855,7 +1991,12 @@ def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path 
 
     return {
         "available": True,
-        "has_pm_profile": has_pm,
+        "agent_id": aid,
+        "label": label,
+        "description": desc,
+        "has_profile": bool(pf is not None or aid == "default"),
+        "has_pm_profile": bool(pf is not None) if aid == "product-manager" else False,
+        "cwd": str(project_dir) if has_local else str(Path.home()),
         "busy": busy,
         "defaults": active_model or defaults,
         "session_file": hist.get("session_file") or "",
@@ -1866,32 +2007,41 @@ def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path 
     }
 
 
-def send_pm_chat_message(
+def send_agent_chat_message(
     project_id: str,
-    project_dir: Path,
-    orch_dir: Path,
+    agent_id: str,
+    project_dir: Path | None,
+    orch_dir: Path | None,
     user_message: str,
     provider: str = "",
     model: str = "",
     thinking: str = "",
 ) -> tuple[int, dict[str, Any]]:
+    aid = _normalize_agent_id(agent_id)
     msg = user_message.strip()
     if not msg:
         return HTTPStatus.BAD_REQUEST, {"error": "Message cannot be empty."}
 
-    defaults = _pm_chat_defaults(project_dir)
+    has_local = bool(project_dir is not None and project_dir.is_dir())
+    if not has_local and aid != "default":
+        return HTTPStatus.BAD_REQUEST, {"error": "Clone this project locally before chatting with repo-scoped profiles."}
+
+    work_dir = project_dir if has_local and project_dir is not None else Path.home()
+    eff_orch = orch_dir if has_local else None
+    defaults = _agent_chat_defaults(project_dir if has_local else None, aid)
     eff_provider = provider.strip() or defaults["provider"]
     eff_model = model.strip() or defaults["model"]
     eff_thinking = thinking.strip().lower() or defaults["thinking"]
+    chat_key = _agent_chat_key(project_id, aid)
 
     with _PM_CHAT_LOCK:
-        cur = _PM_CHAT_ACTIVE.get(project_id)
+        cur = _PM_CHAT_ACTIVE.get(chat_key)
         if cur and cur.get("busy"):
-            return HTTPStatus.CONFLICT, {"error": "Product Manager is already responding to a message."}
+            return HTTPStatus.CONFLICT, {"error": f"Agent '{aid}' is already responding to a message."}
 
-        cdir = _pm_chat_dir(orch_dir)
+        cdir = _agent_chat_dir(eff_orch, project_id, aid)
         cdir.mkdir(parents=True, exist_ok=True)
-        hist = _read_pm_history(orch_dir)
+        hist = _read_agent_history(eff_orch, project_id, aid)
         session_file_str = str(hist.get("session_file") or "").strip()
         is_first_turn = not session_file_str or not Path(session_file_str).is_file()
         if is_first_turn:
@@ -1908,7 +2058,7 @@ def send_pm_chat_message(
             "text": msg,
             "utc": now_utc,
         })
-        _write_pm_history(orch_dir, hist)
+        _write_agent_history(eff_orch, project_id, aid, hist)
 
         turn_log = cdir / "current-turn.log"
         turn_log.write_text("", encoding="utf-8")
@@ -1922,27 +2072,24 @@ def send_pm_chat_message(
             "error": "",
             "model_cfg": {"provider": eff_provider, "model": eff_model, "thinking": eff_thinking},
         }
-        _PM_CHAT_ACTIVE[project_id] = active_rec
+        _PM_CHAT_ACTIVE[chat_key] = active_rec
 
     prompt_to_send = msg
-    if is_first_turn:
-        instr = _load_pm_profile_instructions(project_dir)
+    if is_first_turn and aid != "default":
+        instr = _load_agent_profile_instructions(project_dir if has_local else None, aid)
         if instr:
             prompt_to_send = (
-                f"## Role Profile Instructions (product-manager)\n\n{instr}\n\n"
-                "Note: You are chatting interactively with the project owner inside Agent Workflow Monitor. "
-                "Follow `agents/product-manager.md` strictly.\n\n---\n\n"
+                f"## Role Profile Instructions ({aid})\n\n{instr}\n\n"
+                "Note: You are chatting interactively with the project owner inside Agent Workflow Monitor.\n\n---\n\n"
                 f"Owner message:\n{msg}"
             )
 
-    has_pi_profile = bool(shutil.which("pi-profile")) and (
-        (project_dir / ".pi" / "profiles" / "product-manager.json").is_file()
-        or (Path.home() / ".pi-profile-switch" / "profiles" / "product-manager.json").is_file()
-    )
-    if has_pi_profile:
+    pf = _find_profile_json(project_dir if has_local else None, aid)
+    use_pi_profile = bool(aid != "default" and shutil.which("pi-profile") and pf is not None)
+    if use_pi_profile:
         cmd = [
             "pi-profile",
-            "product-manager",
+            aid,
             "--",
             "-p",
             "--session",
@@ -1980,7 +2127,7 @@ def send_pm_chat_message(
         if eff_provider == "antigravity":
             env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
             env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
-            env["ANTIGRAVITY_ACP_MODE"] = "auto"
+            env["ANTIGRAVITY_ACP_MODE"] = "plan" if aid in ("ask", "art-reviewer", "art-auditor") else "auto"
 
         rc = -1
         err_note = ""
@@ -1988,7 +2135,7 @@ def send_pm_chat_message(
             with turn_log.open("w", encoding="utf-8", buffering=1) as fh:
                 proc = subprocess.Popen(
                     cmd,
-                    cwd=str(project_dir),
+                    cwd=str(work_dir),
                     stdin=subprocess.DEVNULL,
                     stdout=fh,
                     stderr=subprocess.STDOUT,
@@ -2009,15 +2156,19 @@ def send_pm_chat_message(
         if turn_log.is_file():
             reply_text = turn_log.read_text(encoding="utf-8", errors="replace").strip()
         if not reply_text and err_note:
-            reply_text = f"Error invoking Product Manager: {err_note}"
+            reply_text = f"Error invoking {aid}: {err_note}"
         elif not reply_text:
-            reply_text = f"(Product Manager exited with code {rc} without text output.)"
+            reply_text = f"(Agent '{aid}' exited with code {rc} without text output.)"
 
         turn_started_ts = float(active_rec.get("started_ts") or 0.0)
-        media = extract_pm_message_media(project_dir, reply_text, turn_started_ts=turn_started_ts)
+        media = (
+            extract_pm_message_media(project_dir, reply_text, turn_started_ts=turn_started_ts)
+            if has_local and project_dir is not None
+            else {"images": [], "look_lock": [], "pdf_versions": []}
+        )
         done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with _PM_CHAT_LOCK:
-            hist_now = _read_pm_history(orch_dir)
+            hist_now = _read_agent_history(eff_orch, project_id, aid)
             hist_now["messages"].append({
                 "id": f"a-{int(time.time() * 1000)}",
                 "role": "assistant",
@@ -2029,27 +2180,28 @@ def send_pm_chat_message(
                 "look_lock": media["look_lock"],
                 "pdf_versions": media["pdf_versions"],
             })
-            _write_pm_history(orch_dir, hist_now)
+            _write_agent_history(eff_orch, project_id, aid, hist_now)
             active_rec["busy"] = False
             active_rec["pid"] = None
             active_rec["pgid"] = None
             active_rec["error"] = err_note if rc != 0 else ""
 
-        # Refresh PR/state caches in case PM pushed a new PR
         with _PR_CACHE_LOCK:
             _PR_CACHE.clear()
         with _CACHE_LOCK:
             _CACHE.clear()
 
     threading.Thread(target=_worker, daemon=True).start()
-    return HTTPStatus.OK, get_pm_chat_state(project_id, project_dir, orch_dir)
+    return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir if has_local else None, eff_orch)
 
 
-def stop_pm_chat_turn(project_id: str) -> tuple[int, dict[str, Any]]:
+def stop_agent_chat_turn(project_id: str, agent_id: str) -> tuple[int, dict[str, Any]]:
     import signal as _sig
 
+    aid = _normalize_agent_id(agent_id)
+    chat_key = _agent_chat_key(project_id, aid)
     with _PM_CHAT_LOCK:
-        active = _PM_CHAT_ACTIVE.get(project_id)
+        active = _PM_CHAT_ACTIVE.get(chat_key)
         if not active or not active.get("busy"):
             return HTTPStatus.OK, {"stopped": False, "reason": "Not running"}
         pgid = active.get("pgid")
@@ -2074,17 +2226,49 @@ def stop_pm_chat_turn(project_id: str) -> tuple[int, dict[str, Any]]:
         time.sleep(0.6)
 
     with _PM_CHAT_LOCK:
-        if project_id in _PM_CHAT_ACTIVE:
-            _PM_CHAT_ACTIVE[project_id]["busy"] = False
-    return HTTPStatus.OK, {"stopped": True}
+        if chat_key in _PM_CHAT_ACTIVE:
+            _PM_CHAT_ACTIVE[chat_key]["busy"] = False
+    return HTTPStatus.OK, {"stopped": True, "agent_id": aid}
+
+
+def reset_agent_chat(
+    project_id: str,
+    agent_id: str,
+    project_dir: Path | None,
+    orch_dir: Path | None,
+) -> tuple[int, dict[str, Any]]:
+    aid = _normalize_agent_id(agent_id)
+    has_local = bool(project_dir is not None and project_dir.is_dir())
+    eff_orch = orch_dir if has_local else None
+    stop_agent_chat_turn(project_id, aid)
+    with _PM_CHAT_LOCK:
+        _PM_CHAT_ACTIVE.pop(_agent_chat_key(project_id, aid), None)
+        _write_agent_history(eff_orch, project_id, aid, {"session_file": "", "messages": []})
+    return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir if has_local else None, eff_orch)
+
+
+def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path | None) -> dict[str, Any]:
+    return get_agent_chat_state(project_id, "product-manager", project_dir, orch_dir)
+
+
+def send_pm_chat_message(
+    project_id: str,
+    project_dir: Path,
+    orch_dir: Path,
+    user_message: str,
+    provider: str = "",
+    model: str = "",
+    thinking: str = "",
+) -> tuple[int, dict[str, Any]]:
+    return send_agent_chat_message(project_id, "product-manager", project_dir, orch_dir, user_message, provider, model, thinking)
+
+
+def stop_pm_chat_turn(project_id: str) -> tuple[int, dict[str, Any]]:
+    return stop_agent_chat_turn(project_id, "product-manager")
 
 
 def reset_pm_chat(project_id: str, project_dir: Path, orch_dir: Path) -> tuple[int, dict[str, Any]]:
-    stop_pm_chat_turn(project_id)
-    with _PM_CHAT_LOCK:
-        _PM_CHAT_ACTIVE.pop(project_id, None)
-        _write_pm_history(orch_dir, {"session_file": "", "messages": []})
-    return HTTPStatus.OK, get_pm_chat_state(project_id, project_dir, orch_dir)
+    return reset_agent_chat(project_id, "product-manager", project_dir, orch_dir)
 
 
 def get_automation_snapshot() -> dict[str, Any]:
@@ -4404,6 +4588,21 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(get_pm_chat_state(proj["id"], p_dir, o_dir))
             return
 
+        if path == "/api/agent-chat/profiles":
+            proj, _ = self.config.resolve_project(project_id)
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
+            self.send_json({"profiles": list_agent_chat_profiles(proj["id"], p_dir, o_dir)})
+            return
+
+        if path == "/api/agent-chat":
+            proj, _ = self.config.resolve_project(project_id)
+            agent_id = qs.get("agent", ["default"])[0]
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
+            self.send_json(get_agent_chat_state(proj["id"], agent_id, p_dir, o_dir))
+            return
+
         if path == "/api/project-file":
             rel = qs.get("path", [""])[0]
             proj, _ = self.config.resolve_project(project_id)
@@ -4543,6 +4742,29 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/project/clone":
             status_code, resp = self.config.clone_github_project(proj)
+            self.send_json(resp, status=status_code)
+            return
+
+        # Agent Hub chat endpoints work for `default` even on remote-only projects
+        if path in ("/api/agent-chat/send", "/api/agent-chat/stop", "/api/agent-chat/reset"):
+            agent_id = str(body.get("agent") or "default")
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
+            if path == "/api/agent-chat/send":
+                status_code, resp = send_agent_chat_message(
+                    project_id=proj["id"],
+                    agent_id=agent_id,
+                    project_dir=p_dir,
+                    orch_dir=o_dir,
+                    user_message=str(body.get("message") or ""),
+                    provider=str(body.get("provider") or ""),
+                    model=str(body.get("model") or ""),
+                    thinking=str(body.get("thinking") or ""),
+                )
+            elif path == "/api/agent-chat/stop":
+                status_code, resp = stop_agent_chat_turn(proj["id"], agent_id)
+            else:
+                status_code, resp = reset_agent_chat(proj["id"], agent_id, p_dir, o_dir)
             self.send_json(resp, status=status_code)
             return
 

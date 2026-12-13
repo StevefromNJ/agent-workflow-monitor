@@ -39,6 +39,12 @@
     pmChatData: null,
     pmChatModel: null,
     pmChatPollTimer: null,
+    activePage: "pipeline",
+    hubProfiles: [],
+    hubSelectedAgent: "default",
+    hubChatData: null,
+    hubAgentModels: {},
+    hubPollTimer: null,
     uiModelEdits: {},
     launchModelsCollapsed: false,
     prFeedback: "",
@@ -48,6 +54,21 @@
 
   const els = {
     appShell: document.querySelector(".app-shell"),
+    pageSwitch: document.getElementById("page-switch"),
+    agentHubView: document.getElementById("agent-hub-view"),
+    agentHubList: document.getElementById("agent-hub-list"),
+    agentHubMobileSelect: document.getElementById("agent-hub-mobile-select"),
+    hubAgentTitle: document.getElementById("hub-agent-title"),
+    hubAgentDesc: document.getElementById("hub-agent-desc"),
+    hubSelProvider: document.getElementById("hub-sel-provider"),
+    hubSelModel: document.getElementById("hub-sel-model"),
+    hubSelThinking: document.getElementById("hub-sel-thinking"),
+    hubChatMessages: document.getElementById("hub-chat-messages"),
+    hubChatInput: document.getElementById("hub-chat-input"),
+    btnHubSend: document.getElementById("btn-hub-send"),
+    btnHubStop: document.getElementById("btn-hub-stop"),
+    btnHubReset: document.getElementById("btn-hub-reset"),
+    btnHubRefreshProfiles: document.getElementById("btn-hub-refresh-profiles"),
     projectName: document.getElementById("project-name"),
     projectSubtitle: document.getElementById("project-subtitle"),
     watchdogDot: document.getElementById("watchdog-dot"),
@@ -505,6 +526,231 @@
     }
   }
 
+  /* ---------- Centralized Agent Hub (talk to any Pi agent profile) ---------- */
+
+  function syncHubModelSelectors() {
+    if (!els.hubSelProvider || !els.hubSelModel || !els.hubSelThinking) return;
+    const aid = state.hubSelectedAgent || "default";
+    const def = (state.hubChatData && state.hubChatData.defaults) || { provider: "antigravity", model: "gemini-4-neon", thinking: "medium" };
+    const sel = state.hubAgentModels[aid] || { provider: def.provider, model: def.model, thinking: def.thinking };
+    state.hubAgentModels[aid] = sel;
+    const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
+    els.hubSelProvider.innerHTML = providerNames
+      .map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`)
+      .join("");
+    els.hubSelModel.innerHTML = modelsForProv
+      .map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`)
+      .join("");
+    els.hubSelThinking.innerHTML = thinkingLevels
+      .map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`)
+      .join("");
+  }
+
+  async function fetchHubProfiles() {
+    try {
+      const url = `/api/agent-chat/profiles${buildQuery({ project: state.projectId })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.hubProfiles = data.profiles || [];
+      if (!state.hubProfiles.some((p) => p.id === state.hubSelectedAgent) && state.hubProfiles.length) {
+        state.hubSelectedAgent = state.hubProfiles[0].id;
+      }
+      renderHubProfiles();
+    } catch {
+      // ignore transient errors
+    }
+  }
+
+  function renderHubProfiles() {
+    const profiles = state.hubProfiles || [];
+    if (els.agentHubList) {
+      els.agentHubList.innerHTML = profiles
+        .map((p) => {
+          const isSel = p.id === state.hubSelectedAgent;
+          const dotCls = p.busy ? "running" : p.message_count > 0 ? "completed" : "pending";
+          const modelStr = p.defaults ? `${p.defaults.model} (${p.defaults.thinking})` : "";
+          const badge = p.busy ? `<span class="status-pill running">LIVE</span>` : p.message_count ? `<span class="agent-hub-count">${p.message_count}</span>` : "";
+          return `
+            <button class="agent-hub-item ${isSel ? "active" : ""}" data-agent="${esc(p.id)}" type="button">
+              <div class="agent-hub-item-top">
+                <span class="agent-hub-item-name">
+                  <span class="substep-dot ${dotCls}"></span>
+                  <span>${esc(p.label)}</span>
+                </span>
+                ${badge}
+              </div>
+              <div class="agent-hub-item-meta">${esc(modelStr)}</div>
+            </button>
+          `;
+        })
+        .join("");
+
+      els.agentHubList.querySelectorAll(".agent-hub-item").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.hubSelectedAgent = btn.dataset.agent;
+          state.hubChatData = null;
+          renderHubProfiles();
+          fetchHubChat();
+        });
+      });
+    }
+
+    if (els.agentHubMobileSelect) {
+      els.agentHubMobileSelect.innerHTML = profiles
+        .map((p) => `<option value="${esc(p.id)}" ${p.id === state.hubSelectedAgent ? "selected" : ""}>${esc(p.label)}${p.busy ? " ●" : ""}</option>`)
+        .join("");
+    }
+  }
+
+  async function fetchHubChat() {
+    try {
+      const aid = state.hubSelectedAgent || "default";
+      const url = `/api/agent-chat${buildQuery({ project: state.projectId, agent: aid })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const prevBusy = Boolean(state.hubChatData && state.hubChatData.busy);
+      state.hubChatData = await res.json();
+      if (!state.hubAgentModels[aid] && state.hubChatData.defaults) {
+        state.hubAgentModels[aid] = { ...state.hubChatData.defaults };
+      }
+      renderHubChat();
+      if (prevBusy && !state.hubChatData.busy) {
+        fetchHubProfiles();
+        fetchGithubPrs(true);
+        fetchState();
+      }
+    } catch {
+      // ignore transient errors
+    }
+  }
+
+  function renderHubChat() {
+    const d = state.hubChatData;
+    if (!d || !els.hubChatMessages) return;
+    if (els.hubAgentTitle) els.hubAgentTitle.textContent = d.label || state.hubSelectedAgent;
+    if (els.hubAgentDesc) {
+      const cwdBit = d.cwd ? ` • ${d.cwd}` : "";
+      els.hubAgentDesc.textContent = `${d.description || "Interactive pi.dev agent"}${cwdBit}`;
+    }
+    if (els.hubChatInput) {
+      els.hubChatInput.placeholder = `Message ${d.label || state.hubSelectedAgent}...`;
+      els.hubChatInput.disabled = !d.available;
+    }
+    syncHubModelSelectors();
+
+    const busy = Boolean(d.busy);
+    if (els.btnHubSend) els.btnHubSend.disabled = busy || !d.available;
+    if (els.btnHubStop) els.btnHubStop.style.display = busy ? "" : "none";
+
+    if (!d.available) {
+      els.hubChatMessages.innerHTML = `<div class="empty-state">${esc(d.reason || "Unavailable")}</div>`;
+      return;
+    }
+
+    const wasNearBottom =
+      els.hubChatMessages.scrollHeight - els.hubChatMessages.scrollTop - els.hubChatMessages.clientHeight < 60;
+
+    const msgs = d.messages || [];
+    const htmlParts = msgs.map((m) => {
+      const isUser = m.role === "user";
+      const cls = isUser ? "pm-msg pm-msg-user" : "pm-msg pm-msg-assistant";
+      const metaLeft = isUser ? "You" : `${d.label || state.hubSelectedAgent}${m.model ? ` · ${m.model}` : ""}`;
+      const timeOnly = m.utc ? m.utc.slice(11, 19) + "Z" : "";
+      const mediaHtml = !isUser ? renderPmMediaHtml(m) : "";
+      return `
+        <div class="${cls}">
+          <div class="pm-msg-meta"><span>${esc(metaLeft)}</span><span>${esc(timeOnly)}</span></div>
+          <div class="pm-msg-body">${renderChatMarkdown(m.text)}</div>
+          ${mediaHtml}
+        </div>
+      `;
+    });
+
+    if (busy) {
+      const liveText = d.live_output || `${d.label || "Agent"} is working...`;
+      htmlParts.push(`
+        <div class="pm-msg pm-msg-assistant pm-msg-live">
+          <div class="pm-msg-meta"><span>● ${esc(d.label || "Agent")} working...</span><span>${fmtDuration(d.elapsed_sec || 0)}</span></div>
+          <div class="pm-msg-body">${renderChatMarkdown(liveText)}</div>
+        </div>
+      `);
+    }
+
+    if (!htmlParts.length) {
+      els.hubChatMessages.innerHTML = `
+        <div class="empty-state">
+          <p>Start a centralized <code>pi.dev</code> session with <strong>${esc(d.label || state.hubSelectedAgent)}</strong>.</p>
+          <p style="margin-top:6px;">Select any agent profile on the left (or dropdown on mobile) to switch roles while keeping separate persistent histories.</p>
+        </div>
+      `;
+    } else {
+      els.hubChatMessages.innerHTML = htmlParts.join("");
+      els.hubChatMessages.querySelectorAll(".pm-img-card").forEach((card) => {
+        card.addEventListener("click", () => openLightbox(card.dataset.fullSrc, card.dataset.fullCap));
+      });
+      if (wasNearBottom || busy) {
+        els.hubChatMessages.scrollTop = els.hubChatMessages.scrollHeight;
+      }
+    }
+  }
+
+  async function sendHubMessage() {
+    if (!els.hubChatInput) return;
+    const text = els.hubChatInput.value.trim();
+    if (!text) return;
+    els.hubChatInput.value = "";
+    const aid = state.hubSelectedAgent || "default";
+    const sel = state.hubAgentModels[aid] || { provider: "antigravity", model: "gemini-4-neon", thinking: "medium" };
+    try {
+      const res = await fetch("/api/agent-chat/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({
+          project: state.projectId,
+          agent: aid,
+          message: text,
+          provider: sel.provider,
+          model: sel.model,
+          thinking: sel.thinking,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        state.hubChatData = data;
+        renderHubChat();
+        fetchHubProfiles();
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function setActivePage(page) {
+    state.activePage = page;
+    if (els.appShell) els.appShell.dataset.page = page;
+    if (els.pageSwitch) {
+      els.pageSwitch.querySelectorAll(".page-switch-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.page === page);
+      });
+    }
+    if (page === "agents") {
+      setPmChatOpen(false);
+      els.inspector.classList.add("collapsed");
+      fetchHubProfiles().then(() => fetchHubChat());
+      if (!state.hubPollTimer) {
+        state.hubPollTimer = setInterval(() => {
+          if (state.activePage === "agents" || (state.hubChatData && state.hubChatData.busy)) {
+            fetchHubChat();
+            fetchHubProfiles();
+          }
+        }, 1800);
+      }
+    } else if (state.data) {
+      requestAnimationFrame(() => drawEdges(state.data));
+    }
+  }
+
   async function fetchModels() {
     try {
       const url = `/api/models${buildQuery({ project: state.projectId })}`;
@@ -513,6 +759,7 @@
       state.modelCatalog = await res.json();
       renderPrLaunchBar();
       syncPmModelSelectors();
+      syncHubModelSelectors();
     } catch {
       // ignore transient model fetch errors
     }
@@ -956,13 +1203,6 @@
       state.projectId = data.project.id;
       state.version = data.project.version;
       state.lastUpdatedAt = Date.now();
-
-      if (!state.selectedId && data.nodes && data.nodes.length) {
-        const running = data.nodes.find((n) => n.status === "running");
-        if (running) {
-          state.selectedId = running.id;
-        }
-      }
 
       renderAll();
 
@@ -1780,8 +2020,9 @@
     if (openPmBtn) {
       openPmBtn.addEventListener("click", () => {
         if (window.innerWidth <= 768 && els.mobileNav) {
-          const pmTab = els.mobileNav.querySelector('[data-view="pm-chat"]');
-          if (pmTab) pmTab.click();
+          state.hubSelectedAgent = "product-manager";
+          const agTab = els.mobileNav.querySelector('[data-view="agents"]');
+          if (agTab) agTab.click();
         } else {
           setPmChatOpen(true);
         }
@@ -1912,12 +2153,16 @@
     state.selectedPrNumber = null;
     state.pmChatData = null;
     state.pmChatModel = null;
+    state.hubChatData = null;
     state.prFeedback = "";
     fetchState();
     fetchModels();
     fetchGithubPrs(true);
     fetchUsage(false);
     if (state.pmChatOpen) fetchPmChat();
+    if (state.activePage === "agents") {
+      fetchHubProfiles().then(() => fetchHubChat());
+    }
   });
 
   if (els.btnCloneProject) {
@@ -2115,17 +2360,84 @@
     });
   }
 
+  if (els.pageSwitch) {
+    els.pageSwitch.querySelectorAll(".page-switch-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setActivePage(btn.dataset.page));
+    });
+  }
+  if (els.btnHubRefreshProfiles) {
+    els.btnHubRefreshProfiles.addEventListener("click", () => fetchHubProfiles());
+  }
+  if (els.agentHubMobileSelect) {
+    els.agentHubMobileSelect.addEventListener("change", () => {
+      state.hubSelectedAgent = els.agentHubMobileSelect.value;
+      state.hubChatData = null;
+      renderHubProfiles();
+      fetchHubChat();
+    });
+  }
+  if (els.btnHubSend) {
+    els.btnHubSend.addEventListener("click", () => sendHubMessage());
+  }
+  if (els.hubChatInput) {
+    els.hubChatInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey && window.innerWidth > 768) {
+        ev.preventDefault();
+        sendHubMessage();
+      }
+    });
+  }
+  if (els.btnHubStop) {
+    els.btnHubStop.addEventListener("click", async () => {
+      await fetch("/api/agent-chat/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({ project: state.projectId, agent: state.hubSelectedAgent }),
+      });
+      fetchHubChat();
+      fetchHubProfiles();
+    });
+  }
+  if (els.btnHubReset) {
+    els.btnHubReset.addEventListener("click", async () => {
+      await fetch("/api/agent-chat/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({ project: state.projectId, agent: state.hubSelectedAgent }),
+      });
+      fetchHubChat();
+      fetchHubProfiles();
+    });
+  }
+  if (els.hubSelProvider && els.hubSelModel && els.hubSelThinking) {
+    [els.hubSelProvider, els.hubSelModel, els.hubSelThinking].forEach((el) => {
+      el.addEventListener("change", () => {
+        const aid = state.hubSelectedAgent || "default";
+        const prov = els.hubSelProvider.value;
+        let mod = els.hubSelModel.value;
+        const think = els.hubSelThinking.value;
+        if (el === els.hubSelProvider) {
+          const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
+          if (provModels.length && !provModels.includes(mod)) mod = provModels[0];
+        }
+        state.hubAgentModels[aid] = { provider: prov, model: mod, thinking: think };
+        syncHubModelSelectors();
+      });
+    });
+  }
+
   if (els.mobileNav && els.appShell) {
     els.appShell.dataset.mobileView = "pipeline";
+    els.appShell.dataset.page = "pipeline";
     els.mobileNav.querySelectorAll(".mobile-nav-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         const view = btn.dataset.view;
         els.appShell.dataset.mobileView = view;
         els.mobileNav.querySelectorAll(".mobile-nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        if (view === "pm-chat") {
-          els.inspector.classList.add("collapsed");
-          setPmChatOpen(true);
+        if (view === "agents") {
+          setActivePage("agents");
         } else {
+          setActivePage("pipeline");
           setPmChatOpen(false);
           if (view !== "pipeline") {
             document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === view));

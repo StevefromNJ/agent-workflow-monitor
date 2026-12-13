@@ -665,6 +665,37 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual([o["label"] for o in opts], ["A", "B"])
             self.assertTrue(opts[1]["is_recommended"])
 
+    def test_agent_hub_lists_default_and_project_profiles(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "hub-demo"
+            (repo / ".pi" / "profiles").mkdir(parents=True)
+            (repo / ".pi" / "profiles" / "custom-helper.json").write_text(
+                json.dumps(
+                    {
+                        "label": "Custom Helper",
+                        "description": "Helps with custom tasks",
+                        "defaultProvider": "openai-codex",
+                        "defaultModel": "gpt-6.3-astra",
+                        "defaultThinkingLevel": "medium",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            orch = repo / ".orchestrator"
+            orch.mkdir()
+
+            profiles = server.list_agent_chat_profiles("hub-demo", repo, orch)
+            ids = [p["id"] for p in profiles]
+            self.assertEqual(ids[0], "default")
+            self.assertIn("custom-helper", ids)
+            ch = next(p for p in profiles if p["id"] == "custom-helper")
+            self.assertEqual(ch["defaults"]["model"], "gpt-6.3-astra")
+
+            # Default assistant is available even for remote-only projects
+            st_def = server.get_agent_chat_state("remote-only", "default", None, None)
+            self.assertTrue(st_def["available"])
+            self.assertEqual(st_def["label"], "Default Assistant")
+
 
 if __name__ == "__main__":
     unittest.main()
