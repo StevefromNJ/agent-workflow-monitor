@@ -986,6 +986,113 @@
     });
   }
 
+  const STAGE_AUTO_START_INFO = {
+    "PRODUCT-MANAGER": {
+      label: "Auto-start",
+      hint: "Auto-start Product Manager (cold review → implement → quality gates → handoff) when an open PR is detected",
+    },
+    "SOFTWARE-ARCHITECT": {
+      label: "Auto-start",
+      hint: "Auto-start Software Architect (draft → cold review → triage → gates → handoff) when Architect handoff is received",
+    },
+    ORCHESTRATOR: {
+      label: "Auto-start",
+      hint: "Auto-start Orchestrator automatically once Software Architect completes and enables handoff",
+    },
+  };
+
+  function isStageAutoStartEnabled(stageId) {
+    const auto = state.data && state.data.automation;
+    if (!auto) return false;
+    if (auto.stages && Object.prototype.hasOwnProperty.call(auto.stages, stageId)) {
+      return Boolean(auto.stages[stageId]);
+    }
+    if (stageId === "PRODUCT-MANAGER") return Boolean(auto.enabled);
+    return false;
+  }
+
+  function renderStageAutoStartHtml(n, extraClass = "stage-auto-start-row") {
+    if (!n || !STAGE_AUTO_START_INFO[n.id]) return "";
+    const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
+    if (!hasRunner) return "";
+    const info = STAGE_AUTO_START_INFO[n.id];
+    const armed = isStageAutoStartEnabled(n.id);
+    return `
+      <div class="${extraClass} ${armed ? "armed" : ""}" data-auto-stage="${esc(n.id)}" title="${esc(info.hint)}">
+        <label class="stage-auto-start-toggle">
+          <input type="checkbox" class="stage-auto-start-input" data-stage-id="${esc(n.id)}" ${armed ? "checked" : ""} />
+          <span class="stage-auto-switch"></span>
+          <span class="stage-auto-label">${esc(info.label)}</span>
+        </label>
+        <span class="stage-auto-pill">${armed ? "ON" : "OFF"}</span>
+      </div>
+    `;
+  }
+
+  async function toggleStageAutoStart(stageId, wantEnabled) {
+    try {
+      const res = await fetch("/api/automation", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": CSRF_TOKEN,
+        },
+        body: JSON.stringify({ stage: stageId, enabled: Boolean(wantEnabled) }),
+      });
+      const snap = await res.json();
+      if (!res.ok) {
+        state.prFeedback = snap.error || `Failed to toggle ${stageId} Auto-start`;
+        state.prFeedbackType = "err";
+      } else {
+        if (state.data) {
+          state.data.automation = snap;
+        }
+        if (els.autoStartPrs && els.autoStartWrap) {
+          const pmArmed = Boolean(snap.enabled);
+          els.autoStartPrs.checked = pmArmed;
+          els.autoStartWrap.classList.toggle("armed", pmArmed);
+          if (els.autoStartLabel) els.autoStartLabel.textContent = pmArmed ? "Auto-Start: ON" : "Auto-Start PRs";
+        }
+        const label =
+          stageId === "PRODUCT-MANAGER"
+            ? "Product Manager"
+            : stageId === "SOFTWARE-ARCHITECT"
+              ? "Software Architect"
+              : "Orchestrator";
+        state.prFeedback = `${label} Auto-start ${wantEnabled ? "enabled" : "disabled"}.`;
+        state.prFeedbackType = "ok";
+      }
+      renderPrLaunchBar(true);
+      if (state.data) {
+        renderDelegationView(state.data);
+        renderDAG(state.data);
+        renderInspector(state.data);
+      }
+      await fetchState();
+    } catch (err) {
+      state.prFeedback = `Auto-start toggle failed: ${err}`;
+      state.prFeedbackType = "err";
+      renderPrLaunchBar(true);
+    }
+  }
+
+  function bindStageAutoStartToggles(containerEl) {
+    if (!containerEl) return;
+    containerEl.querySelectorAll(".stage-auto-start-row, .stage-auto-start-toggle").forEach((el) => {
+      el.addEventListener("click", (ev) => ev.stopPropagation());
+    });
+    containerEl.querySelectorAll(".stage-auto-start-input").forEach((inputEl) => {
+      inputEl.addEventListener("click", (ev) => ev.stopPropagation());
+      inputEl.addEventListener("change", (ev) => {
+        ev.stopPropagation();
+        const sid = inputEl.dataset.stageId;
+        if (!sid) return;
+        inputEl.disabled = true;
+        toggleStageAutoStart(sid, inputEl.checked);
+      });
+    });
+  }
+
   function renderStageActionsHtml(n, extraClass = "node-stage-actions") {
     if (!n.role_key) return "";
     const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
@@ -1445,6 +1552,7 @@
           <span class="gh-role-name">${esc(n.owner)}</span>
         </span>
         <span class="gh-gate ${esc(gate.cls)}">${esc(gate.label)}</span>
+        ${renderStageAutoStartHtml(n, "stage-auto-start-row compact")}
         <span class="gh-status ${esc(st.cls)}">
           <span>${esc(st.label)}</span>
           ${st.progress ? '<span class="gh-prog-track"><span class="gh-prog-bar"></span></span>' : ""}
@@ -1641,6 +1749,7 @@
                 </div>
                 <div class="gh-model-card-controls">
                   ${renderNodeModelPicker(n)}
+                  ${renderStageAutoStartHtml(n, "stage-auto-start-row")}
                   ${renderStageActionsHtml(n, "node-stage-actions")}
                 </div>
                 ${renderColdReviewControls(n)}
@@ -1652,6 +1761,7 @@
         bindStageActionButtons(els.glassHudBody);
       }
 
+      bindStageAutoStartToggles(els.glassHudBody);
       els.glassHudBody.querySelectorAll(".glass-hud-row, .glass-hud-gate-card, .glass-hud-model-card").forEach((el) => {
         el.addEventListener("click", (e) => {
           if (e.target.closest("button, select, input, a")) return;
@@ -1923,6 +2033,7 @@
 
     bindModelSelectContainer(els.dagColumns, d.project && d.project.version ? d.project.version : "");
     bindStageActionButtons(els.dagColumns);
+    bindStageAutoStartToggles(els.dagColumns);
 
     requestAnimationFrame(() => drawEdges(d));
   }
@@ -2082,6 +2193,7 @@
         <div class="node-title" title="${esc(n.title)}">${esc(n.title)}</div>
         ${renderNodeSubsteps(n)}
         ${renderNodeModelPicker(n)}
+        ${renderStageAutoStartHtml(n, "stage-auto-start-row")}
         ${renderStageActionsHtml(n, "node-stage-actions")}
         ${renderColdReviewControls(n)}
         <div class="node-footer">${footerHtml}</div>
@@ -2308,6 +2420,7 @@
         <div class="insp-section">
           <h3>Stage Model &amp; Controls</h3>
           ${buildRolePickerHtml(activePr, { key: n.role_key, label: n.owner })}
+          ${renderStageAutoStartHtml(n, "stage-auto-start-row")}
           ${renderStageActionsHtml(n, "insp-stage-actions")}
         </div>
       `;
@@ -2455,6 +2568,7 @@
     }
     bindModelSelectContainer(els.inspBody, d.project && d.project.version ? d.project.version : "");
     bindStageActionButtons(els.inspBody);
+    bindStageAutoStartToggles(els.inspBody);
 
     els.inspBody.querySelectorAll(".run-item").forEach((el) => {
       el.addEventListener("click", () => {
@@ -2660,12 +2774,18 @@
           state.prFeedback = snap.error || "Failed to toggle Auto-Start";
           state.prFeedbackType = "err";
         } else {
+          if (state.data) state.data.automation = snap;
           if (els.autoStartWrap) els.autoStartWrap.classList.toggle("armed", Boolean(snap.enabled));
           if (els.autoStartLabel) els.autoStartLabel.textContent = snap.enabled ? "Auto-Start: ON" : "Auto-Start PRs";
           state.prFeedback = snap.enabled
-            ? "Auto-Start armed: new open vX.Y.Z-spec PRs on GitHub will launch Software Architect -> Orchestrator automatically."
+            ? "Auto-Start armed: new open vX.Y.Z-spec PRs on GitHub will launch Product Manager automatically."
             : "Auto-Start disabled.";
           state.prFeedbackType = snap.enabled ? "ok" : "";
+          if (state.data) {
+            renderDelegationView(state.data);
+            renderDAG(state.data);
+            renderInspector(state.data);
+          }
         }
         renderPrLaunchBar();
       } catch (err) {

@@ -3362,5 +3362,108 @@ html, body {
   gap: 8px;
 }
 
+/* Per-Stage Auto-Start Toggle (PM, Software Architect, Orchestrator) */
+.stage-auto-start-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border);
+}
+
+.stage-auto-start-row.armed {
+  background: rgba(20, 184, 166, 0.12);
+  border-color: rgba(45, 212, 191, 0.42);
+}
+
+.stage-auto-start-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.stage-auto-start-row.armed .stage-auto-start-toggle {
+  color: #5eead4;
+}
+
+.stage-auto-start-input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+.stage-auto-switch {
+  position: relative;
+  display: inline-block;
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.28);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  transition: background 0.16s ease, border-color 0.16s ease;
+  flex-shrink: 0;
+}
+
+.stage-auto-switch::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #cbd5e1;
+  transition: transform 0.16s ease, background 0.16s ease;
+}
+
+.stage-auto-start-input:checked + .stage-auto-switch {
+  background: rgba(20, 184, 166, 0.55);
+  border-color: #2dd4bf;
+}
+
+.stage-auto-start-input:checked + .stage-auto-switch::after {
+  transform: translateX(12px);
+  background: #f0fdfa;
+}
+
+.stage-auto-pill {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+}
+
+.stage-auto-start-row.armed .stage-auto-pill {
+  color: #5eead4;
+  border-color: rgba(45, 212, 191, 0.45);
+  background: rgba(20, 184, 166, 0.18);
+}
+
+.stage-auto-start-row.compact {
+  margin-top: 0;
+  padding: 2px 6px;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.stage-auto-start-row.compact .stage-auto-pill {
+  display: none;
+}
+
+
 
 

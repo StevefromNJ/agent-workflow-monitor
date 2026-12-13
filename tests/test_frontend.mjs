@@ -371,6 +371,11 @@ function createMockRuntime(customStateOverrides = {}) {
   };
 
   let automationEnabled = false;
+  const automationStages = {
+    "PRODUCT-MANAGER": false,
+    "SOFTWARE-ARCHITECT": false,
+    ORCHESTRATOR: false,
+  };
   let pmMessages = [
     {
       role: "assistant",
@@ -412,7 +417,7 @@ function createMockRuntime(customStateOverrides = {}) {
       ue_playtest_config: "Development",
       use_win_mirror: false,
     },
-    automation: { enabled: automationEnabled, running: false },
+    automation: { enabled: automationEnabled, running: false, stages: { ...automationStages } },
     watchdog: { state: "RUNNING", heartbeat_seq: 12, tick_ms: 420, disk_free_gb: { repo: 800.5 } },
     watchdog_health: { healthy: true, version: "5.1.0", state: "RUNNING", pid_alive: true, stale: false },
     summary: { running: 1, completed: 1, ready: 2, blocked: 0, failed: 0, total: 4 },
@@ -653,8 +658,18 @@ function createMockRuntime(customStateOverrides = {}) {
       return { ok: true, status: 200, json: async () => ({ ok: true, action: body.action, stage: body.stage_id, pid: 4242 }) };
     }
     if (url === "/api/automation" && method === "POST") {
-      automationEnabled = Boolean(body.enabled);
-      return { ok: true, status: 200, json: async () => ({ enabled: automationEnabled }) };
+      if (body.stage) {
+        automationStages[body.stage] = Boolean(body.enabled);
+        if (body.stage === "PRODUCT-MANAGER") automationEnabled = Boolean(body.enabled);
+      } else {
+        automationEnabled = Boolean(body.enabled);
+        automationStages["PRODUCT-MANAGER"] = automationEnabled;
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ enabled: automationEnabled, stages: { ...automationStages } }),
+      };
     }
     if (url.startsWith("/api/log")) {
       return { ok: true, status: 200, json: async () => ({ content: "[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=PASS findings=0" }) };
@@ -1256,4 +1271,51 @@ test("Default Models drawer opens, updates provider/model options, persists defa
   // Close drawer
   doc.getElementById("btn-defaults-close").click();
   assert.ok(drawer.classList.contains("collapsed"));
+});
+
+test("Primary stages (PM, Software Architect, Orchestrator) render Auto-start toggles and call /api/automation", async () => {
+  const { doc, apiCalls, flush } = createMockRuntime();
+  await flush();
+
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  const dag = doc.getElementById("dag-columns");
+
+  // All three primary stages have an Auto-start toggle; ticket node ARCH-001 does not
+  for (const sid of ["PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"]) {
+    const card = dag.querySelector(`.node-card[data-id="${sid}"]`);
+    assert.ok(card, `Expected DAG card for ${sid}`);
+    assert.ok(card.querySelector(`.stage-auto-start-input[data-stage-id="${sid}"]`), `Expected Auto-start toggle on ${sid}`);
+  }
+  const ticketCard = dag.querySelector('.node-card[data-id="ARCH-001"]');
+  assert.ok(ticketCard);
+  assert.equal(ticketCard.querySelectorAll(".stage-auto-start-input").length, 0, "Ticket cards must not have Auto-start toggles");
+
+  // Toggle SOFTWARE-ARCHITECT Auto-start ON
+  const saInput = dag.querySelector('.stage-auto-start-input[data-stage-id="SOFTWARE-ARCHITECT"]');
+  saInput.checked = true;
+  saInput.dispatchEvent({ type: "change" });
+  await flush();
+  const saCall = apiCalls.find((c) => c.url === "/api/automation" && c.body?.stage === "SOFTWARE-ARCHITECT");
+  assert.ok(saCall && saCall.body.enabled === true, "Expected POST /api/automation for SOFTWARE-ARCHITECT");
+  assert.ok(
+    dag.querySelector('.stage-auto-start-row[data-auto-stage="SOFTWARE-ARCHITECT"]').classList.contains("armed"),
+    "SOFTWARE-ARCHITECT Auto-start row should show armed state"
+  );
+
+  // Toggle ORCHESTRATOR Auto-start ON
+  const orchInput = dag.querySelector('.stage-auto-start-input[data-stage-id="ORCHESTRATOR"]');
+  orchInput.checked = true;
+  orchInput.dispatchEvent({ type: "change" });
+  await flush();
+  const orchCall = apiCalls.find((c) => c.url === "/api/automation" && c.body?.stage === "ORCHESTRATOR");
+  assert.ok(orchCall && orchCall.body.enabled === true, "Expected POST /api/automation for ORCHESTRATOR");
+
+  // Toggle PRODUCT-MANAGER Auto-start ON and verify topbar Auto-Start PRs syncs
+  const pmInput = dag.querySelector('.stage-auto-start-input[data-stage-id="PRODUCT-MANAGER"]');
+  pmInput.checked = true;
+  pmInput.dispatchEvent({ type: "change" });
+  await flush();
+  const pmCall = apiCalls.find((c) => c.url === "/api/automation" && c.body?.stage === "PRODUCT-MANAGER");
+  assert.ok(pmCall && pmCall.body.enabled === true, "Expected POST /api/automation for PRODUCT-MANAGER");
+  assert.equal(doc.getElementById("auto-start-prs").checked, true, "Topbar Auto-Start PRs should stay synced with PM Auto-start");
 });

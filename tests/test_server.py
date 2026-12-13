@@ -1350,6 +1350,95 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
 
+    def test_per_stage_auto_start_toggles_and_handoff_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "auto-stages-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.9.1"
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# runner\n", encoding="utf-8")
+            ver.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            auto_file = Path(td) / "auto-start.json"
+            cfg = server.MonitorConfig([repo], [])
+            prev_env = server.os.environ.get("WORKFLOW_AUTO_START_FILE")
+            server.os.environ["WORKFLOW_AUTO_START_FILE"] = str(auto_file)
+            try:
+                # Reset all 3 stage toggles OFF
+                for sid in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
+                    code, _ = server.set_stage_auto_start(cfg, sid, False)
+                    self.assertEqual(code, 200)
+
+                # Simulate PM completed handoff -> awaiting Software Architect
+                (ver / "pipeline-state.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "v0.9.1",
+                            "branch": "v0.9.1-spec",
+                            "pr_number": 21,
+                            "status": "completed",
+                            "phase": "awaiting-architect",
+                            "stages": {
+                                "PRODUCT-MANAGER": {"status": "completed", "run_id": "pm-1"},
+                                "SOFTWARE-ARCHITECT": {"status": "pending"},
+                                "ORCHESTRATOR": {"status": "pending"},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                launched: list[dict[str, object]] = []
+
+                def fake_stage_action(**kwargs: object) -> tuple[int, dict[str, object]]:
+                    launched.append(dict(kwargs))
+                    return 200, {"ok": True, "pid": 5151}
+
+                with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
+                    code, snap = server.set_stage_auto_start(cfg, "SOFTWARE-ARCHITECT", True)
+                self.assertEqual(code, 200)
+                self.assertTrue(snap["stages"]["SOFTWARE-ARCHITECT"])
+                self.assertTrue(auto_file.is_file())
+                self.assertEqual(len(launched), 1)
+                self.assertEqual(launched[0]["stage_id"], "SOFTWARE-ARCHITECT")
+                self.assertEqual(launched[0]["action"], "start")
+
+                # Simulate Software Architect completed handoff -> awaiting Orchestrator
+                (ver / "pipeline-state.json").write_text(
+                    json.dumps(
+                        {
+                            "version": "v0.9.1",
+                            "branch": "v0.9.1-spec",
+                            "pr_number": 21,
+                            "status": "completed",
+                            "phase": "awaiting-orchestrator",
+                            "stages": {
+                                "PRODUCT-MANAGER": {"status": "completed", "run_id": "pm-1"},
+                                "SOFTWARE-ARCHITECT": {"status": "completed", "run_id": "sa-1"},
+                                "ORCHESTRATOR": {"status": "pending"},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
+                    code, snap = server.set_stage_auto_start(cfg, "ORCHESTRATOR", True)
+                self.assertEqual(code, 200)
+                self.assertTrue(snap["stages"]["ORCHESTRATOR"])
+                self.assertEqual(len(launched), 2)
+                self.assertEqual(launched[1]["stage_id"], "ORCHESTRATOR")
+                self.assertEqual(launched[1]["action"], "start")
+
+                # Cleanly disable back to OFF
+                for sid in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
+                    server.set_stage_auto_start(cfg, sid, False)
+            finally:
+                if prev_env is None:
+                    server.os.environ.pop("WORKFLOW_AUTO_START_FILE", None)
+                else:
+                    server.os.environ["WORKFLOW_AUTO_START_FILE"] = prev_env
+
 
 if __name__ == "__main__":
     unittest.main()

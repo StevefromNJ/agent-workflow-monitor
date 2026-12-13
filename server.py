@@ -59,12 +59,71 @@ _GH_REPOS_LOCK = threading.Lock()
 _GH_REPOS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 GH_REPOS_CACHE_TTL_SEC = 60.0
 
+PRIMARY_AUTO_START_STAGES: tuple[str, ...] = ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR")
+_AUTO_START_STAGE_ALIASES: dict[str, str] = {
+    "pm": "PRODUCT-MANAGER",
+    "product-manager": "PRODUCT-MANAGER",
+    "product_manager": "PRODUCT-MANAGER",
+    "sa": "SOFTWARE-ARCHITECT",
+    "architect": "SOFTWARE-ARCHITECT",
+    "software-architect": "SOFTWARE-ARCHITECT",
+    "software_architect": "SOFTWARE-ARCHITECT",
+    "orch": "ORCHESTRATOR",
+    "orchestrator": "ORCHESTRATOR",
+}
+
+
+def auto_start_config_path() -> Path:
+    """Path where per-stage Auto-Start flags are persisted so pipeline.py and server.py stay in sync."""
+    explicit = os.environ.get("WORKFLOW_AUTO_START_FILE", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else (Path.home() / ".config")
+    return base / "agent-workflow-monitor" / "auto-start.json"
+
+
+def _load_persisted_auto_start_stages() -> dict[str, bool]:
+    stages = {sid: False for sid in PRIMARY_AUTO_START_STAGES}
+    path = auto_start_config_path()
+    data: Any = None
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+    raw = data.get("stages") if isinstance(data, dict) else None
+    if isinstance(raw, dict):
+        # Keep PRODUCT-MANAGER PR auto-start off on fresh server boot (safety default); restore handoff stages.
+        for sid in ("SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
+            if sid in raw:
+                stages[sid] = bool(raw[sid])
+    return stages
+
+
+def _save_persisted_auto_start_stages(stages: dict[str, bool]) -> None:
+    path = auto_start_config_path()
+    payload = {
+        "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "stages": {sid: bool(stages.get(sid, False)) for sid in PRIMARY_AUTO_START_STAGES},
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 _AUTO_START_LOCK = threading.Lock()
 _AUTO_START_STATE: dict[str, Any] = {
     "enabled": False,
     "armed_utc": None,
     "seen_keys": set(),
+    "handoff_seen_keys": set(),
     "last_event": None,
+    "stages": _load_persisted_auto_start_stages(),
 }
 AUTO_START_POLL_SEC = 30.0
 
@@ -2276,11 +2335,14 @@ def reset_pm_chat(project_id: str, project_dir: Path, orch_dir: Path) -> tuple[i
 
 def get_automation_snapshot() -> dict[str, Any]:
     with _AUTO_START_LOCK:
+        stages = dict(_AUTO_START_STATE.get("stages") or {sid: False for sid in PRIMARY_AUTO_START_STAGES})
+        stages["PRODUCT-MANAGER"] = bool(_AUTO_START_STATE["enabled"])
         return {
             "enabled": bool(_AUTO_START_STATE["enabled"]),
             "armed_utc": _AUTO_START_STATE["armed_utc"],
             "seen_count": len(_AUTO_START_STATE["seen_keys"]),
             "last_event": _AUTO_START_STATE["last_event"],
+            "stages": {sid: bool(stages.get(sid, False)) for sid in PRIMARY_AUTO_START_STAGES},
         }
 
 
@@ -2289,12 +2351,16 @@ def _pr_seen_key(project_id: str, pr: dict[str, Any]) -> str:
 
 
 def set_automation_enabled(config: MonitorConfig, enabled: bool) -> dict[str, Any]:
-    """Enable or disable automatic pipeline start for newly detected open vX.Y.Z-spec PRs."""
+    """Enable or disable automatic pipeline start (Product Manager stage) for newly detected open vX.Y.Z-spec PRs."""
     if not enabled:
         with _AUTO_START_LOCK:
             _AUTO_START_STATE["enabled"] = False
             _AUTO_START_STATE["armed_utc"] = None
             _AUTO_START_STATE["seen_keys"] = set()
+            _AUTO_START_STATE.setdefault("stages", {sid: False for sid in PRIMARY_AUTO_START_STAGES})
+            _AUTO_START_STATE["stages"]["PRODUCT-MANAGER"] = False
+            stages_copy = dict(_AUTO_START_STATE["stages"])
+        _save_persisted_auto_start_stages(stages_copy)
         with _CACHE_LOCK:
             _CACHE.clear()
         return get_automation_snapshot()
@@ -2316,9 +2382,121 @@ def set_automation_enabled(config: MonitorConfig, enabled: bool) -> dict[str, An
         _AUTO_START_STATE["enabled"] = True
         _AUTO_START_STATE["armed_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         _AUTO_START_STATE["seen_keys"] = seen
+        _AUTO_START_STATE.setdefault("stages", {sid: False for sid in PRIMARY_AUTO_START_STAGES})
+        _AUTO_START_STATE["stages"]["PRODUCT-MANAGER"] = True
+        stages_copy = dict(_AUTO_START_STATE["stages"])
+    _save_persisted_auto_start_stages(stages_copy)
     with _CACHE_LOCK:
         _CACHE.clear()
     return get_automation_snapshot()
+
+
+def normalize_auto_start_stage(raw_stage: str) -> str | None:
+    key = str(raw_stage or "").strip().lower()
+    return _AUTO_START_STAGE_ALIASES.get(key)
+
+
+def set_stage_auto_start(config: MonitorConfig, stage_id: str, enabled: bool) -> tuple[int, dict[str, Any]]:
+    """Enable or disable Auto-Start for one primary pipeline stage (PRODUCT-MANAGER, SOFTWARE-ARCHITECT, ORCHESTRATOR)."""
+    norm = normalize_auto_start_stage(stage_id)
+    if not norm:
+        return HTTPStatus.BAD_REQUEST, {"error": f"Unsupported auto-start stage '{stage_id}'. Expected PRODUCT-MANAGER, SOFTWARE-ARCHITECT, or ORCHESTRATOR."}
+    if norm == "PRODUCT-MANAGER":
+        return HTTPStatus.OK, set_automation_enabled(config, enabled)
+
+    with _AUTO_START_LOCK:
+        _AUTO_START_STATE.setdefault("stages", {sid: False for sid in PRIMARY_AUTO_START_STAGES})
+        _AUTO_START_STATE["stages"][norm] = bool(enabled)
+        if not enabled:
+            _AUTO_START_STATE["handoff_seen_keys"] = {
+                k for k in _AUTO_START_STATE.get("handoff_seen_keys", set()) if f":{norm}:" not in k
+            }
+        stages_copy = dict(_AUTO_START_STATE["stages"])
+    _save_persisted_auto_start_stages(stages_copy)
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+    if enabled:
+        check_and_auto_start_handoffs(config)
+
+    return HTTPStatus.OK, get_automation_snapshot()
+
+
+def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]:
+    """Auto-start SOFTWARE-ARCHITECT or ORCHESTRATOR when their upstream stage has completed handoff."""
+    with _AUTO_START_LOCK:
+        stages_cfg = dict(_AUTO_START_STATE.get("stages") or {})
+        sa_auto = bool(stages_cfg.get("SOFTWARE-ARCHITECT"))
+        orch_auto = bool(stages_cfg.get("ORCHESTRATOR"))
+    if not (sa_auto or orch_auto):
+        return []
+
+    started_events: list[dict[str, Any]] = []
+    for proj in config.get_projects():
+        if not proj.get("local_cloned") or not proj.get("path"):
+            continue
+        p_dir = Path(proj["path"])
+        if not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
+            continue
+        o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
+        if not o_dir.is_dir():
+            continue
+        for ver_dir in sorted(o_dir.iterdir()):
+            if not ver_dir.is_dir() or ver_dir.name == "active":
+                continue
+            pstate = safe_read_json(ver_dir / "pipeline-state.json")
+            if not isinstance(pstate, dict):
+                continue
+            rpid = pstate.get("runner_pid")
+            if pstate.get("status") == "running" and isinstance(rpid, int) and pid_alive(rpid):
+                continue
+            stages = pstate.get("stages") or {}
+            version = str(pstate.get("version") or ver_dir.name)
+            branch = str(pstate.get("branch") or f"{version}-spec")
+            pr_num = pstate.get("pr_number")
+            pr_int = int(pr_num) if pr_num not in (None, "") else None
+
+            candidates: list[tuple[str, str, str]] = []
+            pm_st = stages.get("PRODUCT-MANAGER") or {}
+            sa_st = stages.get("SOFTWARE-ARCHITECT") or {}
+            orch_st = stages.get("ORCHESTRATOR") or {}
+
+            if sa_auto and pm_st.get("status") == "completed" and str(sa_st.get("status") or "pending") in ("pending", ""):
+                candidates.append(("SOFTWARE-ARCHITECT", "software-architect", str(pm_st.get("run_id") or pstate.get("updated_utc") or "")))
+            elif orch_auto and sa_st.get("status") == "completed" and str(orch_st.get("status") or "pending") in ("pending", ""):
+                candidates.append(("ORCHESTRATOR", "orchestrator", str(sa_st.get("run_id") or pstate.get("updated_utc") or "")))
+
+            for target_stage, role_key, upstream_token in candidates:
+                hkey = f"{proj['id']}:{version}:{target_stage}:{upstream_token}"
+                with _AUTO_START_LOCK:
+                    seen_h = _AUTO_START_STATE.setdefault("handoff_seen_keys", set())
+                    if hkey in seen_h:
+                        continue
+                    seen_h.add(hkey)
+                status_code, resp = run_stage_action(
+                    project_dir=p_dir,
+                    orch_dir=o_dir,
+                    version=version,
+                    stage_id=target_stage,
+                    action="start",
+                    branch=branch,
+                    pr_number=pr_int,
+                    role=role_key,
+                )
+                ev = {
+                    "time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "project": proj["id"],
+                    "pr_number": pr_int,
+                    "version": version,
+                    "stage": target_stage,
+                    "started": status_code == HTTPStatus.OK,
+                    "pid": resp.get("pid"),
+                    "error": resp.get("error", ""),
+                }
+                with _AUTO_START_LOCK:
+                    _AUTO_START_STATE["last_event"] = ev
+                started_events.append(ev)
+    return started_events
 
 
 def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = True) -> list[dict[str, Any]]:
@@ -2374,6 +2552,7 @@ def _automation_watcher_loop(config: MonitorConfig, stop_event: threading.Event)
     while not stop_event.wait(AUTO_START_POLL_SEC):
         try:
             check_and_auto_start_new_prs(config, force_refresh=True)
+            check_and_auto_start_handoffs(config)
         except Exception:
             continue
 
@@ -5002,6 +5181,18 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/automation":
+            if body.get("stage"):
+                status_code, resp = set_stage_auto_start(self.config, str(body["stage"]), bool(body.get("enabled")))
+                self.send_json(resp, status=status_code)
+                return
+            if isinstance(body.get("stages"), dict):
+                for raw_st, val in body["stages"].items():
+                    status_code, resp = set_stage_auto_start(self.config, str(raw_st), bool(val))
+                    if status_code != HTTPStatus.OK:
+                        self.send_json(resp, status=status_code)
+                        return
+                self.send_json(get_automation_snapshot())
+                return
             enabled = bool(body.get("enabled"))
             snap = set_automation_enabled(self.config, enabled)
             self.send_json(snap)
