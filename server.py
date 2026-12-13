@@ -2025,6 +2025,335 @@ def get_agent_chat_state(
     }
 
 
+_SLASH_CMD_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
+_SLASH_CMD_LOCK = threading.Lock()
+_SLASH_CMD_TTL_SEC = 60.0
+
+_BUILTIN_SLASH_COMMANDS: tuple[dict[str, str], ...] = (
+    {"name": "help", "description": "List available pi.dev slash commands (extensions, prompts, skills, built-ins)", "source": "builtin"},
+    {"name": "new", "description": "Start a fresh chat session with this agent", "source": "builtin"},
+    {"name": "clear", "description": "Clear chat history and start a fresh session", "source": "builtin"},
+    {"name": "compact", "description": "Compact the current pi.dev session context (usage: /compact [instructions])", "source": "builtin"},
+    {"name": "model", "description": "Switch active provider/model for this agent (usage: /model [provider/]model)", "source": "builtin"},
+    {"name": "thinking", "description": "Set thinking level (usage: /thinking off|minimal|low|medium|high|xhigh)", "source": "builtin"},
+)
+
+
+def _extract_frontmatter_desc(md_path: Path) -> str:
+    try:
+        head = md_path.read_text(encoding="utf-8", errors="replace")[:1500]
+    except OSError:
+        return ""
+    if head.startswith("---"):
+        end = head.find("\n---", 3)
+        if end != -1:
+            fm = head[3:end]
+            m = re.search(r"^description:\s*(.+)$", fm, re.MULTILINE)
+            if m:
+                return m.group(1).strip().strip('"').strip("'")
+    for line in head.splitlines():
+        s = line.strip().lstrip("#").strip()
+        if s and not s.startswith("---"):
+            return s[:160]
+    return ""
+
+
+def _scan_local_slash_commands(project_dir: Path | None) -> list[dict[str, str]]:
+    """Fast filesystem scan for pi.dev prompt templates and skills (used as fallback or merge)."""
+    found: dict[str, dict[str, str]] = {}
+    prompt_dirs: list[Path] = [Path.home() / ".pi" / "agent" / "prompts"]
+    skill_dirs: list[Path] = [
+        Path.home() / ".pi" / "agent" / "skills",
+        Path.home() / ".agents" / "skills",
+    ]
+    if project_dir and project_dir.is_dir():
+        prompt_dirs.append(project_dir / ".pi" / "prompts")
+        prompt_dirs.append(project_dir / "prompts")
+        skill_dirs.append(project_dir / ".pi" / "skills")
+        skill_dirs.append(project_dir / "skills")
+
+    for pdir in prompt_dirs:
+        if not pdir.is_dir():
+            continue
+        for fp in sorted(pdir.glob("*.md")):
+            name = fp.stem
+            if name and name not in found:
+                found[name] = {
+                    "name": name,
+                    "description": _extract_frontmatter_desc(fp) or f"Prompt template ({fp.name})",
+                    "source": "prompt",
+                }
+
+    for sdir in skill_dirs:
+        if not sdir.is_dir():
+            continue
+        for child in sorted(sdir.iterdir()):
+            skill_md = child / "SKILL.md" if child.is_dir() else (child if child.name == "SKILL.md" else None)
+            if skill_md and skill_md.is_file():
+                sname = f"skill:{child.name if child.is_dir() else child.parent.name}"
+                if sname not in found:
+                    found[sname] = {
+                        "name": sname,
+                        "description": _extract_frontmatter_desc(skill_md) or f"Skill ({sname})",
+                        "source": "skill",
+                    }
+
+    return list(found.values())
+
+
+def _query_pi_rpc_commands(project_dir: Path | None, agent_id: str) -> list[dict[str, str]]:
+    """Ask pi / pi-profile via `--mode rpc` `get_commands` for live extension, prompt, and skill commands."""
+    aid = _normalize_agent_id(agent_id)
+    has_local = bool(project_dir is not None and project_dir.is_dir())
+    work_dir = project_dir if has_local and project_dir is not None else Path.home()
+    pf = _find_profile_json(project_dir if has_local else None, aid)
+    use_pi_profile = bool(aid != "default" and shutil.which("pi-profile") and pf is not None)
+    if use_pi_profile:
+        cmd = ["pi-profile", aid, "--", "--mode", "rpc", "--no-session", "--approve"]
+    else:
+        pi_bin = shutil.which("pi")
+        if not pi_bin:
+            return []
+        cmd = [pi_bin, "--mode", "rpc", "--no-session", "--approve"]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(work_dir),
+            input='{"id":"cmd-list","type":"get_commands"}\n',
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+
+    out: list[dict[str, str]] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("type") == "response" and obj.get("command") == "get_commands" and obj.get("success"):
+            cmds = (obj.get("data") or {}).get("commands") or []
+            for item in cmds:
+                if not isinstance(item, dict) or not item.get("name"):
+                    continue
+                out.append({
+                    "name": str(item["name"]).lstrip("/"),
+                    "description": str(item.get("description") or "").strip(),
+                    "source": str(item.get("source") or "extension"),
+                })
+            break
+    return out
+
+
+def list_agent_slash_commands(
+    project_dir: Path | None,
+    agent_id: str = "default",
+    force_refresh: bool = False,
+) -> list[dict[str, str]]:
+    """Return merged built-in + live pi.dev (extension/prompt/skill) slash commands for Agent Hub."""
+    aid = _normalize_agent_id(agent_id)
+    cache_key = f"{str(project_dir.resolve()) if (project_dir and project_dir.is_dir()) else 'home'}:{aid}"
+    now = time.time()
+    if not force_refresh:
+        with _SLASH_CMD_LOCK:
+            cached = _SLASH_CMD_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < _SLASH_CMD_TTL_SEC:
+                return cached[1]
+
+    merged: dict[str, dict[str, str]] = {}
+    for b in _BUILTIN_SLASH_COMMANDS:
+        merged[b["name"]] = dict(b)
+    for item in _query_pi_rpc_commands(project_dir, aid):
+        merged[item["name"]] = item
+    for item in _scan_local_slash_commands(project_dir):
+        merged.setdefault(item["name"], item)
+
+    source_rank = {"prompt": 0, "skill": 1, "extension": 2, "builtin": 3}
+    result = sorted(merged.values(), key=lambda c: (source_rank.get(c.get("source", ""), 9), c["name"].lower()))
+    with _SLASH_CMD_LOCK:
+        _SLASH_CMD_CACHE[cache_key] = (now, result)
+    return result
+
+
+def _handle_builtin_slash_command(
+    project_id: str,
+    aid: str,
+    project_dir: Path | None,
+    eff_orch: Path | None,
+    msg: str,
+    eff_provider: str,
+    eff_model: str,
+    eff_thinking: str,
+) -> tuple[int, dict[str, Any]] | None:
+    """Handle interactive pi.dev session slash commands (/new, /clear, /compact, /model, /thinking, /help)."""
+    if not msg.startswith("/"):
+        return None
+    parts = msg[1:].strip().split(None, 1)
+    if not parts:
+        return None
+    cmd_name = parts[0].lower()
+    arg_str = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd_name in ("new", "clear"):
+        _, st = reset_agent_chat(project_id, aid, project_dir, eff_orch)
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        hist = _read_agent_history(eff_orch, project_id, aid)
+        label = st.get("label", aid) if isinstance(st, dict) else aid
+        hist["messages"].append({
+            "id": f"a-{int(time.time() * 1000)}",
+            "role": "assistant",
+            "text": f"Started a fresh session for **{label}** (`/{cmd_name}`).",
+            "utc": now_utc,
+            "model": "slash-command",
+        })
+        _write_agent_history(eff_orch, project_id, aid, hist)
+        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
+
+    if cmd_name in ("help", "commands"):
+        cmds = list_agent_slash_commands(project_dir, aid)
+        lines = ["**Available `pi.dev` Slash Commands:**", ""]
+        for c in cmds:
+            desc = f" — {c['description']}" if c.get("description") else ""
+            lines.append(f"- `/{c['name']}` *({c.get('source', 'cmd')})*{desc}")
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        hist = _read_agent_history(eff_orch, project_id, aid)
+        hist["messages"].append({"id": f"u-{int(time.time() * 1000)}", "role": "user", "text": msg, "utc": now_utc})
+        hist["messages"].append({
+            "id": f"a-{int(time.time() * 1000) + 1}",
+            "role": "assistant",
+            "text": "\n".join(lines),
+            "utc": now_utc,
+            "model": "slash-command",
+        })
+        _write_agent_history(eff_orch, project_id, aid, hist)
+        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
+
+    if cmd_name == "thinking":
+        lvl = arg_str.lower()
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if lvl not in VALID_THINKING_LEVELS:
+            reply = f"Usage: `/thinking <{'|'.join(VALID_THINKING_LEVELS)}>` (current: `{eff_thinking}`)"
+        else:
+            eff_thinking = lvl
+            chat_key = _agent_chat_key(project_id, aid)
+            with _PM_CHAT_LOCK:
+                rec = _PM_CHAT_ACTIVE.setdefault(chat_key, {"busy": False})
+                rec["model_cfg"] = {"provider": eff_provider, "model": eff_model, "thinking": eff_thinking}
+            reply = f"Set thinking level to **`{eff_thinking}`** (active: `{eff_provider}/{eff_model} ({eff_thinking})`)."
+        hist = _read_agent_history(eff_orch, project_id, aid)
+        hist["messages"].append({"id": f"u-{int(time.time() * 1000)}", "role": "user", "text": msg, "utc": now_utc})
+        hist["messages"].append({
+            "id": f"a-{int(time.time() * 1000) + 1}",
+            "role": "assistant",
+            "text": reply,
+            "utc": now_utc,
+            "model": f"{eff_provider}/{eff_model} ({eff_thinking})",
+        })
+        _write_agent_history(eff_orch, project_id, aid, hist)
+        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
+
+    if cmd_name == "model":
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not arg_str:
+            reply = f"Active model: **`{eff_provider}/{eff_model}`** (thinking: `{eff_thinking}`). Usage: `/model [provider/]model[:thinking]`"
+        else:
+            spec = arg_str
+            if ":" in spec:
+                spec_part, th_part = spec.rsplit(":", 1)
+                if th_part.strip().lower() in VALID_THINKING_LEVELS:
+                    eff_thinking = th_part.strip().lower()
+                    spec = spec_part
+            if "/" in spec:
+                p_part, m_part = spec.split("/", 1)
+                eff_provider = p_part.strip() or eff_provider
+                eff_model = m_part.strip() or eff_model
+            else:
+                eff_model = spec.strip()
+            chat_key = _agent_chat_key(project_id, aid)
+            with _PM_CHAT_LOCK:
+                rec = _PM_CHAT_ACTIVE.setdefault(chat_key, {"busy": False})
+                rec["model_cfg"] = {"provider": eff_provider, "model": eff_model, "thinking": eff_thinking}
+            reply = f"Switched model to **`{eff_provider}/{eff_model}`** (thinking: `{eff_thinking}`)."
+        hist = _read_agent_history(eff_orch, project_id, aid)
+        hist["messages"].append({"id": f"u-{int(time.time() * 1000)}", "role": "user", "text": msg, "utc": now_utc})
+        hist["messages"].append({
+            "id": f"a-{int(time.time() * 1000) + 1}",
+            "role": "assistant",
+            "text": reply,
+            "utc": now_utc,
+            "model": f"{eff_provider}/{eff_model} ({eff_thinking})",
+        })
+        _write_agent_history(eff_orch, project_id, aid, hist)
+        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
+
+    if cmd_name == "compact":
+        hist = _read_agent_history(eff_orch, project_id, aid)
+        session_file_str = str(hist.get("session_file") or "").strip()
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if not session_file_str or not Path(session_file_str).is_file():
+            reply = "No active session file to compact yet. Send a message first."
+        else:
+            has_local = bool(project_dir is not None and project_dir.is_dir())
+            work_dir = project_dir if has_local and project_dir is not None else Path.home()
+            pf = _find_profile_json(project_dir if has_local else None, aid)
+            use_pi_profile = bool(aid != "default" and shutil.which("pi-profile") and pf is not None)
+            rpc_cmd = (
+                ["pi-profile", aid, "--", "--mode", "rpc", "--session", session_file_str, "--provider", eff_provider, "--model", eff_model, "--approve"]
+                if use_pi_profile
+                else [shutil.which("pi") or "pi", "--mode", "rpc", "--session", session_file_str, "--provider", eff_provider, "--model", eff_model, "--approve"]
+            )
+            payload: dict[str, Any] = {"id": "compact-1", "type": "compact"}
+            if arg_str:
+                payload["customInstructions"] = arg_str
+            try:
+                proc = subprocess.run(
+                    rpc_cmd,
+                    cwd=str(work_dir),
+                    input=json.dumps(payload) + "\n",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=90,
+                    check=False,
+                )
+                reply = "Session compaction completed."
+                for raw_l in proc.stdout.splitlines():
+                    try:
+                        ev = json.loads(raw_l)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") == "response" and ev.get("command") == "compact":
+                        if not ev.get("success"):
+                            reply = f"Compaction failed: {ev.get('error') or 'unknown error'}"
+                        else:
+                            d_res = ev.get("data") or {}
+                            tok = d_res.get("tokensBefore")
+                            reply = f"Session compacted{f' (from {tok} tokens)' if tok else ''}."
+                        break
+            except Exception as exc:
+                reply = f"Compaction error: {exc}"
+        hist["messages"].append({"id": f"u-{int(time.time() * 1000)}", "role": "user", "text": msg, "utc": now_utc})
+        hist["messages"].append({
+            "id": f"a-{int(time.time() * 1000) + 1}",
+            "role": "assistant",
+            "text": reply,
+            "utc": now_utc,
+            "model": f"{eff_provider}/{eff_model} ({eff_thinking})",
+        })
+        _write_agent_history(eff_orch, project_id, aid, hist)
+        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
+
+    return None
+
+
 def send_agent_chat_message(
     project_id: str,
     agent_id: str,
@@ -2051,6 +2380,24 @@ def send_agent_chat_message(
     eff_model = model.strip() or defaults["model"]
     eff_thinking = thinking.strip().lower() or defaults["thinking"]
     chat_key = _agent_chat_key(project_id, aid)
+
+    with _PM_CHAT_LOCK:
+        cur = _PM_CHAT_ACTIVE.get(chat_key)
+        if cur and cur.get("busy"):
+            return HTTPStatus.CONFLICT, {"error": f"Agent '{aid}' is already responding to a message."}
+
+    builtin_resp = _handle_builtin_slash_command(
+        project_id,
+        aid,
+        project_dir if has_local else None,
+        eff_orch,
+        msg,
+        eff_provider,
+        eff_model,
+        eff_thinking,
+    )
+    if builtin_resp is not None:
+        return builtin_resp
 
     with _PM_CHAT_LOCK:
         cur = _PM_CHAT_ACTIVE.get(chat_key)
@@ -2092,14 +2439,16 @@ def send_agent_chat_message(
         }
         _PM_CHAT_ACTIVE[chat_key] = active_rec
 
+    # Keep prompt_to_send untouched (starting with `/` for pi.dev slash commands, prompt templates,
+    # skills, and extension commands) by passing first-turn profile instructions via --append-system-prompt.
     prompt_to_send = msg
+    append_sys_prompt = ""
     if is_first_turn and aid != "default":
         instr = _load_agent_profile_instructions(project_dir if has_local else None, aid)
         if instr:
-            prompt_to_send = (
+            append_sys_prompt = (
                 f"## Role Profile Instructions ({aid})\n\n{instr}\n\n"
-                "Note: You are chatting interactively with the project owner inside Agent Workflow Monitor.\n\n---\n\n"
-                f"Owner message:\n{msg}"
+                "Note: You are chatting interactively with the project owner inside Agent Workflow Monitor."
             )
 
     pf = _find_profile_json(project_dir if has_local else None, aid)
@@ -2119,8 +2468,6 @@ def send_agent_chat_message(
             "--thinking",
             eff_thinking,
             "--approve",
-            "--",
-            prompt_to_send,
         ]
     else:
         pi_bin = shutil.which("pi") or "pi"
@@ -2136,9 +2483,10 @@ def send_agent_chat_message(
             "--thinking",
             eff_thinking,
             "--approve",
-            "--",
-            prompt_to_send,
         ]
+    if append_sys_prompt:
+        cmd.extend(["--append-system-prompt", append_sys_prompt])
+    cmd.extend(["--", prompt_to_send])
 
     def _worker() -> None:
         env = os.environ.copy()
@@ -4660,6 +5008,14 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             p_dir = Path(proj["path"]) if proj.get("path") else None
             o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
             self.send_json({"profiles": list_agent_chat_profiles(proj["id"], p_dir, o_dir)})
+            return
+
+        if path == "/api/agent-chat/commands":
+            proj, _ = self.config.resolve_project(project_id)
+            agent_id = qs.get("agent", ["default"])[0]
+            refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            self.send_json({"commands": list_agent_slash_commands(p_dir, agent_id, force_refresh=refresh)})
             return
 
         if path == "/api/agent-chat":

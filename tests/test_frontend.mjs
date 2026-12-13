@@ -620,8 +620,27 @@ function createMockRuntime(customStateOverrides = {}) {
         }),
       };
     }
+    if (url.startsWith("/api/agent-chat/commands")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          commands: [
+            { name: "start-agent-monitor-workflow", description: "Start or restart the workflow monitor", source: "prompt" },
+            { name: "skill:grill-me", description: "Relentless interview to sharpen a plan", source: "skill" },
+            { name: "antigravity.doctor", description: "Antigravity ACP diagnostics", source: "extension" },
+            { name: "model", description: "Switch active provider/model", source: "builtin" },
+            { name: "thinking", description: "Set thinking level", source: "builtin" },
+            { name: "new", description: "Start a fresh session", source: "builtin" },
+          ],
+        }),
+      };
+    }
     if (url.startsWith("/api/agent-chat/send") && method === "POST") {
       hubMessages = [...hubMessages, { role: "user", text: body.message, ts: "2026-12-13T00:56:00Z" }];
+      const nextDefaults = body.message.startsWith("/model openai-codex/gpt-6.3-astra:low")
+        ? { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "low" }
+        : { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
       return {
         ok: true,
         status: 200,
@@ -630,7 +649,7 @@ function createMockRuntime(customStateOverrides = {}) {
           busy: false,
           label: "Product Manager",
           description: "Spec & look-lock PM",
-          defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+          defaults: nextDefaults,
           messages: hubMessages,
         }),
       };
@@ -1017,4 +1036,48 @@ test("Mobile navigation bar and collapsible hub summary toggle", async () => {
 
   doc.querySelector('.mobile-nav-btn[data-view="pipeline"]').click();
   assert.equal(shell.dataset.page, "pipeline");
+});
+
+test("Agent Hub pi.dev slash command autocomplete, keyboard selection, and /model sync", async () => {
+  const { doc, apiCalls, flush } = createMockRuntime();
+  await flush();
+
+  // Open Agent Hub -> loads /api/agent-chat/commands
+  doc.querySelector('.page-switch-btn[data-page="agents"]').click();
+  await flush();
+  assert.ok(apiCalls.some((c) => c.url.startsWith("/api/agent-chat/commands")));
+
+  const input = doc.getElementById("hub-chat-input");
+  const menu = doc.getElementById("hub-slash-menu");
+
+  // Typing "/" opens slash command autocomplete with extension/prompt/skill/builtin badges
+  input.value = "/";
+  input.dispatchEvent({ type: "input" });
+  assert.equal(menu.style.display, "flex");
+  assert.match(menu.innerHTML, /\/antigravity\.doctor/);
+  assert.match(menu.innerHTML, /\/skill:grill-me/);
+  assert.match(menu.innerHTML, /\/start-agent-monitor-workflow/);
+
+  // Typing "/ant" filters down to antigravity.doctor; Tab selects it and closes menu
+  input.value = "/ant";
+  input.dispatchEvent({ type: "input" });
+  assert.equal(menu.querySelectorAll(".hub-slash-item").length, 1);
+  input.dispatchEvent({ type: "keydown", key: "Tab" });
+  assert.equal(input.value, "/antigravity.doctor ");
+  assert.equal(menu.style.display, "none");
+
+  // Escape closes an open menu
+  input.value = "/";
+  input.dispatchEvent({ type: "input" });
+  assert.equal(menu.style.display, "flex");
+  input.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.equal(menu.style.display, "none");
+
+  // Sending /model syncs Agent Hub provider/model/thinking dropdowns
+  input.value = "/model openai-codex/gpt-6.3-astra:low";
+  doc.getElementById("btn-hub-send").click();
+  await flush();
+  assert.equal(doc.getElementById("hub-sel-provider").value, "openai-codex");
+  assert.equal(doc.getElementById("hub-sel-model").value, "gpt-6.3-astra");
+  assert.equal(doc.getElementById("hub-sel-thinking").value, "low");
 });

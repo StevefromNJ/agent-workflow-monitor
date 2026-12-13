@@ -1213,6 +1213,115 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(cr["findings"], 0)
             self.assertIn("Spec verified clean", cr["summary"])
 
+    def test_agent_hub_slash_command_discovery_builtins_and_raw_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "slash-demo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            (repo / ".pi" / "prompts").mkdir(parents=True)
+            (repo / ".pi" / "skills" / "my-skill").mkdir(parents=True)
+            (repo / ".pi" / "profiles").mkdir(parents=True)
+            orch.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            (repo / ".pi" / "prompts" / "my-deploy.md").write_text(
+                "---\ndescription: Deploy staging build\n---\nDeploy now.\n", encoding="utf-8"
+            )
+            (repo / ".pi" / "skills" / "my-skill" / "SKILL.md").write_text(
+                "---\ndescription: Custom repo skill\n---\nInstructions.\n", encoding="utf-8"
+            )
+            (repo / ".pi" / "profiles" / "product-manager.json").write_text(
+                json.dumps({"label": "Product Manager", "instructions": "Follow PM rules."}),
+                encoding="utf-8",
+            )
+
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = server.MonitorConfig([repo], [])
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                hdrs = {"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN}
+
+                # 1. Discovery merges RPC extension commands, local prompts/skills, and built-ins
+                fake_rpc = [{"name": "antigravity.doctor", "description": "Antigravity diagnostics", "source": "extension"}]
+                with mock.patch.object(server, "_query_pi_rpc_commands", return_value=fake_rpc):
+                    cmd_res = json.loads(
+                        urllib.request.urlopen(
+                            f"{base}/api/agent-chat/commands?project=slash-demo&agent=product-manager&refresh=1", timeout=3
+                        ).read().decode("utf-8")
+                    )
+                names = {c["name"]: c["source"] for c in cmd_res["commands"]}
+                self.assertEqual(names["antigravity.doctor"], "extension")
+                self.assertEqual(names["my-deploy"], "prompt")
+                self.assertEqual(names["skill:my-skill"], "skill")
+                for b in ("help", "new", "clear", "compact", "model", "thinking"):
+                    self.assertEqual(names[b], "builtin")
+
+                def post_send(msg: str) -> dict:
+                    req = urllib.request.Request(
+                        f"{base}/api/agent-chat/send",
+                        data=json.dumps({"project": "slash-demo", "agent": "product-manager", "message": msg}).encode("utf-8"),
+                        headers=hdrs,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=3) as resp:
+                        self.assertEqual(resp.status, 200)
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # 2. Built-in /help, /model, /thinking, /new commands work instantaneously
+                with mock.patch.object(server, "_query_pi_rpc_commands", return_value=fake_rpc):
+                    help_st = post_send("/help")
+                self.assertIn("/antigravity.doctor", help_st["messages"][-1]["text"])
+
+                mod_st = post_send("/model openai-codex/gpt-6.3-astra:low")
+                self.assertEqual(mod_st["defaults"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"})
+
+                th_st = post_send("/thinking high")
+                self.assertEqual(th_st["defaults"]["thinking"], "high")
+
+                new_st = post_send("/new")
+                self.assertEqual(len(new_st["messages"]), 1)
+                self.assertIn("fresh session", new_st["messages"][0]["text"])
+
+                # 3. Real pi.dev slash command on turn 1 passes profile instructions via --append-system-prompt
+                #    and leaves `/antigravity.doctor` verbatim as the final prompt argument!
+                captured_cmds: list[list[str]] = []
+
+                class _DummyProc:
+                    pid = 98765
+                    def wait(self) -> int:
+                        return 0
+
+                def _fake_popen(cmd, **kwargs):
+                    captured_cmds.append(list(cmd))
+                    stdout_fh = kwargs.get("stdout")
+                    if stdout_fh and hasattr(stdout_fh, "write"):
+                        stdout_fh.write("Antigravity doctor OK\n")
+                    return _DummyProc()
+
+                with mock.patch.object(server.subprocess, "Popen", side_effect=_fake_popen):
+                    post_send("/antigravity.doctor")
+                    deadline = time.time() + 3.0
+                    pi_cmds: list[list[str]] = []
+                    while time.time() < deadline:
+                        pi_cmds = [c for c in captured_cmds if c and ("pi-profile" in c[0] or Path(c[0]).name == "pi")]
+                        if pi_cmds:
+                            break
+                        time.sleep(0.02)
+
+                self.assertEqual(len(pi_cmds), 1, f"Expected 1 pi command, got {captured_cmds}")
+                c = pi_cmds[0]
+                self.assertIn("--append-system-prompt", c)
+                self.assertIn("Follow PM rules.", c[c.index("--append-system-prompt") + 1])
+                self.assertEqual(c[-2], "--")
+                self.assertEqual(c[-1], "/antigravity.doctor")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+
 
 if __name__ == "__main__":
     unittest.main()

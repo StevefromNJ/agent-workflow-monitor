@@ -51,6 +51,10 @@
     hubSelectedAgent: "default",
     hubChatData: null,
     hubAgentModels: {},
+    hubCommands: [],
+    hubSlashOpen: false,
+    hubSlashIdx: 0,
+    hubSlashMatches: [],
     hubPollTimer: null,
     uiModelEdits: {},
     launchModelsCollapsed: false,
@@ -71,6 +75,7 @@
     hubSelModel: document.getElementById("hub-sel-model"),
     hubSelThinking: document.getElementById("hub-sel-thinking"),
     hubChatMessages: document.getElementById("hub-chat-messages"),
+    hubSlashMenu: document.getElementById("hub-slash-menu"),
     hubChatInput: document.getElementById("hub-chat-input"),
     btnHubSend: document.getElementById("btn-hub-send"),
     btnHubStop: document.getElementById("btn-hub-stop"),
@@ -615,8 +620,10 @@
         btn.addEventListener("click", () => {
           state.hubSelectedAgent = btn.dataset.agent;
           state.hubChatData = null;
+          hideHubSlashMenu();
           renderHubProfiles();
           fetchHubChat();
+          fetchHubCommands();
         });
       });
     }
@@ -626,6 +633,87 @@
         .map((p) => `<option value="${esc(p.id)}" ${p.id === state.hubSelectedAgent ? "selected" : ""}>${esc(p.label)}${p.busy ? " ●" : ""}</option>`)
         .join("");
     }
+  }
+
+  async function fetchHubCommands(forceRefresh = false) {
+    try {
+      const aid = state.hubSelectedAgent || "default";
+      const url = `/api/agent-chat/commands${buildQuery({ project: state.projectId, agent: aid, refresh: forceRefresh ? 1 : "" })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.hubCommands = data.commands || [];
+      if (state.hubSlashOpen) updateHubSlashMenu();
+    } catch {
+      // ignore transient errors
+    }
+  }
+
+  function hideHubSlashMenu() {
+    state.hubSlashOpen = false;
+    state.hubSlashIdx = 0;
+    state.hubSlashMatches = [];
+    if (els.hubSlashMenu) {
+      els.hubSlashMenu.style.display = "none";
+      els.hubSlashMenu.innerHTML = "";
+    }
+  }
+
+  function applyHubSlashSelection(cmd) {
+    if (!cmd || !els.hubChatInput) return;
+    els.hubChatInput.value = `/${cmd.name} `;
+    hideHubSlashMenu();
+    els.hubChatInput.focus();
+  }
+
+  function updateHubSlashMenu() {
+    if (!els.hubSlashMenu || !els.hubChatInput) return;
+    const raw = els.hubChatInput.value || "";
+    const m = raw.match(/^\/([^\s]*)$/);
+    if (!m) {
+      hideHubSlashMenu();
+      return;
+    }
+    const q = m[1].toLowerCase();
+    const all = state.hubCommands || [];
+    const matches = all
+      .filter((c) => !q || c.name.toLowerCase().includes(q) || (c.description || "").toLowerCase().includes(q))
+      .slice(0, 14);
+    if (!matches.length) {
+      hideHubSlashMenu();
+      return;
+    }
+    state.hubSlashMatches = matches;
+    state.hubSlashOpen = true;
+    if (state.hubSlashIdx >= matches.length) state.hubSlashIdx = 0;
+    if (state.hubSlashIdx < 0) state.hubSlashIdx = matches.length - 1;
+
+    els.hubSlashMenu.innerHTML = matches
+      .map((c, idx) => {
+        const activeCls = idx === state.hubSlashIdx ? " active" : "";
+        const src = c.source || "cmd";
+        return `
+          <button type="button" class="hub-slash-item${activeCls}" data-slash-idx="${idx}" role="option">
+            <span class="hub-slash-name">/${esc(c.name)}</span>
+            <span class="hub-slash-src src-${esc(src)}">${esc(src)}</span>
+            <span class="hub-slash-desc">${esc(c.description || "")}</span>
+          </button>
+        `;
+      })
+      .join("");
+    els.hubSlashMenu.style.display = "flex";
+    els.hubSlashMenu.querySelectorAll(".hub-slash-item").forEach((btn) => {
+      btn.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        const idx = Number(btn.dataset.slashIdx);
+        applyHubSlashSelection(state.hubSlashMatches[idx]);
+      });
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        const idx = Number(btn.dataset.slashIdx);
+        applyHubSlashSelection(state.hubSlashMatches[idx]);
+      });
+    });
   }
 
   async function fetchHubChat() {
@@ -659,7 +747,7 @@
       els.hubAgentDesc.textContent = `${d.description || "Interactive pi.dev agent"}${cwdBit}`;
     }
     if (els.hubChatInput) {
-      els.hubChatInput.placeholder = `Message ${d.label || state.hubSelectedAgent}...`;
+      els.hubChatInput.placeholder = `Message ${d.label || state.hubSelectedAgent} (type / for pi.dev slash commands)...`;
       els.hubChatInput.disabled = !d.available;
     }
     syncHubModelSelectors();
@@ -725,6 +813,7 @@
     const text = els.hubChatInput.value.trim();
     if (!text) return;
     els.hubChatInput.value = "";
+    hideHubSlashMenu();
     const aid = state.hubSelectedAgent || "default";
     const sel = state.hubAgentModels[aid] || { provider: "antigravity", model: "gemini-4-neon", thinking: "medium" };
     try {
@@ -743,6 +832,9 @@
       const data = await res.json();
       if (res.ok) {
         state.hubChatData = data;
+        if (data.defaults && (text.startsWith("/model") || text.startsWith("/thinking"))) {
+          state.hubAgentModels[aid] = { ...data.defaults };
+        }
         renderHubChat();
         fetchHubProfiles();
       }
@@ -762,7 +854,10 @@
     if (page === "agents") {
       setPmChatOpen(false);
       els.inspector.classList.add("collapsed");
-      fetchHubProfiles().then(() => fetchHubChat());
+      fetchHubProfiles().then(() => {
+        fetchHubChat();
+        fetchHubCommands();
+      });
       if (!state.hubPollTimer) {
         state.hubPollTimer = setInterval(() => {
           if (state.activePage === "agents" || (state.hubChatData && state.hubChatData.busy)) {
@@ -2817,7 +2912,10 @@
     });
   }
   if (els.btnHubRefreshProfiles) {
-    els.btnHubRefreshProfiles.addEventListener("click", () => fetchHubProfiles());
+    els.btnHubRefreshProfiles.addEventListener("click", () => {
+      fetchHubProfiles();
+      fetchHubCommands(true);
+    });
   }
   if (els.agentHubMobileSelect) {
     els.agentHubMobileSelect.addEventListener("change", () => {
@@ -2825,13 +2923,39 @@
       state.hubChatData = null;
       renderHubProfiles();
       fetchHubChat();
+      fetchHubCommands();
     });
   }
   if (els.btnHubSend) {
     els.btnHubSend.addEventListener("click", () => sendHubMessage());
   }
   if (els.hubChatInput) {
+    els.hubChatInput.addEventListener("input", () => updateHubSlashMenu());
     els.hubChatInput.addEventListener("keydown", (ev) => {
+      if (state.hubSlashOpen && state.hubSlashMatches.length) {
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          state.hubSlashIdx = (state.hubSlashIdx + 1) % state.hubSlashMatches.length;
+          updateHubSlashMenu();
+          return;
+        }
+        if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          state.hubSlashIdx = (state.hubSlashIdx - 1 + state.hubSlashMatches.length) % state.hubSlashMatches.length;
+          updateHubSlashMenu();
+          return;
+        }
+        if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) {
+          ev.preventDefault();
+          applyHubSlashSelection(state.hubSlashMatches[state.hubSlashIdx]);
+          return;
+        }
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          hideHubSlashMenu();
+          return;
+        }
+      }
       if (ev.key === "Enter" && !ev.shiftKey && window.innerWidth > 768) {
         ev.preventDefault();
         sendHubMessage();
