@@ -66,17 +66,17 @@ function createWoodPlankTexture() {
   c.width = 256;
   c.height = 256;
   const ctx = c.getContext("2d");
-  ctx.fillStyle = "#e8d5bc";
+  ctx.fillStyle = "#473528";
   ctx.fillRect(0, 0, 256, 256);
-  const tones = ["#e4cfb3", "#ebd9c2", "#dfc7a7", "#e9d6be"];
+  const tones = ["#4a372a", "#543f30", "#423024", "#503c2d"];
   for (let i = 0; i < 8; i++) {
     ctx.fillStyle = tones[i % tones.length];
     ctx.fillRect(0, i * 32, 256, 31);
-    ctx.fillStyle = "rgba(139, 98, 60, 0.14)";
+    ctx.fillStyle = "rgba(15, 10, 6, 0.3)";
     ctx.fillRect(0, i * 32 + 31, 256, 1);
-    // Subtle wood grain streaks
+    // Warm walnut grain streaks
     for (let g = 0; g < 6; g++) {
-      ctx.fillStyle = "rgba(120, 82, 48, 0.06)";
+      ctx.fillStyle = "rgba(255, 224, 188, 0.07)";
       ctx.fillRect((i * 41 + g * 37) % 240, i * 32 + 4 + g * 4, 48, 2);
     }
   }
@@ -94,10 +94,10 @@ function createWhiteboardTexture() {
   c.height = 256;
   const ctx = c.getContext("2d");
 
-  // Crisp whiteboard surface + faint dot grid
-  ctx.fillStyle = "#f8fafc";
+  // Sleek dark glass sprint board + subtle dot grid
+  ctx.fillStyle = "#111827";
   ctx.fillRect(0, 0, 512, 256);
-  ctx.fillStyle = "#cbd5e1";
+  ctx.fillStyle = "#243047";
   for (let x = 20; x < 500; x += 24) {
     for (let y = 20; y < 240; y += 24) {
       ctx.fillRect(x, y, 2, 2);
@@ -105,42 +105,42 @@ function createWhiteboardTexture() {
   }
 
   // Header
-  ctx.fillStyle = "#1e293b";
+  ctx.fillStyle = "#e2e8f0";
   ctx.font = "bold 18px ui-sans-serif, system-ui, sans-serif";
   ctx.fillText("SPRINT ARCHITECTURE & PIPELINE", 22, 34);
-  ctx.fillStyle = "#3b82f6";
+  ctx.fillStyle = "#38bdf8";
   ctx.fillRect(22, 42, 160, 3);
 
   // Sticky notes columns
   const stickies = [
-    { x: 24, y: 62, col: "#fef08a", t: "SPEC" },
-    { x: 96, y: 62, col: "#bfdbfe", t: "ARCH" },
-    { x: 168, y: 62, col: "#bbf7d0", t: "IMPL" },
-    { x: 24, y: 128, col: "#fbcfe8", t: "ART" },
-    { x: 96, y: 128, col: "#fed7aa", t: "GATES" },
-    { x: 168, y: 128, col: "#ddd6fe", t: "SHIP" },
+    { x: 24, y: 62, col: "#ca8a04", t: "SPEC" },
+    { x: 96, y: 62, col: "#2563eb", t: "ARCH" },
+    { x: 168, y: 62, col: "#059669", t: "IMPL" },
+    { x: 24, y: 128, col: "#db2777", t: "ART" },
+    { x: 96, y: 128, col: "#d97706", t: "GATES" },
+    { x: 168, y: 128, col: "#7c3aed", t: "SHIP" },
   ];
   for (const s of stickies) {
-    ctx.fillStyle = "rgba(15, 23, 42, 0.08)";
+    ctx.fillStyle = "rgba(0, 0, 0, 0.35)";
     ctx.fillRect(s.x + 3, s.y + 3, 56, 48);
     ctx.fillStyle = s.col;
     ctx.fillRect(s.x, s.y, 56, 48);
-    ctx.fillStyle = "#334155";
+    ctx.fillStyle = "#f8fafc";
     ctx.font = "bold 11px ui-monospace, monospace";
     ctx.fillText(s.t, s.x + 8, s.y + 18);
-    ctx.fillStyle = "rgba(51, 65, 85, 0.45)";
+    ctx.fillStyle = "rgba(248, 250, 252, 0.5)";
     ctx.fillRect(s.x + 8, s.y + 26, 38, 3);
     ctx.fillRect(s.x + 8, s.y + 34, 28, 3);
   }
 
-  // Right-side hand-drawn DAG flow diagram
-  ctx.strokeStyle = "#2563eb";
+  // Right-side glowing DAG flow diagram
+  ctx.strokeStyle = "#38bdf8";
   ctx.lineWidth = 3;
   const boxes = [
-    [274, 72, 68, 32, "#dbeafe"],
-    [388, 56, 86, 32, "#dcfce7"],
-    [388, 108, 86, 32, "#fef3c7"],
-    [336, 174, 104, 34, "#ede9fe"],
+    [274, 72, 68, 32, "#1e3a5f"],
+    [388, 56, 86, 32, "#134e4a"],
+    [388, 108, 86, 32, "#451a03"],
+    [336, 174, 104, 34, "#3b0764"],
   ];
   ctx.beginPath();
   ctx.moveTo(342, 88);
@@ -554,22 +554,27 @@ function buildOfficeEnvironment(scene) {
     wallTv: null,
   };
 
-  const floorMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.85, metalness: 0.02 });
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.88 });
-  const oakMat = new THREE.MeshStandardMaterial({ color: 0xdfb88d, roughness: 0.62, metalness: 0.04 });
-  const darkWoodMat = new THREE.MeshStandardMaterial({ color: 0xb6895b, roughness: 0.68 });
-  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.55, metalness: 0.04 });
-  const metalMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.38, metalness: 0.35 });
-  const darkMetalMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.4 });
-  const trimBlueMat = new THREE.MeshStandardMaterial({ color: 0x3b82f6, roughness: 0.45 });
+  const floorMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.72, metalness: 0.08 });
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0x243248, roughness: 0.8 });
+  const oakMat = new THREE.MeshStandardMaterial({ color: 0xa47549, roughness: 0.56, metalness: 0.05 });
+  const darkWoodMat = new THREE.MeshStandardMaterial({ color: 0x805836, roughness: 0.62 });
+  const whiteMat = new THREE.MeshStandardMaterial({ color: 0x3b4c66, roughness: 0.5, metalness: 0.12 });
+  const metalMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.35, metalness: 0.45 });
+  const darkMetalMat = new THREE.MeshStandardMaterial({ color: 0x162033, roughness: 0.35, metalness: 0.4 });
+  const trimBlueMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: 0x2563eb,
+    emissiveIntensity: 0.55,
+    roughness: 0.35,
+  });
   const glassMat = new THREE.MeshStandardMaterial({
-    color: 0xe0f2fe,
-    emissive: 0xbae6fd,
-    emissiveIntensity: 0.32,
-    roughness: 0.12,
-    metalness: 0.1,
+    color: 0x1e3a5f,
+    emissive: 0x2563eb,
+    emissiveIntensity: 0.62,
+    roughness: 0.15,
+    metalness: 0.15,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.78,
   });
 
   // Main studio floor
@@ -579,14 +584,14 @@ function buildOfficeEnvironment(scene) {
   officeGroup.add(floor);
 
   // Subtle architectural tile grid
-  const grid = new THREE.GridHelper(22, 22, 0xdbeafe, 0xe2e8f0);
+  const grid = new THREE.GridHelper(22, 22, 0x334155, 0x263449);
   grid.position.y = 0.004;
   officeGroup.add(grid);
 
-  // Warm oak plank zone on the right (Coffee & Collab Lounge)
+  // Warm walnut plank zone on the right (Coffee & Collab Lounge)
   const woodZone = new THREE.Mesh(
     new THREE.PlaneGeometry(3.8, 9.6),
-    new THREE.MeshStandardMaterial({ map: createWoodPlankTexture(), roughness: 0.7 })
+    new THREE.MeshStandardMaterial({ map: createWoodPlankTexture(), roughness: 0.68 })
   );
   woodZone.rotation.x = -Math.PI / 2;
   woodZone.position.set(6.45, 0.009, 0.0);
@@ -596,7 +601,7 @@ function buildOfficeEnvironment(scene) {
   // Soft woven rugs for visual warmth & zoning
   const centerRug = new THREE.Mesh(
     new THREE.BoxGeometry(5.6, 0.018, 2.2),
-    new THREE.MeshStandardMaterial({ color: 0xe0e7ff, roughness: 0.95 })
+    new THREE.MeshStandardMaterial({ color: 0x283854, roughness: 0.92 })
   );
   centerRug.position.set(-0.6, 0.01, -0.55);
   centerRug.receiveShadow = true;
@@ -604,7 +609,7 @@ function buildOfficeEnvironment(scene) {
 
   const loungeRug = new THREE.Mesh(
     new THREE.CylinderGeometry(1.65, 1.65, 0.018, 28),
-    new THREE.MeshStandardMaterial({ color: 0xfef3c7, roughness: 0.95 })
+    new THREE.MeshStandardMaterial({ color: 0x4a3728, roughness: 0.92 })
   );
   loungeRug.position.set(6.55, 0.015, 2.1);
   loungeRug.receiveShadow = true;
@@ -648,9 +653,16 @@ function buildOfficeEnvironment(scene) {
   wbFrame.castShadow = true;
   officeGroup.add(wbFrame);
 
+  const wbTex = createWhiteboardTexture();
   const wbFace = new THREE.Mesh(
     new THREE.PlaneGeometry(3.34, 1.5),
-    new THREE.MeshStandardMaterial({ map: createWhiteboardTexture(), roughness: 0.35 })
+    new THREE.MeshStandardMaterial({
+      map: wbTex,
+      emissiveMap: wbTex,
+      emissive: 0xffffff,
+      emissiveIntensity: 0.28,
+      roughness: 0.3,
+    })
   );
   wbFace.position.set(-3.6, 1.72, -4.945);
   officeGroup.add(wbFace);
@@ -674,7 +686,7 @@ function buildOfficeEnvironment(scene) {
       map: wallTv.tex,
       emissiveMap: wallTv.tex,
       emissive: 0xffffff,
-      emissiveIntensity: 0.45,
+      emissiveIntensity: 0.72,
       roughness: 0.2,
     })
   );
@@ -854,11 +866,11 @@ function buildOfficeEnvironment(scene) {
 
   // ---------- Lush Potted Studio Plants ----------
   const plantSpots = [
-    [-7.85, -4.35, 1.15, 0xd97757],
-    [4.65, -4.45, 0.85, 0xe2e8f0],
-    [-7.85, 4.25, 1.1, 0xd97757],
-    [8.0, 4.25, 1.05, 0xf1f5f9],
-    [-7.85, 0.0, 0.78, 0xe2e8f0],
+    [-7.85, -4.35, 1.15, 0x9a4c32],
+    [4.65, -4.45, 0.85, 0x334155],
+    [-7.85, 4.25, 1.1, 0x9a4c32],
+    [8.0, 4.25, 1.05, 0x334155],
+    [-7.85, 0.0, 0.78, 0x334155],
   ];
   for (const [px, pz, sc, pcol] of plantSpots) {
     const pl = createLushPlant(sc, pcol);
@@ -1104,8 +1116,8 @@ class AgentOffice3DController {
     this.disposed = false;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xf1f5fa);
-    this.scene.fog = new THREE.Fog(0xf1f5fa, 24, 44);
+    this.scene.background = new THREE.Color(0x151e30);
+    this.scene.fog = new THREE.Fog(0x151e30, 24, 46);
 
     const w = Math.max(300, this.host.clientWidth || 800);
     const h = Math.max(260, this.host.clientHeight || 420);
@@ -1118,16 +1130,16 @@ class AgentOffice3DController {
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.toneMappingExposure = 1.18;
     this.host.innerHTML = "";
     this.host.appendChild(this.renderer.domElement);
 
-    // Warm sunlit architectural studio lighting
-    const hemi = new THREE.HemisphereLight(0xffffff, 0xdbeafe, 1.08);
+    // Warm, inviting twilight architectural studio lighting (dark mode without gloom)
+    const hemi = new THREE.HemisphereLight(0xe2e8f0, 0x1e293b, 1.38);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfffbeb, 1.15);
-    sun.position.set(-10, 15, 9);
+    const sun = new THREE.DirectionalLight(0xfff1d6, 1.25);
+    sun.position.set(-9, 14, 9);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
     sun.shadow.camera.near = 2;
@@ -1139,10 +1151,20 @@ class AgentOffice3DController {
     sun.shadow.bias = -0.0004;
     this.scene.add(sun);
 
-    // Subtle cool studio fill light from the right
-    const fill = new THREE.DirectionalLight(0xdbeafe, 0.42);
-    fill.position.set(10, 8, -6);
-    this.scene.add(fill);
+    // Soft cool twilight bounce from the left windows
+    const windowFill = new THREE.DirectionalLight(0x7dd3fc, 0.62);
+    windowFill.position.set(-12, 6, 0);
+    this.scene.add(windowFill);
+
+    // Warm golden ambient glow over the espresso bar & collaboration lounge
+    const loungeGlow = new THREE.PointLight(0xffb86c, 2.4, 15, 1.4);
+    loungeGlow.position.set(5.8, 3.0, -1.5);
+    this.scene.add(loungeGlow);
+
+    // Crisp overhead studio softbox over the main workstations
+    const studioGlow = new THREE.PointLight(0xe0f2fe, 1.8, 18, 1.4);
+    studioGlow.position.set(-1.2, 4.6, 0.4);
+    this.scene.add(studioGlow);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -1327,8 +1349,8 @@ class AgentOffice3DController {
           desk.screenMat.needsUpdate = true;
         }
         desk.screenMat.emissiveIntensity =
-          mode === "working" ? 0.85 : mode === "failed" ? 0.72 : mode === "done" ? 0.45 : 0.12;
-        desk.lampBulbMat.emissiveIntensity = mode === "working" ? 1.35 : 0.15;
+          mode === "working" ? 1.0 : mode === "failed" ? 0.85 : mode === "done" ? 0.65 : 0.36;
+        desk.lampBulbMat.emissiveIntensity = mode === "working" ? 1.65 : 0.72;
       }
 
       // Update floating bubble badge text
