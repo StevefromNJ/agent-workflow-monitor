@@ -14,6 +14,14 @@
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import {
+  AGENT_RADIUS,
+  DESK_SLOTS,
+  STUDIO_POI_SPECS,
+  StudioNavigator,
+  isPointClear,
+  resolveStaticCollisions,
+} from "./office3d-nav.js";
 
 const ROLE_VISUALS = {
   "product-manager": { color: 0x14b8a6, label: "Product Mgr", hat: "cap", desk: 0, style: "pm" },
@@ -27,37 +35,12 @@ const ROLE_VISUALS = {
   "code-reviewer": { color: 0xef4444, label: "Code Reviewer", hat: "cap", desk: 8, style: "code" },
 };
 
-// Desk coordinates (x, z, facingYaw) inside an 18x12 architectural studio
-const DESK_SLOTS = [
-  { x: -6.0, z: -2.6, rotY: 0 },       // 0: PM
-  { x: -3.0, z: -2.6, rotY: 0 },       // 1: Architect
-  { x: 0.0, z: -2.8, rotY: 0 },        // 2: Orchestrator (center lead desk)
-  { x: -5.5, z: 1.5, rotY: Math.PI },  // 3: Implementer
-  { x: -2.4, z: 1.5, rotY: Math.PI },  // 4: Technical Artist
-  { x: 0.7, z: 1.5, rotY: Math.PI },   // 5: Character Artist
-  { x: 3.8, z: 1.5, rotY: Math.PI },   // 6: Designer
-  { x: 3.1, z: -2.6, rotY: 0 },        // 7: Art Reviewer
-  { x: 5.9, z: -2.6, rotY: 0 },        // 8: Code Reviewer
-];
-
-// Meaningful Studio Points of Interest for lively idle behavior
-const STUDIO_POIS = [
-  { pos: new THREE.Vector3(-4.4, 0, -4.15), faceYaw: Math.PI, action: "board" },      // Sprint Whiteboard
-  { pos: new THREE.Vector3(-2.6, 0, -4.15), faceYaw: Math.PI, action: "board" },      // Sprint Whiteboard right
-  { pos: new THREE.Vector3(0.0, 0, -4.05), faceYaw: Math.PI, action: "tv" },          // Wall Status TV
-  { pos: new THREE.Vector3(6.8, 0, -3.75), faceYaw: Math.PI, action: "coffee" },      // Espresso Bar
-  { pos: new THREE.Vector3(7.4, 0, -2.5), faceYaw: Math.PI * 0.5, action: "cooler" }, // Water Cooler
-  { pos: new THREE.Vector3(6.6, 0, 0.75), faceYaw: 0, action: "collab" },             // Collab Table North
-  { pos: new THREE.Vector3(7.45, 0, 2.0), faceYaw: -Math.PI * 0.5, action: "collab" },// Collab Table East
-  { pos: new THREE.Vector3(5.65, 0, 2.2), faceYaw: Math.PI * 0.5, action: "collab" }, // Collab Table West
-  { pos: new THREE.Vector3(6.5, 0, 3.6), faceYaw: Math.PI, action: "lounge" },        // Lounge Sofa
-  { pos: new THREE.Vector3(-7.1, 0, -0.4), faceYaw: -Math.PI * 0.5, action: "window" },// Sunlit Window
-  { pos: new THREE.Vector3(-3.8, 0, -0.5), faceYaw: 0.2, action: "chat" },            // Center aisle left
-  { pos: new THREE.Vector3(-0.6, 0, -0.5), faceYaw: -0.2, action: "chat" },           // Center aisle mid
-  { pos: new THREE.Vector3(2.6, 0, -0.5), faceYaw: 0.3, action: "chat" },             // Center aisle right
-  { pos: new THREE.Vector3(-1.5, 0, 3.7), faceYaw: Math.PI, action: "chat" },         // Front walkway
-  { pos: new THREE.Vector3(2.2, 0, 3.7), faceYaw: Math.PI, action: "chat" },          // Front walkway right
-];
+// Meaningful Studio Points of Interest (sourced from collision-verified office3d-nav.js)
+const STUDIO_POIS = STUDIO_POI_SPECS.map((p) => ({
+  pos: new THREE.Vector3(p.x, 0, p.z),
+  faceYaw: p.faceYaw,
+  action: p.action,
+}));
 
 // ---------- Procedural Canvas Textures ----------
 
@@ -1082,7 +1065,7 @@ function buildOfficeEnvironment(scene) {
 
     officeGroup.add(g);
 
-    const seatLocal = new THREE.Vector3(0, 0, 0.62);
+    const seatLocal = new THREE.Vector3(0, 0, 0.78);
     seatLocal.applyAxisAngle(new THREE.Vector3(0, 1, 0), slot.rotY);
     const seatWorld = new THREE.Vector3(slot.x + seatLocal.x, 0, slot.z + seatLocal.z);
 
@@ -1177,9 +1160,21 @@ class AgentOffice3DController {
     const env = buildOfficeEnvironment(this.scene);
     this.desks = env.deskRefs;
     this.animRefs = env.animRefs;
+    this.navigator = new StudioNavigator();
     this._initAgents();
     this._bindEvents();
     this._animate();
+  }
+
+  _setAgentGoal(ag, gx, gz, faceYaw, poiAction) {
+    const safe = isPointClear(gx, gz, this.navigator.obstacles, AGENT_RADIUS)
+      ? { x: gx, z: gz }
+      : resolveStaticCollisions({ x: gx, z: gz }, this.navigator.obstacles, AGENT_RADIUS + 0.02);
+    ag.target.set(safe.x, 0, safe.z);
+    if (faceYaw !== undefined) ag.targetFaceYaw = faceYaw;
+    if (poiAction !== undefined) ag.poiAction = poiAction;
+    ag.path = this.navigator.findPath(ag.parts.root.position.x, ag.parts.root.position.z, safe.x, safe.z);
+    ag.stuckTimer = 0;
   }
 
   _initAgents() {
@@ -1215,6 +1210,8 @@ class AgentOffice3DController {
         isSelected: false,
         deskIdx: cfg.desk % this.desks.length,
         target: startPoi.pos.clone(),
+        path: [],
+        stuckTimer: 0,
         targetFaceYaw: startPoi.faceYaw,
         poiAction: startPoi.action,
         wanderTimer: 2.0 + idx * 0.9,
@@ -1374,8 +1371,8 @@ class AgentOffice3DController {
         taskEl.textContent = "";
       }
 
-      if (ag.status === "working" && prevStatus !== "working" && desk) {
-        ag.target.copy(desk.seatPos);
+      if ((ag.status === "working" || ag.status === "failed") && prevStatus !== ag.status && desk) {
+        this._setAgentGoal(ag, desk.seatPos.x, desk.seatPos.z, desk.faceYaw, "desk");
       }
     }
   }
@@ -1448,47 +1445,78 @@ class AgentOffice3DController {
       }
 
       if (ag.status === "working" || ag.status === "failed") {
-        ag.target.copy(desk.seatPos);
+        if (desk && ag.target.distanceTo(desk.seatPos) > 0.12) {
+          this._setAgentGoal(ag, desk.seatPos.x, desk.seatPos.z, desk.faceYaw, "desk");
+        }
       } else {
         ag.wanderTimer -= dt;
         if (ag.wanderTimer <= 0) {
           ag.wanderTimer = 4.5 + Math.random() * 5.5;
+          let gx = ag.target.x;
+          let gz = ag.target.z;
+          let fy = ag.targetFaceYaw;
+          let act = ag.poiAction;
           // Ready agents prefer lingering near their desk or whiteboard
           if (ag.status === "ready" && Math.random() < 0.55 && desk) {
-            const nearDesk = desk.seatPos.clone();
-            nearDesk.x += (Math.random() - 0.5) * 0.8;
-            nearDesk.z += (Math.random() - 0.5) * 0.8;
-            ag.target.copy(nearDesk);
-            ag.targetFaceYaw = desk.faceYaw;
-            ag.poiAction = "ready";
+            gx = desk.seatPos.x + (Math.random() - 0.5) * 0.7;
+            gz = desk.seatPos.z + (Math.random() - 0.5) * 0.5;
+            fy = desk.faceYaw;
+            act = "ready";
           } else {
-            const poi = STUDIO_POIS[Math.floor(Math.random() * STUDIO_POIS.length)];
-            ag.target.set(
-              poi.pos.x + (Math.random() - 0.5) * 0.45,
-              0,
-              poi.pos.z + (Math.random() - 0.5) * 0.45
-            );
-            ag.targetFaceYaw = poi.faceYaw;
-            ag.poiAction = poi.action;
+            // Pick a POI that isn't already crowded by another agent
+            let chosen = STUDIO_POIS[Math.floor(Math.random() * STUDIO_POIS.length)];
+            for (let tries = 0; tries < 5; tries++) {
+              const cand = STUDIO_POIS[Math.floor(Math.random() * STUDIO_POIS.length)];
+              const crowded = agentArr.some(
+                (other) => other !== ag && other.target.distanceTo(cand.pos) < 0.75
+              );
+              if (!crowded) {
+                chosen = cand;
+                break;
+              }
+            }
+            gx = chosen.pos.x + (Math.random() - 0.5) * 0.32;
+            gz = chosen.pos.z + (Math.random() - 0.5) * 0.32;
+            fy = chosen.faceYaw;
+            act = chosen.action;
           }
+          this._setAgentGoal(ag, gx, gz, fy, act);
         }
       }
 
-      const delta = new THREE.Vector3().subVectors(ag.target, root.position);
-      delta.y = 0;
-      const dist = delta.length();
-
-      if (dist > 0.08) {
-        // Brisk, lively walking animation
+      const distToGoal = Math.hypot(ag.target.x - root.position.x, ag.target.z - root.position.z);
+      if (distToGoal > 0.09) {
+        if (!ag.path || !ag.path.length) {
+          ag.path = this.navigator.findPath(root.position.x, root.position.z, ag.target.x, ag.target.z);
+        }
+        const peers = [];
+        for (let pi = 0; pi < agentArr.length; pi++) {
+          const other = agentArr[pi];
+          if (other !== ag) peers.push(other.parts.root.position);
+        }
         const speed = ag.status === "working" ? 2.6 : 1.95;
-        const step = Math.min(dist, dt * speed);
-        delta.normalize();
-        root.position.addScaledVector(delta, step);
-        const desiredYaw = Math.atan2(delta.x, delta.z);
-        let diff = desiredYaw - root.rotation.y;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        root.rotation.y += diff * Math.min(1, dt * 8.5);
+        const stepRes = this.navigator.stepAgent(root.position, ag.path, peers, speed, dt);
+        const moved = Math.hypot(stepRes.vx, stepRes.vz);
+        root.position.x = stepRes.x;
+        root.position.z = stepRes.z;
+
+        if (moved < speed * dt * 0.12 && !stepRes.arrived) {
+          ag.stuckTimer += dt;
+          if (ag.stuckTimer > 1.2) {
+            ag.path = this.navigator.findPath(root.position.x, root.position.z, ag.target.x, ag.target.z);
+            ag.stuckTimer = 0;
+          }
+        } else {
+          ag.stuckTimer = 0;
+        }
+
+        if (moved > 1e-4) {
+          const desiredYaw = Math.atan2(stepRes.vx, stepRes.vz);
+          let diff = desiredYaw - root.rotation.y;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          root.rotation.y += diff * Math.min(1, dt * 8.5);
+        }
 
         const swing = Math.sin(t * 10.5 + ag.bobPhase) * 0.55;
         ag.parts.leftLeg.rotation.x = swing;

@@ -882,6 +882,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     ("/styles.css", "text/css"),
                     ("/app.js", "text/javascript"),
                     ("/office3d.js", "text/javascript"),
+                    ("/office3d-nav.js", "text/javascript"),
                 ]:
                     req_head = urllib.request.Request(f"{base}{path}", method="HEAD")
                     with urllib.request.urlopen(req_head, timeout=3) as resp:

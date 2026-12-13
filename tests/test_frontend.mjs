@@ -4,6 +4,16 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { execFileSync } from "node:child_process";
+import {
+  AGENT_RADIUS,
+  DESK_SLOTS,
+  STUDIO_POI_SPECS,
+  StudioNavigator,
+  buildStudioObstacles,
+  isPointClear,
+  isSegmentClear,
+  resolveStaticCollisions,
+} from "../office3d-nav.js";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const INDEX_HTML = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
@@ -805,6 +815,7 @@ test("HTML/CSS/JS structural integrity and removal of top-right PM Chat button",
 
 test("office3d.js syntax, 9 role agents, dark twilight palette, and ready event", () => {
   execFileSync(process.execPath, ["--check", path.join(ROOT, "office3d.js")]);
+  execFileSync(process.execPath, ["--check", path.join(ROOT, "office3d-nav.js")]);
   execFileSync(process.execPath, ["--check", path.join(ROOT, "app.js")]);
 
   for (const role of [
@@ -823,6 +834,15 @@ test("office3d.js syntax, 9 role agents, dark twilight palette, and ready event"
   assert.match(OFFICE3D_JS, /0x151e30/);
   assert.match(OFFICE3D_JS, /window\.createAgentOffice3D\s*=/);
   assert.match(OFFICE3D_JS, /new CustomEvent\("office3d-ready"\)/);
+
+  // Every relative ./module.js imported by office3d.js must exist on disk AND be served by server.py
+  const serverPy = fs.readFileSync(path.join(ROOT, "server.py"), "utf8");
+  const localImports = [...OFFICE3D_JS.matchAll(/from\s+["']\.\/([^"']+)["']/g)].map((m) => m[1]);
+  assert.ok(localImports.includes("office3d-nav.js"), "Expected office3d.js to import ./office3d-nav.js");
+  for (const modFile of localImports) {
+    assert.ok(fs.existsSync(path.join(ROOT, modFile)), `Missing imported module on disk: ${modFile}`);
+    assert.ok(serverPy.includes(`"/${modFile}"`), `server.py must serve /${modFile} so browser ES module imports succeed`);
+  }
 });
 
 test("Boot, Topbar, Hub Strip, Usage Strip, and PR Launch Bar components", async () => {
@@ -1080,4 +1100,88 @@ test("Agent Hub pi.dev slash command autocomplete, keyboard selection, and /mode
   assert.equal(doc.getElementById("hub-sel-provider").value, "openai-codex");
   assert.equal(doc.getElementById("hub-sel-model").value, "gpt-6.3-astra");
   assert.equal(doc.getElementById("hub-sel-thinking").value, "low");
+});
+
+test("3D office navigation: every POI/desk seat is clear and all 552 A* routes avoid every furniture obstacle", () => {
+  const obstacles = buildStudioObstacles();
+  const nav = new StudioNavigator(obstacles);
+
+  // Compute all 9 desk seat positions exactly as office3d.js does (seatLocal z = +0.78 rotated by rotY)
+  const deskSeats = DESK_SLOTS.map((slot, idx) => ({
+    label: `desk-seat-${idx}`,
+    x: slot.x + Math.sin(slot.rotY) * 0.78,
+    z: slot.z + Math.cos(slot.rotY) * 0.78,
+  }));
+  const allPoints = [
+    ...STUDIO_POI_SPECS.map((p, i) => ({ label: `poi-${i}-${p.action}`, x: p.x, z: p.z })),
+    ...deskSeats,
+  ];
+
+  // 1. Every single POI and desk seat must be strictly outside all furniture + agent radius
+  for (const pt of allPoints) {
+    assert.ok(
+      isPointClear(pt.x, pt.z, obstacles, AGENT_RADIUS),
+      `${pt.label} (${pt.x.toFixed(2)}, ${pt.z.toFixed(2)}) overlaps an obstacle or wall`
+    );
+  }
+
+  // 2. All-pairs A* pathing check (24 x 23 = 552 routes): zero obstacle penetrations on any segment
+  for (let i = 0; i < allPoints.length; i++) {
+    for (let j = 0; j < allPoints.length; j++) {
+      if (i === j) continue;
+      const a = allPoints[i];
+      const b = allPoints[j];
+      const waypoints = nav.findPath(a.x, a.z, b.x, b.z);
+      assert.ok(waypoints.length >= 1, `No path from ${a.label} to ${b.label}`);
+      const last = waypoints[waypoints.length - 1];
+      assert.ok(
+        Math.hypot(last.x - b.x, last.z - b.z) < 0.05,
+        `Path from ${a.label} to ${b.label} did not end at target`
+      );
+      let prev = { x: a.x, z: a.z };
+      for (const wp of waypoints) {
+        assert.ok(
+          isSegmentClear(prev.x, prev.z, wp.x, wp.z, obstacles, AGENT_RADIUS - 0.02, 0.1),
+          `Segment (${prev.x.toFixed(2)},${prev.z.toFixed(2)})->(${wp.x.toFixed(2)},${wp.z.toFixed(2)}) on route ${a.label}->${b.label} clips an obstacle`
+        );
+        prev = wp;
+      }
+    }
+  }
+
+  // 3. Multi-agent dynamic avoidance simulation: head-on agents sidestep and never penetrate furniture
+  const aPos = { x: -3.5, z: -0.55 };
+  const bPos = { x: 2.5, z: -0.55 };
+  const aPath = nav.findPath(aPos.x, aPos.z, 2.5, -0.55);
+  const bPath = nav.findPath(bPos.x, bPos.z, -3.5, -0.55);
+  let minPeerDist = Infinity;
+  for (let step = 0; step < 300; step++) {
+    const rA = nav.stepAgent(aPos, aPath, [bPos], 2.0, 0.04);
+    const rB = nav.stepAgent(bPos, bPath, [aPos], 2.0, 0.04);
+    aPos.x = rA.x;
+    aPos.z = rA.z;
+    bPos.x = rB.x;
+    bPos.z = rB.z;
+    assert.ok(isPointClear(aPos.x, aPos.z, obstacles, AGENT_RADIUS - 0.01), "Agent A penetrated obstacle");
+    assert.ok(isPointClear(bPos.x, bPos.z, obstacles, AGENT_RADIUS - 0.01), "Agent B penetrated obstacle");
+    minPeerDist = Math.min(minPeerDist, Math.hypot(aPos.x - bPos.x, aPos.z - bPos.z));
+    if (rA.arrived && rB.arrived) break;
+  }
+  assert.ok(minPeerDist > AGENT_RADIUS * 1.3, `Agents walked too close / overlapped (minDist=${minPeerDist.toFixed(3)})`);
+  assert.ok(Math.hypot(aPos.x - 2.5, aPos.z + 0.55) < 0.2, "Agent A failed to reach goal");
+  assert.ok(Math.hypot(bPos.x + 3.5, bPos.z + 0.55) < 0.2, "Agent B failed to reach goal");
+
+  // 4. Hard collision recovery: points starting deep inside a desk, collab table, or wall get pushed out cleanly
+  for (const badPt of [
+    { x: 0.0, z: -2.8 },   // center of Orchestrator desk
+    { x: 6.55, z: 1.85 },  // center of round collaboration table
+    { x: 6.55, z: 4.18 },  // center of lounge sofa
+    { x: -9.5, z: 0.0 },   // outside left wall
+  ]) {
+    const fixed = resolveStaticCollisions(badPt, obstacles, AGENT_RADIUS);
+    assert.ok(
+      isPointClear(fixed.x, fixed.z, obstacles, AGENT_RADIUS - 0.005),
+      `resolveStaticCollisions failed to clear (${badPt.x}, ${badPt.z}) -> (${fixed.x.toFixed(2)}, ${fixed.z.toFixed(2)})`
+    );
+  }
 });
