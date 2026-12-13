@@ -986,6 +986,122 @@ def save_run_overrides(
     return HTTPStatus.OK, {"saved": True, "version": version, "updated": updated_keys, "roles": roles_map, "sources": sources_map}
 
 
+def run_stage_action(
+    project_dir: Path,
+    orch_dir: Path,
+    version: str,
+    stage_id: str,
+    action: str,
+    branch: str = "",
+    pr_number: int | None = None,
+    role: str = "",
+    provider: str = "",
+    model: str = "",
+    thinking: str = "",
+) -> tuple[int, dict[str, Any]]:
+    """Execute Start, Stop, or Resume for an individual pipeline stage."""
+    pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
+    if not pipeline_script.is_file():
+        return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found: {pipeline_script}"}
+    if not version or not VERSION_DIR_RE.match(version):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
+    if action not in ("start", "stop", "resume"):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid stage action: {action}"}
+    if not stage_id or not re.fullmatch(r"[A-Za-z0-9._-]+", stage_id):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Invalid stage_id: {stage_id}"}
+
+    if action == "stop":
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(pipeline_script),
+                "stage-stop",
+                "--repo-root",
+                str(project_dir),
+                "--version",
+                version,
+                "--stage",
+                stage_id,
+            ],
+            cwd=str(project_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        with _CACHE_LOCK:
+            _CACHE.clear()
+        if proc.returncode != 0:
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": proc.stderr.strip() or proc.stdout.strip() or "Stage stop failed"}
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            data = {"stopped": True, "version": version, "stage": stage_id}
+        data["action"] = "stop"
+        return HTTPStatus.OK, data
+
+    # action in ("start", "resume"): persist model override first if provided
+    if role and any((provider, model, thinking)):
+        save_run_overrides(
+            orch_dir,
+            version,
+            {role: {"provider": provider, "model": model, "thinking": thinking}},
+        )
+
+    ver_dir = orch_dir / version
+    ver_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        str(pipeline_script),
+        "stage-start",
+        "--repo-root",
+        str(project_dir),
+        "--version",
+        version,
+        "--stage",
+        stage_id,
+        "--mode",
+        action,
+    ]
+    if branch:
+        cmd.extend(["--branch", branch])
+    if pr_number:
+        cmd.extend(["--pr", str(pr_number)])
+    if role:
+        cmd.extend(["--role", role])
+    if provider:
+        cmd.extend(["--provider", provider])
+    if model:
+        cmd.extend(["--model", model])
+    if thinking:
+        cmd.extend(["--thinking", thinking])
+
+    runner_log = ver_dir / f"stage-action-{stage_id}.log"
+    fh = runner_log.open("a", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(project_dir),
+        stdin=subprocess.DEVNULL,
+        stdout=fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+    fh.close()
+    with _CACHE_LOCK:
+        _CACHE.clear()
+    return HTTPStatus.OK, {
+        "ok": True,
+        "action": action,
+        "version": version,
+        "stage": stage_id,
+        "pid": proc.pid,
+        "log_file": str(runner_log),
+    }
+
+
 def stop_pipeline_run(project_dir: Path, version: str) -> tuple[int, dict[str, Any]]:
     """Invoke `tools/orchestrator/pipeline.py stop` to halt an active pipeline."""
     pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
@@ -2581,6 +2697,29 @@ class WorkflowHandler(BaseHTTPRequestHandler):
                     }
                 }
             status_code, resp = save_run_overrides(orch_dir, version, roles_updates if isinstance(roles_updates, dict) else {})
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/stage/action":
+            version = str(body.get("version") or "").strip()
+            stage_id = str(body.get("stage_id") or "").strip()
+            action = str(body.get("action") or "").strip().lower()
+            branch = str(body.get("branch") or "").strip()
+            pr_num = body.get("pr_number")
+            pr_int = int(pr_num) if pr_num not in (None, "") else None
+            status_code, resp = run_stage_action(
+                project_dir=project_dir,
+                orch_dir=orch_dir,
+                version=version,
+                stage_id=stage_id,
+                action=action,
+                branch=branch,
+                pr_number=pr_int,
+                role=str(body.get("role") or "").strip(),
+                provider=str(body.get("provider") or "").strip(),
+                model=str(body.get("model") or "").strip(),
+                thinking=str(body.get("thinking") or "").strip(),
+            )
             self.send_json(resp, status=status_code)
             return
 

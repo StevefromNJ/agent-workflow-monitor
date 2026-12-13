@@ -1134,6 +1134,65 @@ html, body {
   cursor: not-allowed;
 }
 
+.node-stage-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.btn-stage {
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid var(--border-strong);
+  background: rgba(15, 23, 42, 0.85);
+  color: var(--text);
+  letter-spacing: 0.02em;
+  transition: filter 0.12s ease, background 0.12s ease;
+}
+
+.btn-stage:hover:not(:disabled) {
+  filter: brightness(1.18);
+}
+
+.btn-stage:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.btn-stage-start {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.2);
+}
+
+.btn-stage-stop {
+  color: #fda4af;
+  border-color: rgba(251, 113, 133, 0.45);
+  background: rgba(251, 113, 133, 0.14);
+}
+
+.btn-stage-resume {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.14);
+}
+
+.insp-stage-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.insp-stage-actions .btn-stage {
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+
 .pr-role-head {
   display: flex;
   align-items: center;

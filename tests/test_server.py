@@ -293,6 +293,22 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     self.assertEqual(ov_data["roles"]["implementer"]["model"], "claude-opus-5-5")
                 saved_file = repo / ".orchestrator" / "v0.3.0" / "run-overrides.json"
                 self.assertTrue(saved_file.is_file())
+
+                # POST /api/stage/action validates CSRF & returns 400 when pipeline.py absent
+                req_st = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/stage/action",
+                    data=json.dumps({
+                        "project": "csrf-repo",
+                        "version": "v0.3.0",
+                        "stage_id": "SOFTWARE-ARCHITECT",
+                        "action": "stop",
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                    urllib.request.urlopen(req_st, timeout=3)
+                self.assertEqual(ctx3.exception.code, 400)
             finally:
                 httpd.shutdown()
                 httpd.server_close()

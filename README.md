@@ -39,6 +39,8 @@ Then open **http://localhost:8765** in your browser.
 - `GET /api/models?project=<id>` — Live provider/model catalog (`pi --list-models`) and per-role defaults.
 - `POST /api/pipeline/start` *(requires `X-CSRF-Token`)* — Launch `tools/orchestrator/pipeline.py run` (`Software Architect → Orchestrator`).
 - `POST /api/pipeline/stop` *(requires `X-CSRF-Token`)* — Stop an active pipeline run cleanly.
+- `POST /api/pipeline/overrides` *(requires `X-CSRF-Token`)* — Persist per-role model overrides (`run-overrides.json`).
+- `POST /api/stage/action` *(requires `X-CSRF-Token`)* — Execute `start`, `stop`, or `resume` on an individual pipeline stage (preserving worktree progress on stop/resume for mid-run model switches).
 - `GET /api/log?project=<id>&file=<rel>&tail=220` — Tail of a child agent log inside the project's orchestrator runtime directory.
 - `GET /api/brief?project=<id>&file=<rel>` — Compiled Ticket Context Packet markdown.
 

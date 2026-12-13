@@ -285,6 +285,85 @@
     `;
   }
 
+  async function triggerStageAction(stageId, roleKey, action) {
+    const d = state.data;
+    const version = (d && d.project && d.project.version) || state.version || "";
+    const activePr = (state.githubPrs || []).find((p) => p.version === version) || null;
+    const sel = roleKey ? resolveRoleSelection(activePr, roleKey) : { provider: "", model: "", thinking: "" };
+    const actionVerb = action === "stop" ? "Stopping" : action === "resume" ? "Resuming" : "Starting";
+
+    state.prFeedback = `${actionVerb} ${stageId}${action !== "stop" && sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : ""}...`;
+    state.prFeedbackType = "";
+    renderPrLaunchBar();
+
+    try {
+      const res = await fetch("/api/stage/action", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": CSRF_TOKEN,
+        },
+        body: JSON.stringify({
+          project: state.projectId,
+          version,
+          stage_id: stageId,
+          action,
+          pr_number: activePr ? activePr.number : null,
+          branch: activePr ? activePr.branch : `${version}-spec`,
+          role: roleKey || "",
+          provider: sel.provider || "",
+          model: sel.model || "",
+          thinking: sel.thinking || "",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        state.prFeedback = data.error || `Stage ${action} failed for ${stageId} (HTTP ${res.status})`;
+        state.prFeedbackType = "err";
+      } else {
+        state.prFeedback =
+          action === "stop"
+            ? `Stopped ${stageId} — you can now change its model and click Resume.`
+            : `${action === "resume" ? "Resumed" : "Started"} ${stageId} (PID ${data.pid || "?"}) with ${sel.provider}/${sel.model} (${sel.thinking}).`;
+        state.prFeedbackType = "ok";
+      }
+      await fetchGithubPrs(false);
+      await fetchState();
+    } catch (err) {
+      state.prFeedback = `Error on ${stageId} ${action}: ${err.message}`;
+      state.prFeedbackType = "err";
+      renderPrLaunchBar();
+    }
+  }
+
+  function bindStageActionButtons(containerEl) {
+    containerEl.querySelectorAll(".btn-stage").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const stageId = btn.dataset.stageId;
+        const roleKey = btn.dataset.roleKey || "";
+        const action = btn.dataset.action;
+        if (stageId && action) {
+          triggerStageAction(stageId, roleKey, action);
+        }
+      });
+    });
+  }
+
+  function renderStageActionsHtml(n, extraClass = "node-stage-actions") {
+    if (!n.role_key) return "";
+    const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
+    if (!hasRunner) return "";
+    const isRunning = n.status === "running";
+    return `
+      <div class="${extraClass}">
+        <button class="btn-stage btn-stage-start" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="start" ${isRunning ? "disabled" : ""} title="Start fresh with the selected model">Start</button>
+        <button class="btn-stage btn-stage-stop" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="stop" ${!isRunning ? "disabled" : ""} title="Stop running stage (preserves worktree so you can switch models & Resume)">Stop</button>
+        <button class="btn-stage btn-stage-resume" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="resume" ${isRunning ? "disabled" : ""} title="Resume stage from existing worktree using the selected model">Resume</button>
+      </div>
+    `;
+  }
+
   function bindModelSelectContainer(containerEl, version) {
     containerEl.querySelectorAll(".pr-sel-provider, .pr-sel-model, .pr-sel-thinking").forEach((selEl) => {
       selEl.addEventListener("click", (ev) => ev.stopPropagation());
@@ -804,6 +883,7 @@
     });
 
     bindModelSelectContainer(els.dagColumns, d.project && d.project.version ? d.project.version : "");
+    bindStageActionButtons(els.dagColumns);
 
     requestAnimationFrame(() => drawEdges(d));
   }
@@ -815,7 +895,7 @@
     const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
     const srcLabel = sel.source === "custom" ? "Custom" : sel.source === "spec" ? "From Spec" : "Default";
     const srcClass = `src-${sel.source}`;
-    const locked = n.status === "running" || n.status === "completed" || n.status === "merged";
+    const locked = n.status === "running";
     const disAttr = locked ? "disabled" : "";
 
     return `
@@ -919,6 +999,7 @@
         </div>
         <div class="node-title" title="${esc(n.title)}">${esc(n.title)}</div>
         ${renderNodeModelPicker(n)}
+        ${renderStageActionsHtml(n, "node-stage-actions")}
         <div class="node-footer">${footerHtml}</div>
       </div>
     `;
@@ -1008,8 +1089,9 @@
       const activePr = (state.githubPrs || []).find((p) => p.version === (d.project && d.project.version)) || null;
       sections += `
         <div class="insp-section">
-          <h3>Stage Model Selector</h3>
+          <h3>Stage Model &amp; Controls</h3>
           ${buildRolePickerHtml(activePr, { key: n.role_key, label: n.owner })}
+          ${renderStageActionsHtml(n, "insp-stage-actions")}
         </div>
       `;
     }
@@ -1149,6 +1231,7 @@
 
     els.inspBody.innerHTML = sections;
     bindModelSelectContainer(els.inspBody, d.project && d.project.version ? d.project.version : "");
+    bindStageActionButtons(els.inspBody);
 
     els.inspBody.querySelectorAll(".run-item").forEach((el) => {
       el.addEventListener("click", () => {
