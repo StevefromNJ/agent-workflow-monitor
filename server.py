@@ -2380,15 +2380,15 @@ def send_agent_chat_message(
     work_dir = project_dir if has_local and project_dir is not None else Path.home()
     eff_orch = orch_dir if has_local else None
     defaults = _agent_chat_defaults(project_dir if has_local else None, aid)
-    eff_provider = provider.strip() or defaults["provider"]
-    eff_model = model.strip() or defaults["model"]
-    eff_thinking = thinking.strip().lower() or defaults["thinking"]
     chat_key = _agent_chat_key(project_id, aid)
-
     with _PM_CHAT_LOCK:
         cur = _PM_CHAT_ACTIVE.get(chat_key)
         if cur and cur.get("busy"):
             return HTTPStatus.CONFLICT, {"error": f"Agent '{aid}' is already responding to a message."}
+        active_cfg = cur.get("model_cfg") if isinstance(cur, dict) and isinstance(cur.get("model_cfg"), dict) else None
+    eff_provider = provider.strip() or (str(active_cfg.get("provider") or "").strip() if active_cfg else "") or defaults["provider"]
+    eff_model = model.strip() or (str(active_cfg.get("model") or "").strip() if active_cfg else "") or defaults["model"]
+    eff_thinking = thinking.strip().lower() or (str(active_cfg.get("thinking") or "").strip().lower() if active_cfg else "") or defaults["thinking"]
 
     builtin_resp = _handle_builtin_slash_command(
         project_id,

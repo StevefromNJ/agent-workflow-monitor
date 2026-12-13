@@ -1323,6 +1323,30 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 self.assertIn("Follow PM rules.", c[c.index("--append-system-prompt") + 1])
                 self.assertEqual(c[-2], "--")
                 self.assertEqual(c[-1], "/antigravity.doctor")
+
+                # Verify /model slash switch is inherited by subsequent turns with empty model args
+                captured_cmds.clear()
+                st_sw, _ = server.send_agent_chat_message(
+                    "slash-demo", "product-manager", repo, orch, "/model openai-codex/gpt-6.3-astra:xhigh"
+                )
+                self.assertEqual(st_sw, 200)
+                with mock.patch("server.subprocess.Popen", side_effect=_fake_popen):
+                    st_next, _ = server.send_agent_chat_message(
+                        "slash-demo", "product-manager", repo, orch, "Follow-up message"
+                    )
+                    self.assertEqual(st_next, 200)
+                    deadline = time.time() + 3.0
+                    pi_cmds2: list[list[str]] = []
+                    while time.time() < deadline:
+                        pi_cmds2 = [x for x in captured_cmds if x and ("pi-profile" in x[0] or Path(x[0]).name == "pi")]
+                        if pi_cmds2:
+                            break
+                        time.sleep(0.02)
+                self.assertEqual(len(pi_cmds2), 1)
+                c2 = pi_cmds2[0]
+                self.assertEqual(c2[c2.index("--provider") + 1], "openai-codex")
+                self.assertEqual(c2[c2.index("--model") + 1], "gpt-6.3-astra")
+                self.assertEqual(c2[c2.index("--thinking") + 1], "xhigh")
             finally:
                 httpd.shutdown()
                 httpd.server_close()
