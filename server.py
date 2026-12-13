@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 import urllib.error
+import urllib.parse
 import urllib.request
 
 APP_DIR = Path(__file__).resolve().parent
@@ -1836,6 +1837,49 @@ def _agent_chat_dir(orch_dir: Path | None, project_id: str, agent_id: str) -> Pa
     return cache_root / project_id / agent_id
 
 
+MAX_AGENT_UPLOAD_BYTES = 250 * 1024 * 1024  # 250 MiB (supports videos, archives, documents)
+
+
+def _agent_uploads_dir(orch_dir: Path | None, project_id: str, agent_id: str) -> Path:
+    return _agent_chat_dir(orch_dir, project_id, agent_id) / "uploads"
+
+
+def _sanitize_upload_filename(raw_name: str) -> str:
+    base = Path(str(raw_name or "").replace("\\", "/")).name.strip()
+    if not base or base in (".", ".."):
+        return "upload.bin"
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(base).stem).strip("._-") or "upload"
+    suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(base).suffix)[:16]
+    return f"{stem[:96]}{suffix}"
+
+
+def _classify_upload_kind(filename: str, mime: str) -> str:
+    m = (mime or "").lower()
+    ext = Path(filename).suffix.lower()
+    if m.startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"):
+        return "image"
+    if m.startswith("video/") or ext in (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"):
+        return "video"
+    if m.startswith("audio/") or ext in (".mp3", ".wav", ".ogg", ".m4a", ".flac"):
+        return "audio"
+    return "file"
+
+
+def _resolve_agent_upload(
+    orch_dir: Path | None,
+    project_id: str,
+    agent_id: str,
+    stored_name: str,
+) -> Path | None:
+    if not stored_name or "/" in stored_name or "\\" in stored_name or stored_name in (".", ".."):
+        return None
+    up_dir = _agent_uploads_dir(orch_dir, project_id, agent_id).resolve()
+    target = (up_dir / stored_name).resolve()
+    if not str(target).startswith(str(up_dir) + os.sep) or not target.is_file():
+        return None
+    return target
+
+
 def _load_pi_user_defaults() -> dict[str, str]:
     defaults = {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "medium"}
     settings_p = Path.home() / ".pi" / "agent" / "settings.json"
@@ -2367,18 +2411,54 @@ def send_agent_chat_message(
     provider: str = "",
     model: str = "",
     thinking: str = "",
+    attachments: list[dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     aid = _normalize_agent_id(agent_id)
     msg = user_message.strip()
-    if not msg:
-        return HTTPStatus.BAD_REQUEST, {"error": "Message cannot be empty."}
-
     has_local = bool(project_dir is not None and project_dir.is_dir())
+    eff_orch = orch_dir if has_local else None
+
+    # Validate any attached uploaded files against this agent's uploads directory
+    verified_attachments: list[dict[str, Any]] = []
+    if isinstance(attachments, list):
+        for raw_att in attachments[:20]:
+            if not isinstance(raw_att, dict):
+                continue
+            stored = str(raw_att.get("stored_name") or "").strip()
+            resolved = _resolve_agent_upload(eff_orch, project_id, aid, stored)
+            if resolved is None:
+                continue
+            orig_name = str(raw_att.get("name") or stored).strip() or stored
+            mime = str(raw_att.get("mime") or "").strip() or (mimetypes.guess_type(orig_name)[0] or "application/octet-stream")
+            kind = _classify_upload_kind(orig_name, mime)
+            try:
+                fsize = resolved.stat().st_size
+            except OSError:
+                fsize = 0
+            rel_p = ""
+            if has_local and project_dir is not None:
+                try:
+                    rel_p = resolved.relative_to(project_dir.resolve()).as_posix()
+                except ValueError:
+                    rel_p = ""
+            verified_attachments.append({
+                "stored_name": stored,
+                "name": orig_name,
+                "abs_path": str(resolved),
+                "rel_path": rel_p,
+                "size": fsize,
+                "mime": mime,
+                "kind": kind,
+                "url": f"/api/agent-chat/upload?project={urllib.parse.quote(project_id, safe='')}&agent={urllib.parse.quote(aid, safe='')}&file={urllib.parse.quote(stored, safe='')}",
+            })
+
+    if not msg and not verified_attachments:
+        return HTTPStatus.BAD_REQUEST, {"error": "Message or attachment is required."}
+
     if not has_local and aid != "default":
         return HTTPStatus.BAD_REQUEST, {"error": "Clone this project locally before chatting with repo-scoped profiles."}
 
     work_dir = project_dir if has_local and project_dir is not None else Path.home()
-    eff_orch = orch_dir if has_local else None
     defaults = _agent_chat_defaults(project_dir if has_local else None, aid)
     chat_key = _agent_chat_key(project_id, aid)
     with _PM_CHAT_LOCK:
@@ -2421,12 +2501,15 @@ def send_agent_chat_message(
             session_file = Path(session_file_str)
 
         now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        hist["messages"].append({
+        user_entry: dict[str, Any] = {
             "id": f"u-{int(time.time() * 1000)}",
             "role": "user",
             "text": msg,
             "utc": now_utc,
-        })
+        }
+        if verified_attachments:
+            user_entry["attachments"] = verified_attachments
+        hist["messages"].append(user_entry)
         _write_agent_history(eff_orch, project_id, aid, hist)
 
         turn_log = cdir / "current-turn.log"
@@ -2446,6 +2529,17 @@ def send_agent_chat_message(
     # Keep prompt_to_send untouched (starting with `/` for pi.dev slash commands, prompt templates,
     # skills, and extension commands) by passing first-turn profile instructions via --append-system-prompt.
     prompt_to_send = msg
+    if verified_attachments:
+        att_lines = [
+            "The user attached the following uploaded files from their computer. Inspect/use them directly via their file paths:"
+        ]
+        for att in verified_attachments:
+            rel_note = f" (repo-relative: `{att['rel_path']}`)" if att.get("rel_path") else ""
+            att_lines.append(
+                f"- `{att['abs_path']}`{rel_note} — original name: `{att['name']}`, type: `{att['mime']}`, size: {att['size']} bytes"
+            )
+        att_block = "\n".join(att_lines)
+        prompt_to_send = f"{msg}\n\n{att_block}" if msg else att_block
     append_sys_prompt = ""
     if is_first_turn and aid != "default":
         instr = _load_agent_profile_instructions(project_dir if has_local else None, aid)
@@ -5246,6 +5340,63 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(get_agent_chat_state(proj["id"], agent_id, p_dir, o_dir))
             return
 
+        if path == "/api/agent-chat/upload":
+            proj, _ = self.config.resolve_project(project_id)
+            agent_id = _normalize_agent_id(qs.get("agent", ["product-manager"])[0])
+            stored_name = qs.get("file", [""])[0]
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            o_dir = Path(proj["orch_dir"]) if (proj.get("orch_dir") and p_dir and p_dir.is_dir()) else None
+            target = _resolve_agent_upload(o_dir, proj["id"], agent_id, stored_name)
+            if target is None:
+                self.send_error(HTTPStatus.NOT_FOUND, "Uploaded file not found")
+                return
+            ctype, _ = mimetypes.guess_type(target.name)
+            ctype = ctype or "application/octet-stream"
+            file_size = target.stat().st_size
+            range_hdr = (self.headers.get("Range") or "").strip()
+            start = 0
+            end = file_size - 1
+            status = HTTPStatus.OK
+            if range_hdr.startswith("bytes=") and file_size > 0:
+                m_rng = re.match(r"^bytes=(\d*)-(\d*)$", range_hdr)
+                if m_rng:
+                    r_start, r_end = m_rng.group(1), m_rng.group(2)
+                    if r_start:
+                        start = int(r_start)
+                        end = int(r_end) if r_end else (file_size - 1)
+                    elif r_end:
+                        suffix_len = int(r_end)
+                        start = max(0, file_size - suffix_len)
+                        end = file_size - 1
+                    if start >= file_size or end < start:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.end_headers()
+                        return
+                    end = min(end, file_size - 1)
+                    status = HTTPStatus.PARTIAL_CONTENT
+            length = max(0, end - start + 1) if file_size > 0 else 0
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(length))
+            if status == HTTPStatus.PARTIAL_CONTENT:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            with target.open("rb") as fh:
+                if start > 0:
+                    fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            return
+
         if path == "/api/project-file":
             rel = qs.get("path", [""])[0]
             proj, _ = self.config.resolve_project(project_id)
@@ -5369,6 +5520,73 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         parsed = urlparse(self.path)
         path = parsed.path
+
+        # Binary file/video upload endpoint for Agent Hub (streams raw bytes directly to disk)
+        if path == "/api/agent-chat/upload":
+            qs = parse_qs(parsed.query)
+            project_id = qs.get("project", [None])[0]
+            proj, _ = self.config.resolve_project(project_id)
+            agent_id = _normalize_agent_id(qs.get("agent", ["product-manager"])[0])
+            raw_fname = qs.get("filename", ["upload.bin"])[0]
+            safe_name = _sanitize_upload_filename(raw_fname)
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0:
+                self.send_json({"error": "Empty upload body."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            if length > MAX_AGENT_UPLOAD_BYTES:
+                self.send_json(
+                    {"error": f"File exceeds maximum upload limit ({MAX_AGENT_UPLOAD_BYTES // (1024 * 1024)} MB)."},
+                    status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                )
+                return
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            has_local = bool(p_dir is not None and p_dir.is_dir())
+            o_dir = Path(proj["orch_dir"]) if (proj.get("orch_dir") and has_local) else None
+            up_dir = _agent_uploads_dir(o_dir, proj["id"], agent_id)
+            up_dir.mkdir(parents=True, exist_ok=True)
+            ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+            stored_name = f"{ts}-{secrets.token_hex(3)}-{safe_name}"
+            dest = up_dir / stored_name
+            tmp = up_dir / f".tmp-{stored_name}-{os.getpid()}"
+            written = 0
+            try:
+                with tmp.open("wb") as fh:
+                    remaining = length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        written += len(chunk)
+                        remaining -= len(chunk)
+                os.replace(tmp, dest)
+            except Exception as exc:
+                tmp.unlink(missing_ok=True)
+                self.send_json({"error": f"Upload failed: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            mime = (self.headers.get("X-File-Type") or "").strip() or (mimetypes.guess_type(safe_name)[0] or "application/octet-stream")
+            kind = _classify_upload_kind(safe_name, mime)
+            rel_p = ""
+            if has_local and p_dir is not None:
+                try:
+                    rel_p = dest.resolve().relative_to(p_dir.resolve()).as_posix()
+                except ValueError:
+                    rel_p = ""
+            self.send_json({
+                "stored_name": stored_name,
+                "name": Path(raw_fname.replace("\\", "/")).name or safe_name,
+                "abs_path": str(dest.resolve()),
+                "rel_path": rel_p,
+                "size": written,
+                "mime": mime,
+                "kind": kind,
+                "url": f"/api/agent-chat/upload?project={urllib.parse.quote(proj['id'], safe='')}&agent={urllib.parse.quote(agent_id, safe='')}&file={urllib.parse.quote(stored_name, safe='')}",
+            })
+            return
+
         body = self._read_json_body()
         if body is None:
             self.send_json({"error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
@@ -5403,6 +5621,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
                     provider=str(body.get("provider") or ""),
                     model=str(body.get("model") or ""),
                     thinking=str(body.get("thinking") or ""),
+                    attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else None,
                 )
             elif path == "/api/agent-chat/stop":
                 status_code, resp = stop_agent_chat_turn(proj["id"], agent_id)

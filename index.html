@@ -240,12 +240,17 @@
 
         <div class="pm-chat-messages agent-hub-messages" id="hub-chat-messages"></div>
 
-        <div class="pm-chat-composer agent-hub-composer">
+        <div class="pm-chat-composer agent-hub-composer" id="hub-composer">
           <div class="hub-slash-menu" id="hub-slash-menu" style="display:none;" role="listbox" aria-label="pi.dev slash commands"></div>
-          <textarea id="hub-chat-input" class="pm-chat-input" rows="2" placeholder="Message Product Manager (type / for pi.dev slash commands)..."></textarea>
-          <div class="pm-chat-composer-btns">
-            <button id="btn-hub-stop" class="btn-danger" type="button" style="display:none;">Stop</button>
-            <button id="btn-hub-send" class="btn-primary" type="button">Send</button>
+          <div class="hub-attachments-tray" id="hub-attachments-tray" style="display:none;"></div>
+          <div class="hub-composer-row">
+            <input type="file" id="hub-file-input" multiple style="display:none;" />
+            <button id="btn-hub-attach" class="btn-secondary hub-attach-btn" type="button" title="Upload files, images, or videos from your computer">📎</button>
+            <textarea id="hub-chat-input" class="pm-chat-input" rows="2" placeholder="Message Product Manager (type / for slash commands, or drop/paste files &amp; videos)..."></textarea>
+            <div class="pm-chat-composer-btns">
+              <button id="btn-hub-stop" class="btn-danger" type="button" style="display:none;">Stop</button>
+              <button id="btn-hub-send" class="btn-primary" type="button">Send</button>
+            </div>
           </div>
         </div>
       </div>

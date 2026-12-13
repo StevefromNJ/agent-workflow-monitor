@@ -1352,6 +1352,102 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
 
+    def test_agent_hub_file_and_video_upload_range_and_prompt_attachment(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "upload-demo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            orch.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = server.MonitorConfig([repo], [], None)
+            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # 1) Upload a video file
+                video_bytes = b"\x00\x00\x00\x18ftypmp42DEMO_VIDEO_PAYLOAD"
+                req_up = urllib.request.Request(
+                    f"{base}/api/agent-chat/upload?project=upload-demo&agent=product-manager&filename=walkthrough.mp4",
+                    data=video_bytes,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "X-CSRF-Token": server.CSRF_TOKEN,
+                        "X-File-Type": "video/mp4",
+                        "Origin": base,
+                    },
+                    method="POST",
+                )
+                up_resp = json.loads(urllib.request.urlopen(req_up, timeout=5).read().decode("utf-8"))
+                self.assertEqual(up_resp["kind"], "video")
+                self.assertEqual(up_resp["name"], "walkthrough.mp4")
+                self.assertEqual(up_resp["size"], len(video_bytes))
+                self.assertTrue(Path(up_resp["abs_path"]).is_file())
+
+                # 2) Verify Range request (206 Partial Content) for HTML5 video seeking
+                req_rng = urllib.request.Request(f"{base}{up_resp['url']}", headers={"Range": "bytes=0-7"})
+                with urllib.request.urlopen(req_rng, timeout=5) as r:
+                    self.assertEqual(r.status, 206)
+                    self.assertEqual(r.read(), video_bytes[:8])
+
+                # 3) Verify path traversal is rejected with 404
+                with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+                    urllib.request.urlopen(
+                        f"{base}/api/agent-chat/upload?project=upload-demo&agent=product-manager&file=../../etc/passwd",
+                        timeout=5,
+                    )
+                self.assertEqual(ctx_trav.exception.code, 404)
+
+                # 4) Send attachment-only message and verify prompt includes exact file path
+                captured: list[list[str]] = []
+
+                class _FakeProc:
+                    pid = 99999
+                    def wait(self) -> int:
+                        return 0
+
+                def _fake_popen(cmd, **kwargs):
+                    captured.append(list(cmd))
+                    return _FakeProc()
+
+                with mock.patch("server.subprocess.Popen", side_effect=_fake_popen):
+                    req_send = urllib.request.Request(
+                        f"{base}/api/agent-chat/send",
+                        data=json.dumps({
+                            "project": "upload-demo",
+                            "agent": "product-manager",
+                            "message": "",
+                            "attachments": [up_resp],
+                        }).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-CSRF-Token": server.CSRF_TOKEN,
+                            "Origin": base,
+                        },
+                        method="POST",
+                    )
+                    send_resp = json.loads(urllib.request.urlopen(req_send, timeout=5).read().decode("utf-8"))
+                    deadline = time.time() + 3.0
+                    pi_cmds: list[list[str]] = []
+                    while time.time() < deadline:
+                        pi_cmds = [c for c in captured if c and ("pi-profile" in c[0] or Path(c[0]).name == "pi")]
+                        if pi_cmds:
+                            break
+                        time.sleep(0.02)
+
+                self.assertEqual(len(pi_cmds), 1)
+                prompt_arg = pi_cmds[0][-1]
+                self.assertIn(up_resp["abs_path"], prompt_arg)
+                self.assertIn("walkthrough.mp4", prompt_arg)
+                user_msgs = [m for m in send_resp.get("messages", []) if m.get("role") == "user"]
+                self.assertTrue(user_msgs and user_msgs[-1].get("attachments"))
+                self.assertEqual(user_msgs[-1]["attachments"][0]["kind"], "video")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+
 
 if __name__ == "__main__":
     unittest.main()

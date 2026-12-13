@@ -57,6 +57,8 @@
     hubSlashOpen: false,
     hubSlashIdx: 0,
     hubSlashMatches: [],
+    hubPendingAttachments: [],
+    hubUploadingCount: 0,
     hubPollTimer: null,
     uiModelEdits: {},
     launchModelsCollapsed: false,
@@ -77,6 +79,10 @@
     hubSelModel: document.getElementById("hub-sel-model"),
     hubSelThinking: document.getElementById("hub-sel-thinking"),
     hubChatMessages: document.getElementById("hub-chat-messages"),
+    hubComposer: document.getElementById("hub-composer"),
+    hubAttachmentsTray: document.getElementById("hub-attachments-tray"),
+    hubFileInput: document.getElementById("hub-file-input"),
+    btnHubAttach: document.getElementById("btn-hub-attach"),
     hubSlashMenu: document.getElementById("hub-slash-menu"),
     hubChatInput: document.getElementById("hub-chat-input"),
     btnHubSend: document.getElementById("btn-hub-send"),
@@ -740,6 +746,98 @@
     }
   }
 
+  function renderHubAttachmentsHtml(attachments) {
+    if (!attachments || !attachments.length) return "";
+    const parts = attachments.map((att) => {
+      const url = att.url || "";
+      const name = att.name || att.stored_name || "file";
+      const sizeStr = att.size ? fmtBytes(att.size) : "";
+      if (att.kind === "image" && url) {
+        return `<div class="pm-img-card" data-full-src="${esc(url)}" data-full-cap="${esc(name)}" title="Click to enlarge"><img src="${esc(url)}" alt="${esc(name)}" loading="lazy" /><div class="pm-img-cap">${esc(name)}</div></div>`;
+      }
+      if (att.kind === "video" && url) {
+        return `<div style="display:flex; flex-direction:column; gap:4px;"><video class="hub-msg-video" controls preload="metadata" src="${esc(url)}"></video><span style="font-size:11px; color:var(--text-muted);">🎬 ${esc(name)}${sizeStr ? ` (${esc(sizeStr)})` : ""}</span></div>`;
+      }
+      const icon = att.kind === "audio" ? "🎵" : "📄";
+      return `<a class="hub-msg-file-chip" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${icon} <span>${esc(name)}</span>${sizeStr ? `<span class="hub-att-size">(${esc(sizeStr)})</span>` : ""}</a>`;
+    });
+    return `<div class="hub-msg-attachments">${parts.join("")}</div>`;
+  }
+
+  function renderHubAttachmentsTray() {
+    if (!els.hubAttachmentsTray) return;
+    const list = state.hubPendingAttachments || [];
+    const up = state.hubUploadingCount || 0;
+    if (!list.length && up <= 0) {
+      els.hubAttachmentsTray.style.display = "none";
+      els.hubAttachmentsTray.innerHTML = "";
+      return;
+    }
+    const chips = list.map((att, idx) => {
+      const thumb =
+        att.kind === "image" && att.url
+          ? `<img src="${esc(att.url)}" alt="${esc(att.name)}" />`
+          : `<span>${att.kind === "video" ? "🎬" : att.kind === "audio" ? "🎵" : "📄"}</span>`;
+      return `
+        <div class="hub-att-chip" title="${esc(att.abs_path || att.name)}">
+          ${thumb}
+          <span class="hub-att-name">${esc(att.name)}</span>
+          <span class="hub-att-size">${esc(fmtBytes(att.size || 0))}</span>
+          <button class="hub-att-remove" type="button" data-att-idx="${idx}" title="Remove attachment">×</button>
+        </div>
+      `;
+    });
+    if (up > 0) {
+      chips.push(`<div class="hub-att-chip"><span class="hub-att-name">Uploading ${up} file${up > 1 ? "s" : ""}...</span></div>`);
+    }
+    els.hubAttachmentsTray.innerHTML = chips.join("");
+    els.hubAttachmentsTray.style.display = "flex";
+    els.hubAttachmentsTray.querySelectorAll(".hub-att-remove").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.attIdx);
+        if (!Number.isNaN(idx)) {
+          state.hubPendingAttachments.splice(idx, 1);
+          renderHubAttachmentsTray();
+        }
+      });
+    });
+  }
+
+  async function uploadHubFiles(fileList) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (!files.length) return;
+    const aid = state.hubSelectedAgent || "product-manager";
+    state.hubUploadingCount = (state.hubUploadingCount || 0) + files.length;
+    renderHubAttachmentsTray();
+    for (const file of files) {
+      try {
+        const url = `/api/agent-chat/upload${buildQuery({
+          project: state.projectId,
+          agent: aid,
+          filename: file.name || "upload.bin",
+        })}`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-CSRF-Token": CSRF_TOKEN,
+            "X-File-Type": file.type || "",
+          },
+          body: file,
+        });
+        const data = await res.json();
+        if (res.ok && data.stored_name) {
+          state.hubPendingAttachments.push(data);
+        }
+      } catch {
+        // ignore single-file error
+      } finally {
+        state.hubUploadingCount = Math.max(0, (state.hubUploadingCount || 1) - 1);
+        renderHubAttachmentsTray();
+      }
+    }
+  }
+
   function renderHubChat() {
     const d = state.hubChatData;
     if (!d || !els.hubChatMessages) return;
@@ -772,11 +870,11 @@
       const cls = isUser ? "pm-msg pm-msg-user" : "pm-msg pm-msg-assistant";
       const metaLeft = isUser ? "You" : `${d.label || state.hubSelectedAgent}${m.model ? ` · ${m.model}` : ""}`;
       const timeOnly = m.utc ? m.utc.slice(11, 19) + "Z" : "";
-      const mediaHtml = !isUser ? renderPmMediaHtml(m) : "";
+      const mediaHtml = !isUser ? renderPmMediaHtml(m) : renderHubAttachmentsHtml(m.attachments);
       return `
         <div class="${cls}">
           <div class="pm-msg-meta"><span>${esc(metaLeft)}</span><span>${esc(timeOnly)}</span></div>
-          <div class="pm-msg-body">${renderChatMarkdown(m.text)}</div>
+          ${m.text ? `<div class="pm-msg-body">${renderChatMarkdown(m.text)}</div>` : ""}
           ${mediaHtml}
         </div>
       `;
@@ -813,8 +911,12 @@
   async function sendHubMessage() {
     if (!els.hubChatInput) return;
     const text = els.hubChatInput.value.trim();
-    if (!text) return;
+    const attachments = (state.hubPendingAttachments || []).slice();
+    if (!text && !attachments.length) return;
+    if (state.hubUploadingCount > 0) return;
     els.hubChatInput.value = "";
+    state.hubPendingAttachments = [];
+    renderHubAttachmentsTray();
     hideHubSlashMenu();
     const aid = state.hubSelectedAgent || "product-manager";
     const sel = state.hubAgentModels[aid] || { provider: "antigravity", model: "gemini-4-neon", thinking: "medium" };
@@ -829,6 +931,7 @@
           provider: sel.provider,
           model: sel.model,
           thinking: sel.thinking,
+          attachments,
         }),
       });
       const data = await res.json();
@@ -2962,6 +3065,48 @@
       if (ev.key === "Enter" && !ev.shiftKey && window.innerWidth > 768) {
         ev.preventDefault();
         sendHubMessage();
+      }
+    });
+  }
+  if (els.btnHubAttach && els.hubFileInput) {
+    els.btnHubAttach.addEventListener("click", () => {
+      els.hubFileInput.value = "";
+      els.hubFileInput.click();
+    });
+    els.hubFileInput.addEventListener("change", () => {
+      if (els.hubFileInput.files && els.hubFileInput.files.length) {
+        uploadHubFiles(els.hubFileInput.files);
+      }
+    });
+  }
+  if (els.hubComposer) {
+    const prevent = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+    };
+    ["dragenter", "dragover"].forEach((evt) => {
+      els.hubComposer.addEventListener(evt, (ev) => {
+        prevent(ev);
+        els.hubComposer.classList.add("drag-over");
+      });
+    });
+    ["dragleave", "drop"].forEach((evt) => {
+      els.hubComposer.addEventListener(evt, (ev) => {
+        prevent(ev);
+        els.hubComposer.classList.remove("drag-over");
+      });
+    });
+    els.hubComposer.addEventListener("drop", (ev) => {
+      if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+        uploadHubFiles(ev.dataTransfer.files);
+      }
+    });
+  }
+  if (els.hubChatInput) {
+    els.hubChatInput.addEventListener("paste", (ev) => {
+      const items = ev.clipboardData && ev.clipboardData.files;
+      if (items && items.length) {
+        uploadHubFiles(items);
       }
     });
   }
