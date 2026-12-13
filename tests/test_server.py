@@ -1439,6 +1439,71 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 else:
                     server.os.environ["WORKFLOW_AUTO_START_FILE"] = prev_env
 
+    def test_duplicate_stage_start_rejected_and_live_ps_overrides_stale_failed_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "dup-guard-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.9.2"
+            active = orch / "active"
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# runner\n", encoding="utf-8")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v0.9.2.md").write_text("# Spec\n", encoding="utf-8")
+            ver.mkdir(parents=True)
+            active.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            # 1. Duplicate start while active/<stage>.json has a live PID returns 409 Conflict
+            (active / "SOFTWARE-ARCHITECT.json").write_text(
+                json.dumps({"ticket_id": "SOFTWARE-ARCHITECT", "pid": server.os.getpid()}),
+                encoding="utf-8",
+            )
+            code, resp = server.run_stage_action(
+                project_dir=repo,
+                orch_dir=orch,
+                version="v0.9.2",
+                stage_id="SOFTWARE-ARCHITECT",
+                action="start",
+            )
+            self.assertEqual(code, 409)
+            self.assertTrue(resp.get("already_running"))
+            self.assertEqual(resp.get("pid"), server.os.getpid())
+
+            # 2. Even if active marker was cleared & pipeline-state says failed, a live pipeline.py ps entry reports running
+            (active / "SOFTWARE-ARCHITECT.json").unlink()
+            (ver / "pipeline-state.json").write_text(
+                json.dumps(
+                    {
+                        "version": "v0.9.2",
+                        "status": "failed",
+                        "runner_pid": 999999,
+                        "stages": {
+                            "PRODUCT-MANAGER": {"status": "completed"},
+                            "SOFTWARE-ARCHITECT": {"status": "failed", "pid": 999998, "exit_code": 1},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_ps = [
+                {
+                    "pid": server.os.getpid(),
+                    "ppid": 1,
+                    "cpu": 1.0,
+                    "mem": 0.5,
+                    "etime": "05:00",
+                    "tty": "?",
+                    "kind": "orchestrator_cli",
+                    "cmd": "python3 tools/orchestrator/pipeline.py stage-start ...",
+                    "_full_cmd": f"python3 {repo}/tools/orchestrator/pipeline.py stage-start --repo-root {repo} --version v0.9.2 --stage SOFTWARE-ARCHITECT --mode start",
+                }
+            ]
+            server._CACHE.clear()
+            with mock.patch.object(server, "get_live_processes", return_value=fake_ps):
+                st = server.collect_state(repo, orch, "v0.9.2")
+            sa = next(n for n in st["nodes"] if n["id"] == "SOFTWARE-ARCHITECT")
+            self.assertEqual(sa["status"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()

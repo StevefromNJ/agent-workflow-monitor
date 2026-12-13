@@ -1704,6 +1704,39 @@ def save_run_overrides(
     return HTTPStatus.OK, {"saved": True, "version": version, "updated": updated_keys, "roles": roles_map, "sources": sources_map}
 
 
+def _find_live_stage_pid(orch_dir: Path, version: str, stage_id: str) -> int | None:
+    """Return a live PID if `stage_id` (or its nested cold review / active pipeline runner) is already running."""
+    check_ids = [stage_id]
+    if stage_id == "PRODUCT-MANAGER":
+        check_ids.append("PM-COLD-REVIEW")
+    elif stage_id == "SOFTWARE-ARCHITECT":
+        check_ids.append("ARCHITECT-COLD-REVIEW")
+
+    active_dir = orch_dir / "active"
+    if active_dir.is_dir():
+        for sid in check_ids:
+            meta = safe_read_json(active_dir / f"{sid}.json")
+            if isinstance(meta, dict):
+                pid = meta.get("pid")
+                if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                    return pid
+
+    pstate = safe_read_json(orch_dir / version / "pipeline-state.json")
+    if isinstance(pstate, dict):
+        stages = pstate.get("stages") or {}
+        for sid in check_ids:
+            st_obj = stages.get(sid)
+            if isinstance(st_obj, dict) and st_obj.get("status") == "running":
+                pid = st_obj.get("pid")
+                if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                    return pid
+        if pstate.get("status") == "running" and stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
+            rpid = pstate.get("runner_pid")
+            if isinstance(rpid, int) and rpid > 0 and pid_alive(rpid):
+                return rpid
+    return None
+
+
 def run_stage_action(
     project_dir: Path,
     orch_dir: Path,
@@ -1760,7 +1793,18 @@ def run_stage_action(
         data["action"] = "stop"
         return HTTPStatus.OK, data
 
-    # action in ("start", "resume"): persist model override first if provided
+    # action in ("start", "resume"): reject duplicate launches if the stage is already running
+    live_pid = _find_live_stage_pid(orch_dir, version, stage_id)
+    if live_pid is not None:
+        return HTTPStatus.CONFLICT, {
+            "error": f"Stage {stage_id} is already running (PID {live_pid}). Stop it first before starting again.",
+            "already_running": True,
+            "pid": live_pid,
+            "stage": stage_id,
+            "version": version,
+        }
+
+    # persist model override first if provided
     if role and any((provider, model, thinking)):
         save_run_overrides(
             orch_dir,
@@ -2945,6 +2989,7 @@ def get_live_processes(project_name: str) -> list[dict[str, Any]]:
         "orchestrator/dispatch.py",
         "orchestrator/audit.py",
         "orchestrator/build_ticket_brief.py",
+        "orchestrator/pipeline.py",
     )
     pipeline_tokens = (
         "sync_win_mirror.sh",
@@ -2997,6 +3042,7 @@ def get_live_processes(project_name: str) -> list[dict[str, Any]]:
                 "tty": tty,
                 "kind": kind,
                 "cmd": short_cmd,
+                "_full_cmd": args,
             })
     return procs
 
@@ -4201,6 +4247,23 @@ def collect_state(
         }
     )
 
+    live_processes_raw = get_live_processes(project_name_override or effective_dir.name) if has_local else []
+
+    def _has_live_ps_for_pre_stage(sid: str) -> bool:
+        if not live_processes_raw or not version:
+            return False
+        repo_str = str(effective_dir)
+        stage_flag = f"--stage {sid}"
+        ver_flag = f"--version {version}"
+        for p in live_processes_raw:
+            cmd = str(p.get("_full_cmd") or p.get("cmd") or "")
+            if "pipeline.py" in cmd and ver_flag in cmd and (stage_flag in cmd or (sid == "PRODUCT-MANAGER" and " run " in cmd)):
+                if not repo_str or repo_str in cmd:
+                    return True
+        return False
+
+    live_processes = [{k: v for k, v in p.items() if k != "_full_cmd"} for p in live_processes_raw]
+
     # Pre-execution pipeline stages (Product Manager -> Software Architect -> Orchestrator)
     has_pre_exec = bool(
         version
@@ -4364,7 +4427,7 @@ def collect_state(
             (matching_pr or {}).get("branch") or pipeline_state.get("branch") or f"{version}-spec",
             fallback_completed=bool((spec_tickets or arch_state.get("status") in ("running", "completed")) and not pm_state),
             prereq_done=bool(matching_pr or has_prod_spec_file),
-            extra_running=pm_cold_running,
+            extra_running=pm_cold_running or _has_live_ps_for_pre_stage("PRODUCT-MANAGER"),
             extra_live=pm_cold_live if pm_cold_running else None,
         )
         pm_telemetry = parse_pm_substeps(
@@ -4435,7 +4498,7 @@ def collect_state(
             f"{version}-spec",
             fallback_completed=bool(spec_tickets and not arch_state),
             prereq_done=pm_done,
-            extra_running=cold_stage_running,
+            extra_running=cold_stage_running or _has_live_ps_for_pre_stage("SOFTWARE-ARCHITECT"),
             extra_live=cold_live if cold_stage_running else None,
         )
         arch_telemetry = parse_architect_substeps(
@@ -4496,6 +4559,7 @@ def collect_state(
             f"{version}-impl",
             fallback_completed=all_tickets_done and not orch_state,
             prereq_done=(node_status_map.get("SOFTWARE-ARCHITECT") in done_states),
+            extra_running=_has_live_ps_for_pre_stage("ORCHESTRATOR"),
         )
         if orch_node["status"] == "ready" and any_ticket_activity and not orch_state:
             orch_node["status"] = "running"
@@ -4834,7 +4898,7 @@ def collect_state(
         },
         "ticks": ticks,
         "alerts": alert_lines[-20:][::-1],
-        "processes": get_live_processes(proj_name) if has_local else [],
+        "processes": live_processes,
         "worktrees": worktrees,
         "groups": spec_groups,
         "nodes": nodes,
