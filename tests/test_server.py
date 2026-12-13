@@ -1504,6 +1504,82 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             sa = next(n for n in st["nodes"] if n["id"] == "SOFTWARE-ARCHITECT")
             self.assertEqual(sa["status"], "running")
 
+    def test_shared_images_listing_direct_serving_traversal_block_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "img-repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            img_dir = Path(td) / "agent-images"
+            (img_dir / "v0.2.1").mkdir(parents=True)
+            png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            (img_dir / "hero.png").write_bytes(png_bytes)
+            (img_dir / "v0.2.1" / "river view.png").write_bytes(png_bytes)
+            (img_dir / ".hidden.png").write_bytes(png_bytes)
+            (img_dir / "notes.txt").write_text("not an image\n", encoding="utf-8")
+
+            cfg = server.MonitorConfig([repo], [])
+            prev_cfg = server.WorkflowHandler.config
+            server.WorkflowHandler.config = cfg
+            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            prev_env = server.os.environ.get("WORKFLOW_IMAGES_DIR")
+            server.os.environ["WORKFLOW_IMAGES_DIR"] = str(img_dir)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                with urllib.request.urlopen(f"{base}/api/images", timeout=5) as resp:
+                    listing = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(listing["count"], 2)
+                rels = {i["rel_path"] for i in listing["images"]}
+                self.assertEqual(rels, {"hero.png", "v0.2.1/river view.png"})
+
+                # Direct image GET with URL-encoded space works
+                sub_item = next(i for i in listing["images"] if i["rel_path"] == "v0.2.1/river view.png")
+                with urllib.request.urlopen(f"{base}{sub_item['url']}", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                    self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(resp.read(), png_bytes)
+
+                # Traversal, hidden dotfiles, and non-image files return 404
+                for bad_path in ("/images/notes.txt", "/images/.hidden.png", "/images/..%2Fnotes.txt"):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(f"{base}{bad_path}", timeout=3)
+                    self.assertEqual(ctx.exception.code, 404)
+
+                # Delete requires CSRF
+                bad_del = urllib.request.Request(
+                    f"{base}/api/images/delete",
+                    data=json.dumps({"rel_path": "hero.png"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": base},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_403:
+                    urllib.request.urlopen(bad_del, timeout=3)
+                self.assertEqual(ctx_403.exception.code, 403)
+
+                # Delete with valid CSRF succeeds and removes file
+                ok_del = urllib.request.Request(
+                    f"{base}/api/images/delete",
+                    data=json.dumps({"rel_path": "hero.png"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": base, "X-CSRF-Token": server.CSRF_TOKEN},
+                    method="POST",
+                )
+                with urllib.request.urlopen(ok_del, timeout=5) as resp:
+                    del_data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(del_data["ok"])
+                self.assertEqual(del_data["count"], 1)
+                self.assertFalse((img_dir / "hero.png").exists())
+            finally:
+                if prev_env is None:
+                    server.os.environ.pop("WORKFLOW_IMAGES_DIR", None)
+                else:
+                    server.os.environ["WORKFLOW_IMAGES_DIR"] = prev_env
+                httpd.shutdown()
+                httpd.server_close()
+                server.WorkflowHandler.config = prev_cfg
+
 
 if __name__ == "__main__":
     unittest.main()

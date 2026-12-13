@@ -371,6 +371,26 @@ function createMockRuntime(customStateOverrides = {}) {
   };
 
   let automationEnabled = false;
+  let sharedImages = [
+    {
+      name: "harbor-concept.png",
+      rel_path: "v0.2.1/harbor-concept.png",
+      folder: "v0.2.1",
+      url: "/images/v0.2.1/harbor-concept.png",
+      size_bytes: 245760,
+      mtime: 1797184000,
+      mtime_utc: "2026-12-13T18:15:00Z",
+    },
+    {
+      name: "lantern-study.png",
+      rel_path: "lantern-study.png",
+      folder: "",
+      url: "/images/lantern-study.png",
+      size_bytes: 102400,
+      mtime: 1797183000,
+      mtime_utc: "2026-12-13T18:00:00Z",
+    },
+  ];
   const automationStages = {
     "PRODUCT-MANAGER": false,
     "SOFTWARE-ARCHITECT": false,
@@ -621,6 +641,21 @@ function createMockRuntime(customStateOverrides = {}) {
             { label: "GPU (RTX 5080)", used_pct: 15, value_text: "15%" },
           ],
         }),
+      };
+    }
+    if (url === "/api/images" && method === "GET") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ dir: "/home/andylam/agent-images", count: sharedImages.length, images: sharedImages }),
+      };
+    }
+    if (url === "/api/images/delete" && method === "POST") {
+      sharedImages = sharedImages.filter((i) => i.rel_path !== body.rel_path);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, dir: "/home/andylam/agent-images", count: sharedImages.length, images: sharedImages }),
       };
     }
     if (url === "/api/defaults/models" && method === "POST") {
@@ -897,14 +932,8 @@ test("Boot, Topbar, Hub Strip, Usage Strip, and PR Launch Bar components", async
   assert.equal(office3dCalls.created, 1);
   assert.ok(office3dCalls.updates >= 1);
 
-  // Auto-Start PRs toggle posts /api/automation
-  const autoCb = doc.getElementById("auto-start-prs");
-  autoCb.checked = true;
-  autoCb.dispatchEvent({ type: "change" });
-  await flush();
-  const autoPost = apiCalls.find((c) => c.url === "/api/automation" && c.method === "POST");
-  assert.ok(autoPost, "Expected POST /api/automation");
-  assert.equal(autoPost.body.enabled, true);
+  // Top-right Auto-Start PRs toggle was removed (moved onto per-stage PM/SA/Orchestrator cards)
+  assert.equal(doc.getElementById("auto-start-prs"), null);
 });
 
 test("3D Studio HUD, Logs Rail, Glass HUD Tabs, and Model Selector sync (incl. Independent Cold Review)", async () => {
@@ -1310,12 +1339,62 @@ test("Primary stages (PM, Software Architect, Orchestrator) render Auto-start to
   const orchCall = apiCalls.find((c) => c.url === "/api/automation" && c.body?.stage === "ORCHESTRATOR");
   assert.ok(orchCall && orchCall.body.enabled === true, "Expected POST /api/automation for ORCHESTRATOR");
 
-  // Toggle PRODUCT-MANAGER Auto-start ON and verify topbar Auto-Start PRs syncs
+  // Toggle PRODUCT-MANAGER Auto-start ON
   const pmInput = dag.querySelector('.stage-auto-start-input[data-stage-id="PRODUCT-MANAGER"]');
   pmInput.checked = true;
   pmInput.dispatchEvent({ type: "change" });
   await flush();
   const pmCall = apiCalls.find((c) => c.url === "/api/automation" && c.body?.stage === "PRODUCT-MANAGER");
   assert.ok(pmCall && pmCall.body.enabled === true, "Expected POST /api/automation for PRODUCT-MANAGER");
-  assert.equal(doc.getElementById("auto-start-prs").checked, true, "Topbar Auto-Start PRs should stay synced with PM Auto-start");
+  assert.ok(
+    dag.querySelector('.stage-auto-start-row[data-auto-stage="PRODUCT-MANAGER"]').classList.contains("armed"),
+    "PRODUCT-MANAGER Auto-start row should show armed state"
+  );
+});
+
+test("Shared Images drawer opens, filters images, opens lightbox, copies direct link, and deletes", async () => {
+  const { doc, apiCalls, flush } = createMockRuntime();
+  await flush();
+
+  const drawer = doc.getElementById("images-drawer");
+  assert.ok(drawer.classList.contains("collapsed"), "Images drawer should start collapsed");
+
+  // Open Images drawer from topbar
+  doc.getElementById("btn-shared-images").click();
+  await flush();
+  assert.ok(!drawer.classList.contains("collapsed"), "Images drawer should open on click");
+  assert.equal(doc.getElementById("images-dir-code").textContent, "/home/andylam/agent-images");
+
+  const body = doc.getElementById("images-drawer-body");
+  assert.equal(body.querySelectorAll(".shared-img-card").length, 2);
+
+  // Filter by filename
+  const search = doc.getElementById("images-search-input");
+  search.value = "harbor";
+  search.dispatchEvent({ type: "input" });
+  assert.equal(body.querySelectorAll(".shared-img-card").length, 1);
+  search.value = "";
+  search.dispatchEvent({ type: "input" });
+  assert.equal(body.querySelectorAll(".shared-img-card").length, 2);
+
+  // Clicking thumbnail opens lightbox with direct /images/ URL
+  body.querySelector(".shared-img-thumb-wrap").click();
+  assert.equal(doc.getElementById("img-lightbox").style.display, "flex");
+  assert.equal(doc.getElementById("lightbox-img").src, "/images/v0.2.1/harbor-concept.png");
+
+  // Clicking Copy Link updates status with direct link
+  body.querySelector(".btn-img-copy-link").click();
+  await flush();
+  assert.match(doc.getElementById("images-status").textContent, /\/images\/v0\.2\.1\/harbor-concept\.png/);
+
+  // Clicking Delete calls POST /api/images/delete and removes the card
+  body.querySelector('.btn-img-delete[data-rel-path="lantern-study.png"]').click();
+  await flush();
+  const delCall = apiCalls.find((c) => c.url === "/api/images/delete" && c.method === "POST");
+  assert.ok(delCall && delCall.body.rel_path === "lantern-study.png");
+  assert.equal(body.querySelectorAll(".shared-img-card").length, 1);
+
+  // Close drawer
+  doc.getElementById("btn-images-close").click();
+  assert.ok(drawer.classList.contains("collapsed"));
 });

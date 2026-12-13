@@ -48,6 +48,11 @@
     defaultsBusy: false,
     defaultsStatusText: "",
     defaultsStatusKind: "",
+    imagesOpen: false,
+    imagesData: null,
+    imagesFilter: "",
+    imagesStatusText: "",
+    imagesStatusKind: "",
     pipelineViewMode: "delegation",
     delegRailTab: "activity",
     glassHudTab: "active",
@@ -71,9 +76,6 @@
     versionSelect: document.getElementById("version-select"),
     summaryPills: document.getElementById("summary-pills"),
     updatedLabel: document.getElementById("updated-label"),
-    autoStartWrap: document.getElementById("auto-start-wrap"),
-    autoStartPrs: document.getElementById("auto-start-prs"),
-    autoStartLabel: document.getElementById("auto-start-label"),
     autoRefresh: document.getElementById("auto-refresh"),
     pmChatDrawer: document.getElementById("pm-chat-drawer"),
     pmChatSub: document.getElementById("pm-chat-sub"),
@@ -92,6 +94,16 @@
     btnDefaultsClose: document.getElementById("btn-defaults-close"),
     btnDefaultsReset: document.getElementById("btn-defaults-reset"),
     btnDefaultsSave: document.getElementById("btn-defaults-save"),
+    btnSharedImages: document.getElementById("btn-shared-images"),
+    imagesDrawer: document.getElementById("images-drawer"),
+    imagesDrawerSub: document.getElementById("images-drawer-sub"),
+    imagesDirCode: document.getElementById("images-dir-code"),
+    btnImagesCopyDir: document.getElementById("btn-images-copy-dir"),
+    btnImagesRefresh: document.getElementById("btn-images-refresh"),
+    btnImagesClose: document.getElementById("btn-images-close"),
+    imagesSearchInput: document.getElementById("images-search-input"),
+    imagesDrawerBody: document.getElementById("images-drawer-body"),
+    imagesStatus: document.getElementById("images-status"),
     btnPmReset: document.getElementById("btn-pm-reset"),
     btnPmClose: document.getElementById("btn-pm-close"),
     imgLightbox: document.getElementById("img-lightbox"),
@@ -502,6 +514,7 @@
     if (els.btnPmChat) els.btnPmChat.classList.toggle("active", open);
     if (open) {
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
+      if (state.imagesOpen) setImagesDrawerOpen(false);
       fetchPmChat();
       if (!state.pmChatPollTimer) {
         state.pmChatPollTimer = setInterval(() => {
@@ -708,6 +721,7 @@
     els.defaultsDrawer.classList.toggle("collapsed", !state.defaultsOpen);
     if (state.defaultsOpen) {
       if (state.pmChatOpen) setPmChatOpen(false);
+      if (state.imagesOpen) setImagesDrawerOpen(false);
       state.defaultsDirty = false;
       state.defaultsStatusText = "";
       state.defaultsStatusKind = "";
@@ -764,6 +778,154 @@
     } finally {
       state.defaultsBusy = false;
       updateDefaultsStatusLine();
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // fallback below
+      }
+    }
+    return false;
+  }
+
+  function updateImagesStatusLine() {
+    if (!els.imagesStatus) return;
+    els.imagesStatus.className = `images-status ${state.imagesStatusKind || ""}`.trim();
+    if (state.imagesStatusText) {
+      els.imagesStatus.textContent = state.imagesStatusText;
+      return;
+    }
+    const count = (state.imagesData && state.imagesData.count) || 0;
+    els.imagesStatus.textContent = count
+      ? `${count} image${count === 1 ? "" : "s"} available via direct /images/ links.`
+      : "No images yet — instruct any AI agent to save images into the folder above.";
+  }
+
+  function renderSharedImagesDrawer() {
+    if (!els.imagesDrawerBody) return;
+    const data = state.imagesData || { dir: "~/agent-images", count: 0, images: [] };
+    if (els.imagesDirCode) els.imagesDirCode.textContent = data.dir || "~/agent-images";
+    const q = (state.imagesFilter || "").trim().toLowerCase();
+    const list = (data.images || []).filter(
+      (img) => !q || String(img.rel_path || "").toLowerCase().includes(q) || String(img.name || "").toLowerCase().includes(q)
+    );
+
+    if (!list.length) {
+      const msg = q
+        ? `No images matching <code>${esc(q)}</code>.`
+        : `Drop or instruct any AI to save images into <code>${esc(data.dir || "~/agent-images")}</code>.<br/>Every file saved there is immediately accessible via a direct <code>/images/&lt;name&gt;</code> URL from desktop or mobile.`;
+      els.imagesDrawerBody.innerHTML = `<div class="empty-state" style="padding:28px;">${msg}</div>`;
+      updateImagesStatusLine();
+      return;
+    }
+
+    const origin = (window.location && window.location.origin) || "";
+    els.imagesDrawerBody.innerHTML = `
+      <div class="images-grid">
+        ${list
+          .map((img) => {
+            const fullUrl = origin ? `${origin}${img.url}` : img.url;
+            const folderTag = img.folder ? `${img.folder}/` : "";
+            const timeLabel = img.mtime_utc ? img.mtime_utc.replace("T", " ").replace("Z", " UTC") : "";
+            return `
+              <div class="shared-img-card" data-rel-path="${esc(img.rel_path)}">
+                <div class="shared-img-thumb-wrap" data-img-url="${esc(img.url)}" data-img-caption="${esc(img.rel_path)}">
+                  <img class="shared-img-thumb" src="${esc(img.url)}" alt="${esc(img.name)}" loading="lazy" />
+                </div>
+                <div class="shared-img-meta">
+                  <div class="shared-img-name" title="${esc(img.rel_path)}">${esc(folderTag)}${esc(img.name)}</div>
+                  <div class="shared-img-sub">
+                    <span>${fmtBytes(img.size_bytes)}</span>
+                    <span>${esc(timeLabel)}</span>
+                  </div>
+                  <div class="shared-img-actions">
+                    <button class="btn-secondary btn-xs btn-img-copy-link" type="button" data-full-url="${esc(fullUrl)}">Copy Link</button>
+                    <a class="btn-secondary btn-xs" href="${esc(img.url)}" target="_blank" rel="noopener">Open</a>
+                    <button class="btn-danger btn-xs btn-img-delete" type="button" data-rel-path="${esc(img.rel_path)}" style="margin-left:auto;">Delete</button>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    `;
+
+    els.imagesDrawerBody.querySelectorAll(".shared-img-thumb-wrap").forEach((wrap) => {
+      wrap.addEventListener("click", () => {
+        if (wrap.dataset.imgUrl) openLightbox(wrap.dataset.imgUrl, wrap.dataset.imgCaption || "");
+      });
+    });
+
+    els.imagesDrawerBody.querySelectorAll(".btn-img-copy-link").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const url = btn.dataset.fullUrl || "";
+        const copied = await copyTextToClipboard(url);
+        state.imagesStatusText = copied ? `Copied link: ${url}` : `Direct link: ${url}`;
+        state.imagesStatusKind = "ok";
+        updateImagesStatusLine();
+      });
+    });
+
+    els.imagesDrawerBody.querySelectorAll(".btn-img-delete").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const relPath = btn.dataset.relPath || "";
+        if (!relPath) return;
+        btn.disabled = true;
+        try {
+          const res = await fetch("/api/images/delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+            body: JSON.stringify({ rel_path: relPath }),
+          });
+          const resp = await res.json();
+          if (!res.ok) {
+            state.imagesStatusText = resp.error || `Delete failed (${res.status})`;
+            state.imagesStatusKind = "err";
+          } else {
+            state.imagesData = resp;
+            state.imagesStatusText = `Deleted ${relPath}`;
+            state.imagesStatusKind = "ok";
+          }
+          renderSharedImagesDrawer();
+        } catch (err) {
+          state.imagesStatusText = `Delete failed: ${err}`;
+          state.imagesStatusKind = "err";
+          updateImagesStatusLine();
+        }
+      });
+    });
+
+    updateImagesStatusLine();
+  }
+
+  async function fetchSharedImages() {
+    try {
+      const res = await fetch("/api/images", { cache: "no-store" });
+      if (!res.ok) return;
+      state.imagesData = await res.json();
+      renderSharedImagesDrawer();
+    } catch {
+      // ignore transient fetch errors
+    }
+  }
+
+  function setImagesDrawerOpen(open) {
+    state.imagesOpen = Boolean(open);
+    if (!els.imagesDrawer) return;
+    els.imagesDrawer.classList.toggle("collapsed", !state.imagesOpen);
+    if (state.imagesOpen) {
+      if (state.pmChatOpen) setPmChatOpen(false);
+      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
+      state.imagesStatusText = "";
+      state.imagesStatusKind = "";
+      renderSharedImagesDrawer();
+      fetchSharedImages();
     }
   }
 
@@ -1046,12 +1208,6 @@
       } else {
         if (state.data) {
           state.data.automation = snap;
-        }
-        if (els.autoStartPrs && els.autoStartWrap) {
-          const pmArmed = Boolean(snap.enabled);
-          els.autoStartPrs.checked = pmArmed;
-          els.autoStartWrap.classList.toggle("armed", pmArmed);
-          if (els.autoStartLabel) els.autoStartLabel.textContent = pmArmed ? "Auto-Start: ON" : "Auto-Start PRs";
         }
         const label =
           stageId === "PRODUCT-MANAGER"
@@ -1819,14 +1975,7 @@
     const wdAlive = Boolean(wdh.healthy);
     els.watchdogDot.classList.toggle("alive", wdAlive);
 
-    // Sync Auto-Start PRs toggle with server state (off by default on boot)
-    if (d.automation && els.autoStartPrs && els.autoStartWrap) {
-      const armed = Boolean(d.automation.enabled);
-      els.autoStartPrs.checked = armed;
-      els.autoStartWrap.classList.toggle("armed", armed);
-      if (els.autoStartLabel) {
-        els.autoStartLabel.textContent = armed ? "Auto-Start: ON" : "Auto-Start PRs";
-      }
+    if (d.automation) {
       const ev = d.automation.last_event;
       if (ev && ev.started && !state.prFeedback) {
         state.prFeedback = `Auto-started PR #${ev.pr_number} (${ev.version}, PID ${ev.pid || "?"}) at ${ev.time_utc}`;
@@ -2755,50 +2904,6 @@
     state.autoRefresh = els.autoRefresh.checked;
   });
 
-  if (els.autoStartPrs) {
-    els.autoStartPrs.addEventListener("change", async () => {
-      const wantEnabled = els.autoStartPrs.checked;
-      els.autoStartPrs.disabled = true;
-      try {
-        const res = await fetch("/api/automation", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-CSRF-Token": CSRF_TOKEN,
-          },
-          body: JSON.stringify({ enabled: wantEnabled }),
-        });
-        const snap = await res.json();
-        if (!res.ok) {
-          els.autoStartPrs.checked = !wantEnabled;
-          state.prFeedback = snap.error || "Failed to toggle Auto-Start";
-          state.prFeedbackType = "err";
-        } else {
-          if (state.data) state.data.automation = snap;
-          if (els.autoStartWrap) els.autoStartWrap.classList.toggle("armed", Boolean(snap.enabled));
-          if (els.autoStartLabel) els.autoStartLabel.textContent = snap.enabled ? "Auto-Start: ON" : "Auto-Start PRs";
-          state.prFeedback = snap.enabled
-            ? "Auto-Start armed: new open vX.Y.Z-spec PRs on GitHub will launch Product Manager automatically."
-            : "Auto-Start disabled.";
-          state.prFeedbackType = snap.enabled ? "ok" : "";
-          if (state.data) {
-            renderDelegationView(state.data);
-            renderDAG(state.data);
-            renderInspector(state.data);
-          }
-        }
-        renderPrLaunchBar();
-      } catch (err) {
-        els.autoStartPrs.checked = !wantEnabled;
-        state.prFeedback = `Error toggling Auto-Start: ${err.message}`;
-        state.prFeedbackType = "err";
-        renderPrLaunchBar();
-      } finally {
-        els.autoStartPrs.disabled = false;
-      }
-    });
-  }
-
   els.btnCloseInspector.addEventListener("click", () => {
     els.inspector.classList.add("collapsed");
     state.selectedId = null;
@@ -2872,6 +2977,35 @@
       fetchPmChat();
     });
   }
+  if (els.btnSharedImages) {
+    els.btnSharedImages.addEventListener("click", () => setImagesDrawerOpen(!state.imagesOpen));
+  }
+  if (els.btnImagesClose) {
+    els.btnImagesClose.addEventListener("click", () => setImagesDrawerOpen(false));
+  }
+  if (els.btnImagesRefresh) {
+    els.btnImagesRefresh.addEventListener("click", () => {
+      state.imagesStatusText = "";
+      state.imagesStatusKind = "";
+      fetchSharedImages();
+    });
+  }
+  if (els.btnImagesCopyDir) {
+    els.btnImagesCopyDir.addEventListener("click", async () => {
+      const dir = (state.imagesData && state.imagesData.dir) || "~/agent-images";
+      const copied = await copyTextToClipboard(dir);
+      state.imagesStatusText = copied ? `Copied path: ${dir}` : `Save folder: ${dir}`;
+      state.imagesStatusKind = "ok";
+      updateImagesStatusLine();
+    });
+  }
+  if (els.imagesSearchInput) {
+    els.imagesSearchInput.addEventListener("input", () => {
+      state.imagesFilter = els.imagesSearchInput.value || "";
+      renderSharedImagesDrawer();
+    });
+  }
+
   if (els.btnDefaultModels) {
     els.btnDefaultModels.addEventListener("click", () => setDefaultsDrawerOpen(!state.defaultsOpen));
   }
@@ -2887,6 +3021,9 @@
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && state.defaultsOpen) {
       setDefaultsDrawerOpen(false);
+    }
+    if (ev.key === "Escape" && state.imagesOpen) {
+      setImagesDrawerOpen(false);
     }
   });
 

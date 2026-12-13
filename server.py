@@ -33,7 +33,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 import urllib.error
 import urllib.request
 
@@ -1862,6 +1862,105 @@ def run_stage_action(
         "pid": proc.pid,
         "log_file": str(runner_log),
     }
+
+
+SHARED_IMAGE_EXTS: set[str] = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".svg"}
+SHARED_IMAGE_MIMES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".avif": "image/avif",
+    ".bmp": "image/bmp",
+    ".svg": "image/svg+xml",
+}
+
+
+def shared_images_dir() -> Path:
+    """Return the shared drop-in folder where AI agents save images for remote viewing."""
+    explicit = os.environ.get("WORKFLOW_IMAGES_DIR", "").strip()
+    target = Path(explicit).expanduser() if explicit else (Path.home() / "agent-images")
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return target
+
+
+def resolve_shared_image_path(rel_path: str) -> Path | None:
+    """Safely resolve a relative image path inside shared_images_dir(), blocking traversal & non-images."""
+    clean = str(rel_path or "").replace("\\", "/").lstrip("/")
+    if not clean or "\x00" in clean:
+        return None
+    parts = [p for p in clean.split("/") if p]
+    if not parts or any(p in (".", "..") or p.startswith(".") for p in parts):
+        return None
+    root = shared_images_dir().resolve()
+    try:
+        candidate = (root / "/".join(parts)).resolve()
+        candidate.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    if candidate.suffix.lower() not in SHARED_IMAGE_EXTS or not candidate.is_file():
+        return None
+    return candidate
+
+
+def list_shared_images() -> dict[str, Any]:
+    """List all shared AI images recursively (newest first) with direct /images/<rel_path> URLs."""
+    root = shared_images_dir().resolve()
+    items: list[dict[str, Any]] = []
+    if root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(root):
+            # Skip hidden subdirectories
+            dirnames[:] = [d for d in sorted(dirnames) if not d.startswith(".")]
+            base = Path(dirpath)
+            for fname in filenames:
+                if fname.startswith("."):
+                    continue
+                fpath = base / fname
+                if fpath.suffix.lower() not in SHARED_IMAGE_EXTS:
+                    continue
+                try:
+                    resolved = fpath.resolve()
+                    rel = resolved.relative_to(root).as_posix()
+                    st = resolved.stat()
+                except (OSError, ValueError):
+                    continue
+                folder = str(Path(rel).parent.as_posix())
+                if folder == ".":
+                    folder = ""
+                items.append({
+                    "name": fname,
+                    "rel_path": rel,
+                    "folder": folder,
+                    "url": "/images/" + "/".join(quote(seg, safe="") for seg in rel.split("/")),
+                    "size_bytes": int(st.st_size),
+                    "mtime": float(st.st_mtime),
+                    "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                })
+    items.sort(key=lambda x: (-x["mtime"], x["rel_path"].lower()))
+    return {
+        "dir": str(root),
+        "count": len(items),
+        "images": items,
+    }
+
+
+def delete_shared_image(rel_path: str) -> tuple[int, dict[str, Any]]:
+    """Delete one image inside shared_images_dir() and return the refreshed gallery listing."""
+    target = resolve_shared_image_path(rel_path)
+    if target is None:
+        return HTTPStatus.NOT_FOUND, {"error": "Image not found"}
+    try:
+        target.unlink()
+    except OSError as exc:
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Failed to delete image: {exc}"}
+    listing = list_shared_images()
+    listing["ok"] = True
+    listing["deleted"] = rel_path
+    return HTTPStatus.OK, listing
 
 
 ALLOWED_MEDIA_PREFIXES: tuple[str, ...] = (
@@ -5023,9 +5122,41 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def send_shared_image(self, raw_rel: str, head_only: bool = False) -> None:
+        rel = unquote(raw_rel)
+        target = resolve_shared_image_path(rel)
+        if target is None:
+            self.send_error(HTTPStatus.NOT_FOUND, "Image not found")
+            return
+        ext = target.suffix.lower()
+        mime = SHARED_IMAGE_MIMES.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        try:
+            raw = target.read_bytes()
+        except OSError:
+            self.send_error(HTTPStatus.NOT_FOUND, "Image unreadable")
+            return
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Content-Disposition", "inline")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if ext == ".svg":
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def do_HEAD(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        if path.startswith("/images/"):
+            self.send_shared_image(path[len("/images/"):], head_only=True)
+            return
         if path in ("/", "/index.html"):
             self.send_file(APP_DIR / "index.html", head_only=True)
             return
@@ -5099,6 +5230,14 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = parse_qs(parsed.query)
         project_id = qs.get("project", [None])[0]
+
+        if path == "/api/images":
+            self.send_json(list_shared_images())
+            return
+
+        if path.startswith("/images/"):
+            self.send_shared_image(path[len("/images/"):], head_only=False)
+            return
 
         if path == "/api/projects":
             self.send_json({"projects": self.config.get_projects()})
@@ -5260,6 +5399,12 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             enabled = bool(body.get("enabled"))
             snap = set_automation_enabled(self.config, enabled)
             self.send_json(snap)
+            return
+
+        if path == "/api/images/delete":
+            rel_path = str(body.get("rel_path") or "").strip()
+            status_code, resp = delete_shared_image(rel_path)
+            self.send_json(resp, status=status_code)
             return
 
         if path == "/api/defaults/models":
