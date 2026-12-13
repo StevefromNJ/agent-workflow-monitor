@@ -7,6 +7,14 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Agent Workflow Monitor — Live Orchestrator Dashboard</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -91,14 +99,67 @@
     <!-- GitHub Spec PR Watcher & Autonomous Pipeline Launcher -->
     <section class="pr-launch-bar" id="pr-launch-bar" style="display:none;"></section>
 
-    <!-- Main Workspace: DAG Canvas + Inspector Drawer -->
+    <!-- Main Workspace: Delegation 3D Studio + Spotlight Console / Classic DAG + Inspector Drawer -->
     <main class="workspace">
       <section class="canvas-pane">
         <div class="canvas-toolbar">
-          <span class="canvas-title">Execution Pipeline &amp; Dependency Graph</span>
-          <span class="canvas-hint">Click any agent card to inspect live file edits, commits &amp; logs</span>
+          <div class="canvas-toolbar-left">
+            <span class="canvas-title">Execution Pipeline</span>
+            <div class="view-mode-switch" id="pipeline-view-switch">
+              <button class="view-mode-btn active" data-mode="delegation" type="button">🏢 3D Studio + Spotlight</button>
+              <button class="view-mode-btn" data-mode="dag" type="button">⑂ Classic DAG</button>
+            </div>
+          </div>
+          <span class="canvas-hint" id="canvas-hint">Drag to orbit 3D office · Click any stage pill or 3D agent to spotlight, inspect &amp; control</span>
         </div>
-        <div class="dag-scroll" id="dag-scroll">
+
+        <!-- The Delegation Layout: Left Logs Rail + Center 3D Office + Active Focus Deck & Mini Stage Pill Rail -->
+        <div class="delegation-view" id="delegation-view">
+          <aside class="deleg-log-rail" id="deleg-log-rail">
+            <div class="deleg-rail-head">
+              <span>LOGS</span>
+              <div class="deleg-rail-tabs">
+                <button class="deleg-rail-tab active" data-rail="activity" type="button">ACTIVITY</button>
+                <button class="deleg-rail-tab" data-rail="technical" type="button">TECHNICAL</button>
+              </div>
+            </div>
+            <div class="deleg-rail-list" id="deleg-rail-list"></div>
+          </aside>
+
+          <div class="deleg-center">
+            <div class="office3d-stage" id="office3d-stage">
+              <div class="office3d-topbar">
+                <div class="office3d-badge-group">
+                  <span class="office3d-team-pill" id="office3d-team-pill">👥 9 Agents</span>
+                  <span class="office3d-sub" id="office3d-sub">Live 3D Agent Studio</span>
+                </div>
+                <div class="office3d-actions">
+                  <button id="btn-office3d-reset" class="office3d-btn" type="button" title="Reset 3D camera">⌖ Reset View</button>
+                  <button id="btn-office3d-expand" class="office3d-btn" type="button" title="Toggle taller 3D view">⤢ Expand</button>
+                </div>
+              </div>
+              <div class="office3d-canvas-host" id="office3d-canvas-host"></div>
+              <div class="office3d-overlay" id="office3d-overlay"></div>
+            </div>
+
+            <div class="deleg-spotlight" id="deleg-spotlight">
+              <div class="spotlight-rail-bar">
+                <div class="spotlight-rail-meta">
+                  <span class="spotlight-rail-title">STAGES</span>
+                  <span class="spotlight-rail-count" id="spotlight-rail-count">0</span>
+                </div>
+                <div class="spotlight-pill-rail" id="spotlight-pill-rail"></div>
+                <button class="spotlight-auto-btn" id="btn-spotlight-auto" type="button" title="Return to auto-focused active stages" style="display:none;">✦ Auto-Focus</button>
+              </div>
+              <div class="spotlight-deck" id="spotlight-deck">
+                <!-- Populated dynamically: 2-3 Active Focus Spotlight Cards with embedded mini live terminal -->
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Classic DAG Canvas (toggleable via toolbar) -->
+        <div class="dag-scroll" id="dag-scroll" style="display:none;">
           <div class="dag-stage" id="dag-stage">
             <svg class="dag-edges" id="dag-edges"></svg>
             <div class="dag-columns" id="dag-columns"></div>
@@ -249,6 +310,7 @@
     </nav>
   </div>
 
+  <script type="module" src="/office3d.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

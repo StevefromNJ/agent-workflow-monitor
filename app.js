@@ -40,6 +40,11 @@
     pmChatModel: null,
     pmChatPollTimer: null,
     activePage: "pipeline",
+    pipelineViewMode: "delegation",
+    delegRailTab: "activity",
+    spotlightPinnedId: null,
+    spotlightLogs: {},
+    office3d: null,
     hubProfiles: [],
     hubSelectedAgent: "default",
     hubChatData: null,
@@ -113,6 +118,23 @@
     dagStage: document.getElementById("dag-stage"),
     dagEdges: document.getElementById("dag-edges"),
     dagColumns: document.getElementById("dag-columns"),
+    dagScroll: document.getElementById("dag-scroll"),
+    pipelineViewSwitch: document.getElementById("pipeline-view-switch"),
+    canvasHint: document.getElementById("canvas-hint"),
+    delegationView: document.getElementById("delegation-view"),
+    delegRailList: document.getElementById("deleg-rail-list"),
+    delegSpotlight: document.getElementById("deleg-spotlight"),
+    spotlightRailCount: document.getElementById("spotlight-rail-count"),
+    spotlightPillRail: document.getElementById("spotlight-pill-rail"),
+    btnSpotlightAuto: document.getElementById("btn-spotlight-auto"),
+    spotlightDeck: document.getElementById("spotlight-deck"),
+    office3dStage: document.getElementById("office3d-stage"),
+    office3dCanvasHost: document.getElementById("office3d-canvas-host"),
+    office3dOverlay: document.getElementById("office3d-overlay"),
+    office3dTeamPill: document.getElementById("office3d-team-pill"),
+    office3dSub: document.getElementById("office3d-sub"),
+    btnOffice3dReset: document.getElementById("btn-office3d-reset"),
+    btnOffice3dExpand: document.getElementById("btn-office3d-expand"),
     inspector: document.getElementById("inspector"),
     inspId: document.getElementById("insp-id"),
     inspTitle: document.getElementById("insp-title"),
@@ -1264,6 +1286,526 @@
     }
   }
 
+  function ensureOffice3D() {
+    if (state.office3d || !els.office3dCanvasHost || !els.office3dOverlay) return;
+    if (typeof window.createAgentOffice3D !== "function") return;
+    try {
+      state.office3d = window.createAgentOffice3D(
+        els.office3dCanvasHost,
+        els.office3dOverlay,
+        (nodeId, roleKey) => {
+          if (nodeId) {
+            selectStageNode(nodeId);
+          } else if (roleKey === "product-manager") {
+            setPmChatOpen(true);
+          }
+        }
+      );
+    } catch {
+      // Fallback gracefully if WebGL is unavailable
+      if (els.office3dSub) els.office3dSub.textContent = "3D WebGL unavailable — using Spotlight & DAG";
+    }
+  }
+
+  function selectStageNode(id) {
+    state.selectedId = id;
+    state.spotlightPinnedId = id;
+    state.selectedLogFile = null;
+    state.selectedBriefFile = null;
+    state.inspDocMode = "log";
+    state.logContent = "Loading log...";
+    state.briefContent = "Loading context packet...";
+    els.inspector.classList.remove("collapsed");
+    const node = (state.data && state.data.nodes || []).find((n) => n.id === id);
+    if (node && !(node.runs && node.runs.length) && node.brief_rel_path) {
+      state.inspDocMode = "brief";
+    }
+    if (state.data) {
+      renderDelegationView(state.data);
+      renderDAG(state.data);
+      renderInspector(state.data);
+    }
+    if (node) {
+      if (state.inspDocMode === "brief" && node.brief_rel_path) {
+        fetchBrief(node.brief_rel_path);
+      } else if (node.runs && node.runs.length) {
+        fetchLog(node.runs[node.runs.length - 1].rel_path);
+      }
+    }
+  }
+
+  function roleDotColor(role) {
+    const r = (role || "").toLowerCase();
+    if (r.includes("product")) return "#14b8a6";
+    if (r.includes("architect")) return "#7c3aed";
+    if (r.includes("orchestrator")) return "#2563eb";
+    if (r.includes("implementer")) return "#0ea5e9";
+    if (r.includes("technical")) return "#10b981";
+    if (r.includes("character")) return "#a855f7";
+    if (r.includes("designer")) return "#f59e0b";
+    if (r.includes("art") && r.includes("review")) return "#ec4899";
+    if (r.includes("code") && r.includes("review")) return "#ef4444";
+    return "#64748b";
+  }
+
+  function spotlightLogCacheKey(relPath) {
+    return `${state.projectId || ""}::${relPath}`;
+  }
+
+  async function fetchSpotlightLog(node) {
+    if (!node || !node.runs || !node.runs.length) return;
+    const latestRun = node.runs[node.runs.length - 1];
+    const relPath = latestRun && latestRun.rel_path;
+    if (!relPath) return;
+
+    const key = spotlightLogCacheKey(relPath);
+    const cached = state.spotlightLogs[key];
+    const now = Date.now();
+    const staleMs = node.status === "running" ? 3500 : 30000;
+    if (cached && (cached.loading || now - cached.fetchedAt < staleMs)) return;
+
+    state.spotlightLogs[key] = {
+      text: cached ? cached.text : "",
+      fetchedAt: cached ? cached.fetchedAt : 0,
+      loading: true,
+    };
+
+    try {
+      const url = `/api/log${buildQuery({ project: state.projectId, file: relPath, tail: 28 })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) {
+        state.spotlightLogs[key].loading = false;
+        return;
+      }
+      const data = await res.json();
+      const rawLines = String(data.content || "")
+        .replace(/\r/g, "")
+        .split("\n")
+        .filter((line, idx, arr) => line.trim() !== "" || idx < arr.length - 1);
+      const tailText = rawLines.slice(-14).join("\n") || "(log file is empty)";
+      state.spotlightLogs[key] = {
+        text: tailText,
+        fetchedAt: Date.now(),
+        loading: false,
+      };
+      if (els.spotlightDeck) {
+        const pre = els.spotlightDeck.querySelector(`[data-spotlight-log-id="${CSS.escape(node.id)}"]`);
+        if (pre) {
+          pre.textContent = tailText;
+          pre.scrollTop = pre.scrollHeight;
+        }
+      }
+    } catch {
+      if (state.spotlightLogs[key]) state.spotlightLogs[key].loading = false;
+    }
+  }
+
+  function buildSpotlightTerminal(node, timeline) {
+    const runs = node.runs || [];
+    if (runs.length) {
+      const latestRun = runs[runs.length - 1];
+      const relPath = latestRun && latestRun.rel_path;
+      const fileLabel = relPath ? relPath.split("/").pop() : "run.log";
+      const key = relPath ? spotlightLogCacheKey(relPath) : "";
+      const cached = key ? state.spotlightLogs[key] : null;
+      return {
+        label: node.status === "running" ? "LIVE LOG" : "RUN LOG",
+        source: fileLabel,
+        live: node.status === "running",
+        text: cached && cached.text ? cached.text : `Loading ${fileLabel}...`,
+      };
+    }
+
+    const lines = [];
+    const branchPart = node.branch ? ` --branch ${node.branch}` : "";
+    lines.push(`$ stage ${node.id}${branchPart}`);
+
+    if (node.live && (node.live.status_line || node.live.activity || node.live.pid)) {
+      const liveMsg = node.live.status_line || node.live.activity || `PID ${node.live.pid} running`;
+      lines.push(`● [LIVE] ${liveMsg}`);
+    }
+
+    const matchingTl = (timeline || []).filter(
+      (e) => (e.ticket && e.ticket === node.id) || (e.role && node.owner && e.role.toLowerCase() === node.owner.toLowerCase())
+    );
+    if (matchingTl.length) {
+      for (const e of matchingTl.slice(0, 4).reverse()) {
+        const ts = (e.time || "").slice(11, 19);
+        lines.push(`[${ts || "--:--:--"}] ${(e.type || "info").toUpperCase()}: ${e.message}`);
+      }
+    }
+
+    const substeps = node.substeps || [];
+    if (substeps.length) {
+      for (const s of substeps.slice(0, 5)) {
+        const icon =
+          s.status === "completed" || s.status === "pass"
+            ? "✓"
+            : s.status === "running"
+            ? "●"
+            : s.status === "failed"
+            ? "✗"
+            : "○";
+        lines.push(`${icon} ${s.label}${s.detail ? ` — ${s.detail}` : ""}`);
+      }
+    } else {
+      if (node.depends_on && node.depends_on.length) {
+        lines.push(`› depends_on: ${node.depends_on.join(", ")}`);
+      }
+      if (node.block_reason) {
+        lines.push(`! blocked: ${node.block_reason}`);
+      } else if (node.status === "ready") {
+        lines.push(`▶ ready to start · click Start below or enable Auto-Start PRs`);
+      } else if (node.status === "completed" || node.status === "merged") {
+        lines.push(`✓ stage completed${node.scope ? ` · ${node.scope.slice(0, 96)}` : ""}`);
+      } else if (node.scope) {
+        lines.push(`› ${node.scope.slice(0, 120)}`);
+      }
+    }
+
+    return {
+      label: node.status === "running" ? "LIVE CONSOLE" : "STAGE CONSOLE",
+      source: node.branch || node.group_name || node.runtime || "pipeline",
+      live: node.status === "running",
+      text: lines.join("\n"),
+    };
+  }
+
+  function selectSpotlightCards(nodes, pinnedId) {
+    const picked = [];
+    const seen = new Set();
+    const add = (node, badge, badgeCls, isPinned = false) => {
+      if (!node || seen.has(node.id)) return;
+      seen.add(node.id);
+      picked.push({ node, badge, badgeCls, isPinned });
+    };
+
+    const pinned = pinnedId ? nodes.find((n) => n.id === pinnedId) : null;
+    if (pinned) {
+      const b = pinned.status === "running" ? "LIVE · FOCUSED" : "FOCUSED";
+      const cls = pinned.status === "running" ? "badge-live" : "badge-focused";
+      add(pinned, b, cls, true);
+    }
+
+    for (const n of nodes) {
+      if (n.status === "running") add(n, "LIVE", "badge-live");
+    }
+
+    const targetCount = Math.max(3, picked.length);
+    for (const n of nodes) {
+      if (picked.length >= targetCount) break;
+      if (n.status === "failed") add(n, "FAILED", "badge-fail");
+    }
+    for (const n of nodes) {
+      if (picked.length >= targetCount) break;
+      if (n.status === "ready") add(n, "UP NEXT", "badge-ready");
+    }
+
+    // Fill remaining spotlight slots with latest completed stage and/or upcoming queued stage
+    const completed = nodes.filter((n) => n.status === "completed" || n.status === "merged");
+    if (picked.length < targetCount && completed.length) {
+      add(completed[completed.length - 1], "LAST DONE", "badge-done");
+    }
+    for (const n of nodes) {
+      if (picked.length >= targetCount) break;
+      if (n.status === "pending" || n.status === "blocked") add(n, "QUEUED", "badge-queued");
+    }
+    for (let i = completed.length - 2; i >= 0 && picked.length < targetCount; i--) {
+      add(completed[i], "DONE", "badge-done");
+    }
+    return picked;
+  }
+
+  function stagePillIcon(status) {
+    if (status === "running") return "●";
+    if (status === "completed" || status === "merged") return "✓";
+    if (status === "ready") return "▶";
+    if (status === "failed") return "!";
+    return "○";
+  }
+
+  function renderDelegationView(d) {
+    if (!els.delegationView || state.pipelineViewMode !== "delegation") return;
+    ensureOffice3D();
+
+    const nodes = d.nodes || [];
+    if (state.spotlightPinnedId && !nodes.some((n) => n.id === state.spotlightPinnedId)) {
+      state.spotlightPinnedId = null;
+    }
+    const activeFocusId = state.spotlightPinnedId || state.selectedId;
+    if (state.office3d) {
+      state.office3d.updateFromState(d, activeFocusId);
+    }
+    if (els.office3dTeamPill) {
+      const runningCount = nodes.filter((n) => n.status === "running").length;
+      els.office3dTeamPill.textContent = runningCount ? `👥 ${runningCount} Working` : `👥 9 Agents`;
+    }
+    if (els.office3dSub) {
+      const ver = (d.project && d.project.version) || "No open PRs";
+      els.office3dSub.textContent = `${d.project.display_name || d.project.name} · ${ver}`;
+    }
+
+    // Left Logs Rail (Activity | Technical)
+    if (els.delegRailList) {
+      if (state.delegRailTab === "technical") {
+        const alerts = d.alerts || [];
+        const ticks = (d.ticks || []).slice(-12).reverse();
+        const items = [];
+        for (const a of alerts.slice(0, 8)) {
+          items.push(`
+            <div class="deleg-log-entry">
+              <div class="deleg-log-top">
+                <span class="deleg-log-role"><span class="dot dot-failed"></span>ALERT</span>
+                <span class="deleg-pill deleg-pill-fail">WARN</span>
+              </div>
+              <div class="deleg-log-msg">${esc(a)}</div>
+            </div>
+          `);
+        }
+        for (const t of ticks) {
+          items.push(`
+            <div class="deleg-log-entry">
+              <div class="deleg-log-top">
+                <span class="deleg-log-role"><span class="dot dot-completed"></span>WATCHDOG #${t.seq}</span>
+                <span class="deleg-log-time">${esc((t.time || "").slice(11, 19))}</span>
+              </div>
+              <div class="deleg-log-badges">
+                <span class="deleg-pill deleg-pill-info">${t.active} active</span>
+                <span class="deleg-pill deleg-pill-ok">${t.tick_ms} ms</span>
+                ${t.win ? `<span class="deleg-pill deleg-pill-info">${t.win} win</span>` : ""}
+              </div>
+            </div>
+          `);
+        }
+        els.delegRailList.innerHTML = items.length
+          ? items.join("")
+          : `<div class="kanban-empty">NO TECHNICAL LOGS YET</div>`;
+      } else {
+        const tl = d.timeline || [];
+        if (tl.length) {
+          els.delegRailList.innerHTML = tl
+            .slice(0, 30)
+            .map((e) => {
+              const pillCls = e.type === "complete" ? "deleg-pill-ok" : e.type === "fail" ? "deleg-pill-fail" : "deleg-pill-info";
+              const col = roleDotColor(e.role || e.ticket);
+              return `
+                <div class="deleg-log-entry" data-ticket="${esc(e.ticket || "")}">
+                  <div class="deleg-log-top">
+                    <span class="deleg-log-role"><span class="dot" style="background:${col}"></span>${esc((e.role || e.ticket || "AGENT").toUpperCase())}</span>
+                    <span class="deleg-log-time">${esc((e.time || "").slice(11, 19))}</span>
+                  </div>
+                  <div class="deleg-log-badges">
+                    <span class="deleg-pill ${pillCls}">${esc(e.type)}</span>
+                    ${e.model ? `<span class="deleg-pill deleg-pill-info">${esc(e.model)}</span>` : ""}
+                  </div>
+                  <div class="deleg-log-msg">${esc(e.message)}</div>
+                </div>
+              `;
+            })
+            .join("");
+          els.delegRailList.querySelectorAll(".deleg-log-entry[data-ticket]").forEach((el) => {
+            el.addEventListener("click", () => {
+              if (el.dataset.ticket) selectStageNode(el.dataset.ticket);
+            });
+          });
+        } else {
+          // Show live stage summary when no runs have logged yet
+          els.delegRailList.innerHTML = nodes.length
+            ? nodes
+                .slice(0, 14)
+                .map((n) => {
+                  const col = roleDotColor(n.owner);
+                  const pillCls = n.status === "completed" || n.status === "merged" ? "deleg-pill-ok" : n.status === "failed" ? "deleg-pill-fail" : "deleg-pill-info";
+                  return `
+                    <div class="deleg-log-entry" data-ticket="${esc(n.id)}">
+                      <div class="deleg-log-top">
+                        <span class="deleg-log-role"><span class="dot" style="background:${col}"></span>${esc(n.id)}</span>
+                        <span class="deleg-pill ${pillCls}">${esc(n.status)}</span>
+                      </div>
+                      <div class="deleg-log-msg">${esc(n.title)}</div>
+                    </div>
+                  `;
+                })
+                .join("")
+            : `<div class="kanban-empty">NO OPEN PR ACTIVITY</div>`;
+          els.delegRailList.querySelectorAll(".deleg-log-entry[data-ticket]").forEach((el) => {
+            el.addEventListener("click", () => {
+              if (el.dataset.ticket) selectStageNode(el.dataset.ticket);
+            });
+          });
+        }
+      }
+    }
+
+    // Option #4: Active Focus Deck + Mini Stage Pill Rail (Spotlight Console)
+    if (els.delegSpotlight && els.spotlightPillRail && els.spotlightDeck) {
+      const spotlightItems = selectSpotlightCards(nodes, state.spotlightPinnedId);
+      const inDeckIds = new Set(spotlightItems.map((item) => item.node.id));
+
+      if (els.spotlightRailCount) {
+        els.spotlightRailCount.textContent = String(nodes.length);
+      }
+      if (els.btnSpotlightAuto) {
+        els.btnSpotlightAuto.style.display = state.spotlightPinnedId ? "" : "none";
+      }
+
+      // 1. Mini Stage Pill Rail (ordered left-to-right in exact execution order)
+      els.spotlightPillRail.innerHTML = nodes.length
+        ? nodes
+            .map((n) => {
+              const isActive = n.id === state.spotlightPinnedId;
+              const inDeck = inDeckIds.has(n.id);
+              const roleCol = roleDotColor(n.owner);
+              return `
+                <button
+                  class="stage-pill status-${esc(n.status)} ${inDeck ? "in-deck" : ""} ${isActive ? "active" : ""}"
+                  data-id="${esc(n.id)}"
+                  type="button"
+                  title="${esc(n.id)} · ${esc(n.title)} (${esc(n.owner)} · ${esc(n.status)})"
+                >
+                  <span class="stage-pill-dot status-${esc(n.status)}"></span>
+                  <span class="stage-pill-id">${esc(n.id)}</span>
+                  <span class="stage-pill-role-dot" style="background:${roleCol}"></span>
+                  <span class="stage-pill-glyph">${stagePillIcon(n.status)}</span>
+                </button>
+              `;
+            })
+            .join("")
+        : `<span class="spotlight-rail-empty">No stages for this version</span>`;
+
+      els.spotlightPillRail.querySelectorAll(".stage-pill").forEach((pill) => {
+        pill.addEventListener("click", () => {
+          const id = pill.dataset.id;
+          state.spotlightPinnedId = id;
+          if (els.inspector && !els.inspector.classList.contains("collapsed")) {
+            selectStageNode(id);
+          } else if (state.data) {
+            renderDelegationView(state.data);
+          }
+        });
+      });
+
+      // 2. Active Focus Deck (2-3 Large Spotlight Cards with Embedded Mini Live Terminal)
+      if (!spotlightItems.length) {
+        els.spotlightDeck.innerHTML = `<div class="kanban-empty" style="grid-column:1 / -1;">NO OPEN STAGES TO SPOTLIGHT</div>`;
+      } else {
+        const timeline = d.timeline || [];
+        els.spotlightDeck.innerHTML = spotlightItems
+          .map(({ node: n, badge, badgeCls, isPinned }) => {
+            const colHex = roleDotColor(n.owner);
+            const selCls = n.id === state.selectedId || isPinned ? "selected" : "";
+            const term = buildSpotlightTerminal(n, timeline);
+            const depsText =
+              n.depends_on && n.depends_on.length
+                ? `After ${n.depends_on.slice(0, 2).join(", ")}${n.depends_on.length > 2 ? ` +${n.depends_on.length - 2}` : ""}`
+                : "";
+            return `
+              <article class="spotlight-card status-${esc(n.status)} ${selCls}" data-id="${esc(n.id)}">
+                <div class="spotlight-card-head">
+                  <div class="spotlight-card-head-left">
+                    <span class="spotlight-id">${esc(n.id)}</span>
+                    <span class="status-pill ${esc(n.status)}">${esc(n.status.toUpperCase())}</span>
+                    <span class="spotlight-badge ${esc(badgeCls)}">${esc(badge)}</span>
+                  </div>
+                  <div class="spotlight-card-head-right">
+                    ${isPinned ? `<button class="spotlight-unpin-btn" data-unpin="${esc(n.id)}" type="button" title="Unpin from focus">×</button>` : ""}
+                    <button class="spotlight-inspect-btn" data-inspect="${esc(n.id)}" type="button" title="Open full Inspector">Inspect ↗</button>
+                  </div>
+                </div>
+
+                <div class="spotlight-title">${esc(n.title)}</div>
+
+                <div class="spotlight-meta-row">
+                  <span class="spotlight-role-chip">
+                    <span class="dot" style="background:${colHex}"></span>
+                    <span>${esc(n.owner)}</span>
+                  </span>
+                  ${n.group_name ? `<span class="spotlight-meta-chip">${esc(n.group_name)}</span>` : ""}
+                  ${n.branch ? `<span class="spotlight-meta-chip mono">${esc(n.branch)}</span>` : ""}
+                  ${depsText ? `<span class="spotlight-meta-chip">${esc(depsText)}</span>` : ""}
+                </div>
+
+                ${renderNodeSubsteps(n)}
+
+                <div class="spotlight-term ${term.live ? "is-live" : ""}">
+                  <div class="spotlight-term-bar">
+                    <span class="spotlight-term-dots"><i></i><i></i><i></i></span>
+                    <span class="spotlight-term-label">${term.live ? '<span class="term-live-dot"></span>' : ""}${esc(term.label)}</span>
+                    <span class="spotlight-term-src">${esc(term.source)}</span>
+                  </div>
+                  <pre class="spotlight-term-body" data-spotlight-log-id="${esc(n.id)}">${esc(term.text)}</pre>
+                </div>
+
+                <div class="spotlight-card-foot">
+                  ${renderNodeModelPicker(n)}
+                  ${renderStageActionsHtml(n, "node-stage-actions")}
+                </div>
+              </article>
+            `;
+          })
+          .join("");
+
+        els.spotlightDeck.querySelectorAll(".spotlight-inspect-btn").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            selectStageNode(btn.dataset.inspect);
+          });
+        });
+        els.spotlightDeck.querySelectorAll(".spotlight-unpin-btn").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.spotlightPinnedId = null;
+            if (state.data) renderDelegationView(state.data);
+          });
+        });
+        els.spotlightDeck.querySelectorAll(".spotlight-card").forEach((card) => {
+          card.addEventListener("click", (e) => {
+            if (e.target.closest("button, select, input, a, .spotlight-term")) return;
+            selectStageNode(card.dataset.id);
+          });
+        });
+
+        bindModelSelectContainer(els.spotlightDeck, d.project && d.project.version ? d.project.version : "");
+        bindStageActionButtons(els.spotlightDeck);
+
+        // Scroll mini terminals to bottom & fetch live run logs in background
+        els.spotlightDeck.querySelectorAll(".spotlight-term-body").forEach((pre) => {
+          pre.scrollTop = pre.scrollHeight;
+        });
+        for (const { node } of spotlightItems) {
+          if (node.runs && node.runs.length) {
+            fetchSpotlightLog(node);
+          }
+        }
+      }
+    }
+  }
+
+  function setPipelineViewMode(mode) {
+    state.pipelineViewMode = mode;
+    if (els.pipelineViewSwitch) {
+      els.pipelineViewSwitch.querySelectorAll(".view-mode-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.mode === mode);
+      });
+    }
+    const isDeleg = mode === "delegation";
+    if (els.delegationView) els.delegationView.style.display = isDeleg ? "flex" : "none";
+    if (els.dagScroll) els.dagScroll.style.display = isDeleg ? "none" : "";
+    if (els.canvasHint) {
+      els.canvasHint.textContent = isDeleg
+        ? "Drag to orbit 3D office · Click any stage pill or 3D agent to spotlight, inspect & control"
+        : "Click any agent card to inspect live file edits, commits & logs";
+    }
+    if (state.data) {
+      if (isDeleg) {
+        renderDelegationView(state.data);
+        if (state.office3d) setTimeout(() => state.office3d.resize(), 40);
+      } else {
+        renderDAG(state.data);
+      }
+    }
+  }
+
   function renderAll() {
     const d = state.data;
     if (!d) return;
@@ -1442,6 +1984,7 @@
 
     if (!isUserEditingSelect()) {
       renderPrLaunchBar();
+      renderDelegationView(d);
       renderDAG(d);
       renderInspector(d);
     }
@@ -1494,29 +2037,7 @@
       .join("");
 
     els.dagColumns.querySelectorAll(".node-card").forEach((card) => {
-      card.addEventListener("click", () => {
-        const id = card.dataset.id;
-        state.selectedId = id;
-        state.selectedLogFile = null;
-        state.selectedBriefFile = null;
-        state.inspDocMode = "log";
-        state.logContent = "Loading log...";
-        state.briefContent = "Loading context packet...";
-        els.inspector.classList.remove("collapsed");
-        const node = (state.data.nodes || []).find((n) => n.id === id);
-        if (node && !(node.runs && node.runs.length) && node.brief_rel_path) {
-          state.inspDocMode = "brief";
-        }
-        renderDAG(state.data);
-        renderInspector(state.data);
-        if (node) {
-          if (state.inspDocMode === "brief" && node.brief_rel_path) {
-            fetchBrief(node.brief_rel_path);
-          } else if (node.runs && node.runs.length) {
-            fetchLog(node.runs[node.runs.length - 1].rel_path);
-          }
-        }
-      });
+      card.addEventListener("click", () => selectStageNode(card.dataset.id));
     });
 
     bindModelSelectContainer(els.dagColumns, d.project && d.project.version ? d.project.version : "");
@@ -2451,9 +2972,54 @@
     });
   }
 
+  if (els.pipelineViewSwitch) {
+    els.pipelineViewSwitch.querySelectorAll(".view-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setPipelineViewMode(btn.dataset.mode));
+    });
+  }
+  document.querySelectorAll(".deleg-rail-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.delegRailTab = btn.dataset.rail;
+      document.querySelectorAll(".deleg-rail-tab").forEach((b) => b.classList.toggle("active", b === btn));
+      if (state.data) renderDelegationView(state.data);
+    });
+  });
+  if (els.btnOffice3dReset) {
+    els.btnOffice3dReset.addEventListener("click", () => {
+      if (state.office3d) state.office3d.resetCamera();
+    });
+  }
+  if (els.btnOffice3dExpand && els.office3dStage) {
+    els.btnOffice3dExpand.addEventListener("click", () => {
+      const exp = els.office3dStage.classList.toggle("expanded");
+      els.btnOffice3dExpand.textContent = exp ? "⤡ Compact" : "⤢ Expand";
+      if (state.office3d) setTimeout(() => state.office3d.resize(), 220);
+    });
+  }
+  if (els.btnSpotlightAuto) {
+    els.btnSpotlightAuto.addEventListener("click", () => {
+      state.spotlightPinnedId = null;
+      if (state.data) renderDelegationView(state.data);
+    });
+  }
+
+  window.addEventListener("office3d-ready", () => {
+    if (state.pipelineViewMode === "delegation") {
+      ensureOffice3D();
+      if (state.data) renderDelegationView(state.data);
+    }
+  });
+
   window.addEventListener("resize", () => {
     if (state.data) drawEdges(state.data);
+    if (state.office3d) state.office3d.resize();
   });
+
+  if (window.innerWidth > 768 && state.pipelineViewMode === "delegation") {
+    state.bottomCollapsed = true;
+    if (els.tabsBody) els.tabsBody.classList.add("collapsed");
+    if (els.btnToggleBottom) els.btnToggleBottom.textContent = "▴";
+  }
 
   if (window.innerWidth <= 768 && els.inspector) {
     els.inspector.classList.add("collapsed");

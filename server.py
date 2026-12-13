@@ -4502,7 +4502,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self.send_file(APP_DIR / "index.html", head_only=True)
             return
-        if path in ("/styles.css", "/app.js"):
+        if path in ("/styles.css", "/app.js", "/office3d.js"):
             self.send_file(APP_DIR / path.lstrip("/"), head_only=True)
             return
         if path == "/favicon.ico":
@@ -4712,7 +4712,7 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_file(APP_DIR / "index.html")
             return
 
-        if path in ("/styles.css", "/app.js"):
+        if path in ("/styles.css", "/app.js", "/office3d.js"):
             self.send_file(APP_DIR / path.lstrip("/"))
             return
 
