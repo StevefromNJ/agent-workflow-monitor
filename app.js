@@ -1756,7 +1756,6 @@
       role_key: crStage.role_key || "architect-cold-review",
       status: crStage.status || "pending",
     };
-    const hideStageActions = crNodeLike.id === "PM-COLD-REVIEW" || n.id === "PRODUCT-MANAGER";
     return `
       <div class="cold-review-subpanel" data-stage-sub="${esc(crNodeLike.id)}">
         <div class="cold-review-subpanel-head">
@@ -1765,7 +1764,6 @@
         </div>
         <div class="cold-review-subpanel-controls">
           ${renderNodeModelPicker(crNodeLike)}
-          ${hideStageActions ? "" : renderStageActionsHtml(crNodeLike, "node-stage-actions")}
         </div>
       </div>
     `;

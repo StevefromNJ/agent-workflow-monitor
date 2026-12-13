@@ -3349,7 +3349,7 @@ def parse_architect_substeps(
     """Extract live Draft, Quality Gates, Cold Review, and Approve/Push telemetry for Software Architect."""
     log_text = _read_latest_run_log(orch_dir, arch_runs)
     cold_log_text = _read_latest_run_log(orch_dir, cold_runs or [])
-    combined_cold_log = f"{log_text}\n{cold_log_text}" if cold_log_text else log_text
+    combined_cold_log = f"{cold_log_text}\n{log_text}" if cold_log_text else log_text
 
     # 1. Draft Technical Spec
     has_spec = bool(spec_text and spec_text.strip())
@@ -3419,7 +3419,7 @@ def parse_architect_substeps(
         cold_detail = "Independent cold review running..."
         cold_passes = max(cold_passes, 1)
     elif cold_verdict:
-        if cold_verdict in ("PASS", "RESOLVED", "APPROVED", "CLEAN"):
+        if cold_verdict in ("PASS", "RESOLVED", "APPROVED", "CLEAN") or arch_status == "completed":
             cold_status = "completed"
         elif arch_status == "running":
             cold_status = "running"
@@ -4092,12 +4092,22 @@ def collect_state(
             )
 
         pm_done = node_status_map.get("PRODUCT-MANAGER") in done_states
+        cold_state = stages_state.get("ARCHITECT-COLD-REVIEW") or {}
+        cold_runs = runs_by_ticket.get("ARCHITECT-COLD-REVIEW", [])
+        cold_active = active_meta.get("ARCHITECT-COLD-REVIEW")
+        cold_live = status_tickets.get("ARCHITECT-COLD-REVIEW") if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None
+        cold_pid = cold_state.get("pid")
+        cold_stage_running = bool(
+            cold_active
+            or cold_live
+            or (str(cold_state.get("status") or "") == "running" and isinstance(cold_pid, int) and pid_alive(cold_pid))
+        )
         arch_node = build_pre_stage(
             "SOFTWARE-ARCHITECT",
             f"Technical Spec, Gates & Cold Review ({version})",
             "Software Architect",
             "software-architect",
-            f"Drafts docs/specs/{version}-technical-spec.md from {version}-spec PR, runs requirements-architecture & security-privacy gates + cold read-only sub-agent review, resolves findings, pushes & hands off directly to Orchestrator.",
+            f"Drafts docs/specs/{version}-technical-spec.md from {version}-spec PR, runs read-only independent cold review, passes findings back to Software Architect to triage & implement, runs requirements-architecture & security-privacy gates, then hands off directly to Orchestrator.",
             ["PRODUCT-MANAGER"],
             1,
             "Software Architect",
@@ -4105,14 +4115,8 @@ def collect_state(
             f"{version}-spec",
             fallback_completed=bool(spec_tickets and not arch_state),
             prereq_done=pm_done,
-        )
-        cold_state = stages_state.get("ARCHITECT-COLD-REVIEW") or {}
-        cold_runs = runs_by_ticket.get("ARCHITECT-COLD-REVIEW", [])
-        cold_active = active_meta.get("ARCHITECT-COLD-REVIEW")
-        cold_pid = cold_state.get("pid")
-        cold_stage_running = bool(
-            cold_active
-            or (str(cold_state.get("status") or "") == "running" and isinstance(cold_pid, int) and pid_alive(cold_pid))
+            extra_running=cold_stage_running,
+            extra_live=cold_live if cold_stage_running else None,
         )
         arch_telemetry = parse_architect_substeps(
             orch_dir=orch_dir,

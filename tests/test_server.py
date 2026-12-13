@@ -1190,6 +1190,19 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(cr["findings"], 0)
             self.assertIn("Spec verified clean", cr["summary"])
 
+            # While ARCHITECT-COLD-REVIEW is actively running, parent SOFTWARE-ARCHITECT must report running
+            active = orch / "active"
+            active.mkdir(parents=True, exist_ok=True)
+            (active / "ARCHITECT-COLD-REVIEW.json").write_text(
+                json.dumps({"ticket_id": "ARCHITECT-COLD-REVIEW", "pid": server.os.getpid(), "role": "architect-cold-review"}),
+                encoding="utf-8",
+            )
+            server._CACHE.clear()
+            st_running = server.collect_state(repo, orch, "v0.7.0")
+            arch_running = next(n for n in st_running["nodes"] if n["id"] == "SOFTWARE-ARCHITECT")
+            self.assertEqual(arch_running["status"], "running")
+            self.assertEqual(arch_running["cold_review_stage"]["status"], "running")
+
     def test_pm_stage_logs_do_not_spawn_remediation_nodes_and_track_cold_review(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "pm-no-remediation"

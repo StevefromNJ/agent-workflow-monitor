@@ -924,17 +924,19 @@ test("3D Studio HUD, Logs Rail, Glass HUD Tabs, and Model Selector sync (incl. I
   assert.equal(updatedPanel.querySelector(".pr-sel-provider").value, "openai-codex");
   assert.equal(updatedPanel.querySelector(".pr-sel-model").value, "gpt-6.3-astra");
   assert.match(updatedPanel.innerHTML, /Custom/);
+  assert.equal(
+    updatedPanel.querySelectorAll(".btn-stage").length,
+    0,
+    "Expected zero Start/Stop/Resume buttons on ARCHITECT-COLD-REVIEW subpanel"
+  );
 
-  // Click Start on ARCHITECT-COLD-REVIEW and verify POST /api/stage/action receives updated model
-  updatedPanel.querySelector('.btn-stage-start[data-stage-id="ARCHITECT-COLD-REVIEW"]').click();
+  // Clicking Start on parent SOFTWARE-ARCHITECT in Models tab triggers POST /api/stage/action for SOFTWARE-ARCHITECT
+  hudBody.querySelector('.btn-stage-start[data-stage-id="SOFTWARE-ARCHITECT"]').click();
   await flush();
-  const stagePost = apiCalls.find((c) => c.url === "/api/stage/action" && c.body?.stage_id === "ARCHITECT-COLD-REVIEW");
-  assert.ok(stagePost, "Expected POST /api/stage/action for ARCHITECT-COLD-REVIEW");
+  const stagePost = apiCalls.find((c) => c.url === "/api/stage/action" && c.body?.stage_id === "SOFTWARE-ARCHITECT");
+  assert.ok(stagePost, "Expected POST /api/stage/action for SOFTWARE-ARCHITECT");
   assert.equal(stagePost.body.action, "start");
-  assert.equal(stagePost.body.role, "architect-cold-review");
-  assert.equal(stagePost.body.provider, "openai-codex");
-  assert.equal(stagePost.body.model, "gpt-6.3-astra");
-  assert.equal(stagePost.body.thinking, "high");
+  assert.equal(stagePost.body.role, "software-architect");
 });
 
 test("Classic DAG view, Inspector Breakdown (Logs/Brief/Cold Review), and Bottom Drawer tabs", async () => {
@@ -1165,6 +1167,13 @@ test("Product Manager independent cold review keeps model picker without Start/S
   const inspPmCold = doc.getElementById("insp-body").querySelector('.cold-review-subpanel[data-stage-sub="PM-COLD-REVIEW"]');
   assert.ok(inspPmCold, "Expected PM-COLD-REVIEW subpanel inside PRODUCT-MANAGER inspector");
   assert.equal(inspPmCold.querySelectorAll(".btn-stage").length, 0);
+
+  // Also verify DAG & Inspector SOFTWARE-ARCHITECT cold-review subpanel omits Start/Stop/Resume buttons
+  const archCard = doc.getElementById("dag-columns").querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"]');
+  const archColdPanel = archCard.querySelector('.cold-review-subpanel[data-stage-sub="ARCHITECT-COLD-REVIEW"]');
+  assert.ok(archColdPanel, "Expected ARCHITECT-COLD-REVIEW subpanel inside SOFTWARE-ARCHITECT card");
+  assert.ok(archColdPanel.querySelector('.node-model-picker[data-role="architect-cold-review"]'));
+  assert.equal(archColdPanel.querySelectorAll(".btn-stage").length, 0);
 
   // Clicking PRODUCT-MANAGER Start triggers POST /api/stage/action for PRODUCT-MANAGER
   pmStartBtn.click();
