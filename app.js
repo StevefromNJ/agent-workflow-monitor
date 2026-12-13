@@ -430,8 +430,6 @@
           </select>`
         : "";
 
-    const allRoleBoxes = ALL_PIPELINE_ROLES.map((r) => buildRolePickerHtml(pr, r)).join("");
-
     const feedbackHtml = state.prFeedback
       ? `<div class="pr-feedback ${esc(state.prFeedbackType)}">${esc(state.prFeedback)}</div>`
       : pr.pipeline_error
@@ -448,7 +446,6 @@
           <span class="pr-meta">branch <code>${esc(pr.branch)}</code> • ${esc(specHint)}</span>
         </div>
         <div class="pr-launch-actions">
-          <button id="btn-toggle-launch-models" class="btn-secondary">${state.launchModelsCollapsed ? "Show Stage Models" : "Hide Stage Models"}</button>
           ${
             isRunning
               ? `<button id="btn-stop-pipeline" class="btn-danger" ${state.pipelineBusy ? "disabled" : ""}>Stop Pipeline</button>`
@@ -456,8 +453,6 @@
           }
         </div>
       </div>
-
-      ${state.launchModelsCollapsed ? "" : `<div class="pr-model-grid">${allRoleBoxes}</div>`}
       ${feedbackHtml ? `<div>${feedbackHtml}</div>` : ""}
     `;
 
@@ -474,16 +469,6 @@
         renderPrLaunchBar();
       });
     }
-
-    const collapseBtn = document.getElementById("btn-toggle-launch-models");
-    if (collapseBtn) {
-      collapseBtn.addEventListener("click", () => {
-        state.launchModelsCollapsed = !state.launchModelsCollapsed;
-        renderPrLaunchBar();
-      });
-    }
-
-    bindModelSelectContainer(els.prLaunchBar, pr.version);
 
     const startBtn = document.getElementById("btn-start-pipeline");
     if (startBtn) {
