@@ -588,6 +588,36 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             # Reset back to off
             server.set_automation_enabled(cfg, False)
 
+    def test_pm_chat_state_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "pm-demo"
+            repo.mkdir()
+            (repo / "agents").mkdir()
+            (repo / "agents" / "product-manager.md").write_text("# PM\n", encoding="utf-8")
+            (repo / ".pi" / "profiles").mkdir(parents=True)
+            (repo / ".pi" / "profiles" / "product-manager.json").write_text(
+                json.dumps({"defaultProvider": "antigravity", "defaultModel": "gemini-4-neon", "defaultThinkingLevel": "high"}),
+                encoding="utf-8",
+            )
+            orch = repo / ".orchestrator"
+            orch.mkdir()
+
+            st = server.get_pm_chat_state("pm-demo", repo, orch)
+            self.assertTrue(st["available"])
+            self.assertTrue(st["has_pm_profile"])
+            self.assertFalse(st["busy"])
+            self.assertEqual(st["defaults"]["model"], "gemini-4-neon")
+            self.assertEqual(st["messages"], [])
+
+            # Remote-only repo reports unavailable gracefully
+            st_rem = server.get_pm_chat_state("remote-only", None, None)
+            self.assertFalse(st_rem["available"])
+
+            # Reset writes clean history
+            rc, reset_st = server.reset_pm_chat("pm-demo", repo, orch)
+            self.assertEqual(rc, 200)
+            self.assertEqual(reset_st["messages"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

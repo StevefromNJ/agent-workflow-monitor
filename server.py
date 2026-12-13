@@ -68,6 +68,9 @@ _AUTO_START_STATE: dict[str, Any] = {
 }
 AUTO_START_POLL_SEC = 30.0
 
+_PM_CHAT_LOCK = threading.Lock()
+_PM_CHAT_ACTIVE: dict[str, dict[str, Any]] = {}
+
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: tuple[float, dict[str, Any]] | None = None
 MODELS_CACHE_TTL_SEC = 300.0
@@ -1593,6 +1596,314 @@ def run_stage_action(
         "pid": proc.pid,
         "log_file": str(runner_log),
     }
+
+
+def _pm_chat_dir(orch_dir: Path) -> Path:
+    return orch_dir / "pm-chat"
+
+
+def _pm_chat_defaults(project_dir: Path) -> dict[str, str]:
+    defaults = {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"}
+    pf = project_dir / ".pi" / "profiles" / "product-manager.json"
+    if pf.is_file():
+        data = safe_read_json(pf)
+        if isinstance(data, dict):
+            if data.get("defaultProvider"):
+                defaults["provider"] = str(data["defaultProvider"])
+            if data.get("defaultModel"):
+                defaults["model"] = str(data["defaultModel"])
+            if data.get("defaultThinkingLevel"):
+                defaults["thinking"] = str(data["defaultThinkingLevel"])
+    return defaults
+
+
+def _load_pm_profile_instructions(project_dir: Path) -> str:
+    pf = project_dir / ".pi" / "profiles" / "product-manager.json"
+    if pf.is_file():
+        data = safe_read_json(pf)
+        if isinstance(data, dict) and data.get("instructions"):
+            return str(data["instructions"]).strip()
+    md = project_dir / "agents" / "product-manager.md"
+    if md.is_file():
+        return "You are operating as the Product Manager. Read `agents/product-manager.md` in full and follow it strictly."
+    return ""
+
+
+def _read_pm_history(orch_dir: Path) -> dict[str, Any]:
+    hist_p = _pm_chat_dir(orch_dir) / "history.json"
+    data = safe_read_json(hist_p)
+    if isinstance(data, dict) and isinstance(data.get("messages"), list):
+        return data
+    return {"session_file": "", "messages": []}
+
+
+def _write_pm_history(orch_dir: Path, data: dict[str, Any]) -> None:
+    cdir = _pm_chat_dir(orch_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    hist_p = cdir / "history.json"
+    tmp = hist_p.with_suffix(".json.tmp." + str(os.getpid()))
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, hist_p)
+
+
+def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path | None) -> dict[str, Any]:
+    if project_dir is None or orch_dir is None or not project_dir.is_dir():
+        return {
+            "available": False,
+            "reason": "Clone this repository locally to chat with its Product Manager.",
+            "busy": False,
+            "defaults": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+            "messages": [],
+            "live_output": "",
+            "elapsed_sec": 0,
+            "error": "",
+        }
+
+    has_pm = (project_dir / "agents" / "product-manager.md").is_file() or (
+        project_dir / ".pi" / "profiles" / "product-manager.json"
+    ).is_file()
+    defaults = _pm_chat_defaults(project_dir)
+    hist = _read_pm_history(orch_dir)
+
+    with _PM_CHAT_LOCK:
+        active = _PM_CHAT_ACTIVE.get(project_id)
+        busy = bool(active and active.get("busy"))
+        live_log_path = Path(active["log_file"]) if (active and active.get("log_file")) else None
+        started_ts = float(active.get("started_ts") or 0.0) if active else 0.0
+        last_err = str(active.get("error") or "") if active else ""
+        active_model = active.get("model_cfg") if active else None
+
+    live_output = ""
+    if busy and live_log_path and live_log_path.is_file():
+        live_output = safe_read_tail(live_log_path, max_lines=200, max_bytes=65536)
+
+    return {
+        "available": True,
+        "has_pm_profile": has_pm,
+        "busy": busy,
+        "defaults": active_model or defaults,
+        "session_file": hist.get("session_file") or "",
+        "messages": hist.get("messages") or [],
+        "live_output": live_output,
+        "elapsed_sec": int(max(0.0, time.time() - started_ts)) if (busy and started_ts > 0) else 0,
+        "error": last_err,
+    }
+
+
+def send_pm_chat_message(
+    project_id: str,
+    project_dir: Path,
+    orch_dir: Path,
+    user_message: str,
+    provider: str = "",
+    model: str = "",
+    thinking: str = "",
+) -> tuple[int, dict[str, Any]]:
+    msg = user_message.strip()
+    if not msg:
+        return HTTPStatus.BAD_REQUEST, {"error": "Message cannot be empty."}
+
+    defaults = _pm_chat_defaults(project_dir)
+    eff_provider = provider.strip() or defaults["provider"]
+    eff_model = model.strip() or defaults["model"]
+    eff_thinking = thinking.strip().lower() or defaults["thinking"]
+
+    with _PM_CHAT_LOCK:
+        cur = _PM_CHAT_ACTIVE.get(project_id)
+        if cur and cur.get("busy"):
+            return HTTPStatus.CONFLICT, {"error": "Product Manager is already responding to a message."}
+
+        cdir = _pm_chat_dir(orch_dir)
+        cdir.mkdir(parents=True, exist_ok=True)
+        hist = _read_pm_history(orch_dir)
+        session_file_str = str(hist.get("session_file") or "").strip()
+        is_first_turn = not session_file_str or not Path(session_file_str).is_file()
+        if is_first_turn:
+            ts_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+            session_file = cdir / f"session-{ts_id}.jsonl"
+            hist["session_file"] = str(session_file)
+        else:
+            session_file = Path(session_file_str)
+
+        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        hist["messages"].append({
+            "id": f"u-{int(time.time() * 1000)}",
+            "role": "user",
+            "text": msg,
+            "utc": now_utc,
+        })
+        _write_pm_history(orch_dir, hist)
+
+        turn_log = cdir / "current-turn.log"
+        turn_log.write_text("", encoding="utf-8")
+
+        active_rec: dict[str, Any] = {
+            "busy": True,
+            "pid": None,
+            "pgid": None,
+            "log_file": str(turn_log),
+            "started_ts": time.time(),
+            "error": "",
+            "model_cfg": {"provider": eff_provider, "model": eff_model, "thinking": eff_thinking},
+        }
+        _PM_CHAT_ACTIVE[project_id] = active_rec
+
+    prompt_to_send = msg
+    if is_first_turn:
+        instr = _load_pm_profile_instructions(project_dir)
+        if instr:
+            prompt_to_send = (
+                f"## Role Profile Instructions (product-manager)\n\n{instr}\n\n"
+                "Note: You are chatting interactively with the project owner inside Agent Workflow Monitor. "
+                "Follow `agents/product-manager.md` strictly.\n\n---\n\n"
+                f"Owner message:\n{msg}"
+            )
+
+    has_pi_profile = bool(shutil.which("pi-profile")) and (
+        (project_dir / ".pi" / "profiles" / "product-manager.json").is_file()
+        or (Path.home() / ".pi-profile-switch" / "profiles" / "product-manager.json").is_file()
+    )
+    if has_pi_profile:
+        cmd = [
+            "pi-profile",
+            "product-manager",
+            "--",
+            "-p",
+            "--session",
+            str(session_file),
+            "--provider",
+            eff_provider,
+            "--model",
+            eff_model,
+            "--thinking",
+            eff_thinking,
+            "--approve",
+            "--",
+            prompt_to_send,
+        ]
+    else:
+        pi_bin = shutil.which("pi") or "pi"
+        cmd = [
+            pi_bin,
+            "-p",
+            "--session",
+            str(session_file),
+            "--provider",
+            eff_provider,
+            "--model",
+            eff_model,
+            "--thinking",
+            eff_thinking,
+            "--approve",
+            "--",
+            prompt_to_send,
+        ]
+
+    def _worker() -> None:
+        env = os.environ.copy()
+        if eff_provider == "antigravity":
+            env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
+            env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
+            env["ANTIGRAVITY_ACP_MODE"] = "auto"
+
+        rc = -1
+        err_note = ""
+        try:
+            with turn_log.open("w", encoding="utf-8", buffering=1) as fh:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(project_dir),
+                    stdin=subprocess.DEVNULL,
+                    stdout=fh,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    start_new_session=True,
+                )
+                with _PM_CHAT_LOCK:
+                    active_rec["pid"] = proc.pid
+                    try:
+                        active_rec["pgid"] = os.getpgid(proc.pid)
+                    except OSError:
+                        active_rec["pgid"] = proc.pid
+                rc = proc.wait()
+        except Exception as exc:
+            err_note = str(exc)
+
+        reply_text = ""
+        if turn_log.is_file():
+            reply_text = turn_log.read_text(encoding="utf-8", errors="replace").strip()
+        if not reply_text and err_note:
+            reply_text = f"Error invoking Product Manager: {err_note}"
+        elif not reply_text:
+            reply_text = f"(Product Manager exited with code {rc} without text output.)"
+
+        done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with _PM_CHAT_LOCK:
+            hist_now = _read_pm_history(orch_dir)
+            hist_now["messages"].append({
+                "id": f"a-{int(time.time() * 1000)}",
+                "role": "assistant",
+                "text": reply_text,
+                "utc": done_utc,
+                "model": f"{eff_provider}/{eff_model} ({eff_thinking})",
+                "exit_code": rc,
+            })
+            _write_pm_history(orch_dir, hist_now)
+            active_rec["busy"] = False
+            active_rec["pid"] = None
+            active_rec["pgid"] = None
+            active_rec["error"] = err_note if rc != 0 else ""
+
+        # Refresh PR/state caches in case PM pushed a new PR
+        with _PR_CACHE_LOCK:
+            _PR_CACHE.clear()
+        with _CACHE_LOCK:
+            _CACHE.clear()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return HTTPStatus.OK, get_pm_chat_state(project_id, project_dir, orch_dir)
+
+
+def stop_pm_chat_turn(project_id: str) -> tuple[int, dict[str, Any]]:
+    import signal as _sig
+
+    with _PM_CHAT_LOCK:
+        active = _PM_CHAT_ACTIVE.get(project_id)
+        if not active or not active.get("busy"):
+            return HTTPStatus.OK, {"stopped": False, "reason": "Not running"}
+        pgid = active.get("pgid")
+        pid = active.get("pid")
+
+    for sig in (_sig.SIGTERM, _sig.SIGKILL):
+        alive = False
+        if isinstance(pgid, int) and pgid > 0:
+            try:
+                os.killpg(pgid, sig)
+                alive = True
+            except (ProcessLookupError, PermissionError):
+                pass
+        elif isinstance(pid, int) and pid > 0 and pid_alive(pid):
+            try:
+                os.kill(pid, sig)
+                alive = True
+            except (ProcessLookupError, PermissionError):
+                pass
+        if not alive or sig == _sig.SIGKILL:
+            break
+        time.sleep(0.6)
+
+    with _PM_CHAT_LOCK:
+        if project_id in _PM_CHAT_ACTIVE:
+            _PM_CHAT_ACTIVE[project_id]["busy"] = False
+    return HTTPStatus.OK, {"stopped": True}
+
+
+def reset_pm_chat(project_id: str, project_dir: Path, orch_dir: Path) -> tuple[int, dict[str, Any]]:
+    stop_pm_chat_turn(project_id)
+    with _PM_CHAT_LOCK:
+        _PM_CHAT_ACTIVE.pop(project_id, None)
+        _write_pm_history(orch_dir, {"session_file": "", "messages": []})
+    return HTTPStatus.OK, get_pm_chat_state(project_id, project_dir, orch_dir)
 
 
 def get_automation_snapshot() -> dict[str, Any]:
@@ -3905,6 +4216,13 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(get_automation_snapshot())
             return
 
+        if path == "/api/pm-chat":
+            proj, _ = self.config.resolve_project(project_id)
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
+            self.send_json(get_pm_chat_state(proj["id"], p_dir, o_dir))
+            return
+
         if path == "/api/github/prs":
             proj, _ = self.config.resolve_project(project_id)
             refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
@@ -4027,6 +4345,29 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         project_dir = Path(proj["path"])
         orch_dir = Path(proj["orch_dir"])
+
+        if path == "/api/pm-chat/send":
+            status_code, resp = send_pm_chat_message(
+                project_id=proj["id"],
+                project_dir=project_dir,
+                orch_dir=orch_dir,
+                user_message=str(body.get("message") or ""),
+                provider=str(body.get("provider") or ""),
+                model=str(body.get("model") or ""),
+                thinking=str(body.get("thinking") or ""),
+            )
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/pm-chat/stop":
+            status_code, resp = stop_pm_chat_turn(proj["id"])
+            self.send_json(resp, status=status_code)
+            return
+
+        if path == "/api/pm-chat/reset":
+            status_code, resp = reset_pm_chat(proj["id"], project_dir, orch_dir)
+            self.send_json(resp, status=status_code)
+            return
 
         if path == "/api/pipeline/start":
             version = str(body.get("version") or "").strip()

@@ -40,6 +40,7 @@
           <input type="checkbox" id="auto-refresh" checked />
           <span>Live (3s)</span>
         </label>
+        <button id="btn-pm-chat" class="btn-secondary btn-pm-chat" title="Chat with Product Manager (agents/product-manager.md)">💬 PM Chat</button>
         <button id="btn-check-prs" class="btn-secondary" title="Check GitHub for open vX.Y.Z-spec pull requests">Check PRs</button>
         <button id="btn-refresh" class="btn-secondary">Refresh</button>
       </div>
@@ -141,11 +142,47 @@
       </div>
     </footer>
 
+    <!-- Product Manager Interactive Chat Drawer (Desktop slide-over / Mobile full-screen tab) -->
+    <aside class="pm-chat-drawer collapsed" id="pm-chat-drawer" aria-label="Product Manager Chat">
+      <div class="pm-chat-header">
+        <div>
+          <div class="pm-chat-title">💬 Product Manager</div>
+          <div class="pm-chat-sub" id="pm-chat-sub">agents/product-manager.md</div>
+        </div>
+        <div class="pm-chat-header-actions">
+          <button id="btn-pm-reset" class="btn-secondary" type="button" title="Start a fresh Product Manager session">New Chat</button>
+          <button id="btn-pm-close" class="btn-icon" type="button" title="Close PM Chat">&times;</button>
+        </div>
+      </div>
+
+      <div class="pm-chat-model-bar">
+        <select id="pm-sel-provider" class="pr-select" title="PM Provider"></select>
+        <select id="pm-sel-model" class="pr-select" title="PM Model"></select>
+        <select id="pm-sel-thinking" class="pr-select" title="PM Thinking"></select>
+      </div>
+
+      <div class="pm-chat-messages" id="pm-chat-messages">
+        <div class="empty-state">Start a conversation with <code>product-manager.md</code> to plan a spec, generate a look-lock PDF, or open a <code>vX.Y.Z-spec</code> PR.</div>
+      </div>
+
+      <div class="pm-chat-composer">
+        <textarea id="pm-chat-input" class="pm-chat-input" rows="2" placeholder="Message Product Manager (e.g. Let's spec v0.3.0)..."></textarea>
+        <div class="pm-chat-composer-btns">
+          <button id="btn-pm-stop" class="btn-danger" type="button" style="display:none;">Stop</button>
+          <button id="btn-pm-send" class="btn-primary" type="button">Send</button>
+        </div>
+      </div>
+    </aside>
+
     <!-- Mobile Bottom Navigation Bar (visible <= 768px) -->
     <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation">
       <button class="mobile-nav-btn active" data-view="pipeline" type="button">
         <span class="mnav-ico">◈</span>
         <span>Pipeline</span>
+      </button>
+      <button class="mobile-nav-btn" data-view="pm-chat" type="button">
+        <span class="mnav-ico">💬</span>
+        <span>PM Chat</span>
       </button>
       <button class="mobile-nav-btn" data-view="timeline" type="button">
         <span class="mnav-ico">◷</span>

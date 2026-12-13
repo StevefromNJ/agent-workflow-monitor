@@ -35,6 +35,10 @@
     selectedPrNumber: null,
     modelCatalog: null,
     usageData: null,
+    pmChatOpen: false,
+    pmChatData: null,
+    pmChatModel: null,
+    pmChatPollTimer: null,
     uiModelEdits: {},
     launchModelsCollapsed: false,
     prFeedback: "",
@@ -56,6 +60,18 @@
     autoStartPrs: document.getElementById("auto-start-prs"),
     autoStartLabel: document.getElementById("auto-start-label"),
     autoRefresh: document.getElementById("auto-refresh"),
+    btnPmChat: document.getElementById("btn-pm-chat"),
+    pmChatDrawer: document.getElementById("pm-chat-drawer"),
+    pmChatSub: document.getElementById("pm-chat-sub"),
+    pmChatMessages: document.getElementById("pm-chat-messages"),
+    pmChatInput: document.getElementById("pm-chat-input"),
+    pmSelProvider: document.getElementById("pm-sel-provider"),
+    pmSelModel: document.getElementById("pm-sel-model"),
+    pmSelThinking: document.getElementById("pm-sel-thinking"),
+    btnPmSend: document.getElementById("btn-pm-send"),
+    btnPmStop: document.getElementById("btn-pm-stop"),
+    btnPmReset: document.getElementById("btn-pm-reset"),
+    btnPmClose: document.getElementById("btn-pm-close"),
     btnCheckPrs: document.getElementById("btn-check-prs"),
     btnRefresh: document.getElementById("btn-refresh"),
     btnMobileHubToggle: document.getElementById("btn-mobile-hub-toggle"),
@@ -239,6 +255,167 @@
     }
   }
 
+  function renderChatMarkdown(rawText) {
+    const escaped = esc(rawText || "");
+    // Fenced code blocks first
+    let out = escaped.replace(/```[^\n]*\n([\s\S]*?)```/g, (_, code) => `<pre>${code}</pre>`);
+    // Inline code
+    out = out.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    // Bold
+    out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    return out;
+  }
+
+  function syncPmModelSelectors() {
+    if (!els.pmSelProvider || !els.pmSelModel || !els.pmSelThinking) return;
+    const def = (state.pmChatData && state.pmChatData.defaults) || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+    const sel = state.pmChatModel || { provider: def.provider, model: def.model, thinking: def.thinking };
+    state.pmChatModel = sel;
+    const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
+    els.pmSelProvider.innerHTML = providerNames
+      .map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`)
+      .join("");
+    els.pmSelModel.innerHTML = modelsForProv
+      .map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`)
+      .join("");
+    els.pmSelThinking.innerHTML = thinkingLevels
+      .map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`)
+      .join("");
+  }
+
+  async function fetchPmChat() {
+    try {
+      const url = `/api/pm-chat${buildQuery({ project: state.projectId })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const prevBusy = Boolean(state.pmChatData && state.pmChatData.busy);
+      state.pmChatData = await res.json();
+      if (!state.pmChatModel && state.pmChatData.defaults) {
+        state.pmChatModel = { ...state.pmChatData.defaults };
+      }
+      renderPmChat();
+      // If PM just finished responding, refresh GitHub PRs & state in case a new PR was pushed!
+      if (prevBusy && !state.pmChatData.busy) {
+        fetchGithubPrs(true);
+        fetchState();
+      }
+    } catch {
+      // ignore transient chat poll errors
+    }
+  }
+
+  function renderPmChat() {
+    if (!els.pmChatDrawer || !els.pmChatMessages) return;
+    const d = state.pmChatData;
+    const projName = (state.data && state.data.project && (state.data.project.display_name || state.data.project.name)) || state.projectId || "";
+    if (els.pmChatSub) {
+      els.pmChatSub.textContent = projName ? `${projName} • agents/product-manager.md` : "agents/product-manager.md";
+    }
+    syncPmModelSelectors();
+
+    if (!d) return;
+    const busy = Boolean(d.busy);
+    if (els.btnPmSend) els.btnPmSend.disabled = busy || !d.available;
+    if (els.btnPmStop) els.btnPmStop.style.display = busy ? "" : "none";
+    if (els.pmChatInput) els.pmChatInput.disabled = !d.available;
+
+    if (!d.available) {
+      els.pmChatMessages.innerHTML = `<div class="empty-state">${esc(d.reason || "Clone this project locally to chat with its Product Manager.")}</div>`;
+      return;
+    }
+
+    const wasNearBottom =
+      els.pmChatMessages.scrollHeight - els.pmChatMessages.scrollTop - els.pmChatMessages.clientHeight < 60;
+
+    const msgs = d.messages || [];
+    let htmlParts = msgs.map((m) => {
+      const isUser = m.role === "user";
+      const cls = isUser ? "pm-msg pm-msg-user" : "pm-msg pm-msg-assistant";
+      const metaLeft = isUser ? "You" : `Product Manager${m.model ? ` · ${m.model}` : ""}`;
+      const timeOnly = m.utc ? m.utc.slice(11, 19) + "Z" : "";
+      return `
+        <div class="${cls}">
+          <div class="pm-msg-meta"><span>${esc(metaLeft)}</span><span>${esc(timeOnly)}</span></div>
+          <div class="pm-msg-body">${renderChatMarkdown(m.text)}</div>
+        </div>
+      `;
+    });
+
+    if (busy) {
+      const liveText = d.live_output || "Product Manager is reading docs & thinking...";
+      htmlParts.push(`
+        <div class="pm-msg pm-msg-assistant pm-msg-live">
+          <div class="pm-msg-meta"><span>● Product Manager working...</span><span>${fmtDuration(d.elapsed_sec || 0)}</span></div>
+          <div class="pm-msg-body">${renderChatMarkdown(liveText)}</div>
+        </div>
+      `);
+    }
+
+    if (!htmlParts.length) {
+      els.pmChatMessages.innerHTML = `
+        <div class="empty-state">
+          <p>Chat directly with <code>agents/product-manager.md</code> in <strong>${esc(projName)}</strong>.</p>
+          <p style="margin-top:6px;">Ask it to plan a new version spec, spawn the Designer for a look-lock PDF, or push a <code>vX.Y.Z-spec</code> PR to GitHub.</p>
+        </div>
+      `;
+    } else {
+      els.pmChatMessages.innerHTML = htmlParts.join("");
+      if (wasNearBottom || busy) {
+        els.pmChatMessages.scrollTop = els.pmChatMessages.scrollHeight;
+      }
+    }
+  }
+
+  function setPmChatOpen(open) {
+    state.pmChatOpen = open;
+    if (els.pmChatDrawer) els.pmChatDrawer.classList.toggle("collapsed", !open);
+    if (els.btnPmChat) els.btnPmChat.classList.toggle("active", open);
+    if (open) {
+      fetchPmChat();
+      if (!state.pmChatPollTimer) {
+        state.pmChatPollTimer = setInterval(() => {
+          if (state.pmChatOpen || (state.pmChatData && state.pmChatData.busy)) {
+            fetchPmChat();
+          }
+        }, 1500);
+      }
+    }
+  }
+
+  async function sendPmMessage() {
+    if (!els.pmChatInput) return;
+    const text = els.pmChatInput.value.trim();
+    if (!text) return;
+    els.pmChatInput.value = "";
+    const sel = state.pmChatModel || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+    try {
+      const res = await fetch("/api/pm-chat/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({
+          project: state.projectId,
+          message: text,
+          provider: sel.provider,
+          model: sel.model,
+          thinking: sel.thinking,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        state.pmChatData = data;
+        renderPmChat();
+      } else {
+        state.prFeedback = data.error || "Failed to send message to PM";
+        state.prFeedbackType = "err";
+        renderPrLaunchBar();
+      }
+    } catch (err) {
+      state.prFeedback = `PM Chat error: ${err.message}`;
+      state.prFeedbackType = "err";
+      renderPrLaunchBar();
+    }
+  }
+
   async function fetchModels() {
     try {
       const url = `/api/models${buildQuery({ project: state.projectId })}`;
@@ -246,6 +423,7 @@
       if (!res.ok) return;
       state.modelCatalog = await res.json();
       renderPrLaunchBar();
+      syncPmModelSelectors();
     } catch {
       // ignore transient model fetch errors
     }
@@ -1355,6 +1533,15 @@
       `;
     }
 
+    if (n.id === "PR-SPEC") {
+      sections += `
+        <div class="insp-section">
+          <h3>Product Manager Consultation</h3>
+          <button id="btn-insp-open-pm" class="btn-primary" style="width:100%;" type="button">💬 Open Product Manager Chat</button>
+        </div>
+      `;
+    }
+
     if (n.role_key) {
       const activePr = (state.githubPrs || []).find((p) => p.version === (d.project && d.project.version)) || null;
       sections += `
@@ -1500,6 +1687,17 @@
     }
 
     els.inspBody.innerHTML = sections;
+    const openPmBtn = document.getElementById("btn-insp-open-pm");
+    if (openPmBtn) {
+      openPmBtn.addEventListener("click", () => {
+        if (window.innerWidth <= 768 && els.mobileNav) {
+          const pmTab = els.mobileNav.querySelector('[data-view="pm-chat"]');
+          if (pmTab) pmTab.click();
+        } else {
+          setPmChatOpen(true);
+        }
+      });
+    }
     bindModelSelectContainer(els.inspBody, d.project && d.project.version ? d.project.version : "");
     bindStageActionButtons(els.inspBody);
 
@@ -1623,11 +1821,14 @@
     state.selectedLogFile = null;
     state.selectedBriefFile = null;
     state.selectedPrNumber = null;
+    state.pmChatData = null;
+    state.pmChatModel = null;
     state.prFeedback = "";
     fetchState();
     fetchModels();
     fetchGithubPrs(true);
     fetchUsage(false);
+    if (state.pmChatOpen) fetchPmChat();
   });
 
   if (els.btnCloneProject) {
@@ -1760,6 +1961,59 @@
     });
   }
 
+  if (els.btnPmChat) {
+    els.btnPmChat.addEventListener("click", () => setPmChatOpen(!state.pmChatOpen));
+  }
+  if (els.btnPmClose) {
+    els.btnPmClose.addEventListener("click", () => setPmChatOpen(false));
+  }
+  if (els.btnPmSend) {
+    els.btnPmSend.addEventListener("click", () => sendPmMessage());
+  }
+  if (els.pmChatInput) {
+    els.pmChatInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" && !ev.shiftKey && window.innerWidth > 768) {
+        ev.preventDefault();
+        sendPmMessage();
+      }
+    });
+  }
+  if (els.btnPmStop) {
+    els.btnPmStop.addEventListener("click", async () => {
+      await fetch("/api/pm-chat/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({ project: state.projectId }),
+      });
+      fetchPmChat();
+    });
+  }
+  if (els.btnPmReset) {
+    els.btnPmReset.addEventListener("click", async () => {
+      await fetch("/api/pm-chat/reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({ project: state.projectId }),
+      });
+      fetchPmChat();
+    });
+  }
+  if (els.pmSelProvider && els.pmSelModel && els.pmSelThinking) {
+    [els.pmSelProvider, els.pmSelModel, els.pmSelThinking].forEach((el) => {
+      el.addEventListener("change", () => {
+        const prov = els.pmSelProvider.value;
+        let mod = els.pmSelModel.value;
+        const think = els.pmSelThinking.value;
+        if (el === els.pmSelProvider) {
+          const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
+          if (provModels.length && !provModels.includes(mod)) mod = provModels[0];
+        }
+        state.pmChatModel = { provider: prov, model: mod, thinking: think };
+        syncPmModelSelectors();
+      });
+    });
+  }
+
   if (els.mobileNav && els.appShell) {
     els.appShell.dataset.mobileView = "pipeline";
     els.mobileNav.querySelectorAll(".mobile-nav-btn").forEach((btn) => {
@@ -1767,11 +2021,17 @@
         const view = btn.dataset.view;
         els.appShell.dataset.mobileView = view;
         els.mobileNav.querySelectorAll(".mobile-nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        if (view !== "pipeline") {
-          document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === view));
-          document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${view}`));
-          els.tabsBody.classList.remove("collapsed");
+        if (view === "pm-chat") {
           els.inspector.classList.add("collapsed");
+          setPmChatOpen(true);
+        } else {
+          setPmChatOpen(false);
+          if (view !== "pipeline") {
+            document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === view));
+            document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${view}`));
+            els.tabsBody.classList.remove("collapsed");
+            els.inspector.classList.add("collapsed");
+          }
         }
         window.scrollTo({ top: 0, behavior: "smooth" });
       });
