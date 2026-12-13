@@ -3811,7 +3811,23 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         origin = (self.headers.get("Origin") or "").strip()
         if origin:
             parsed_o = urlparse(origin)
-            if parsed_o.hostname not in ("localhost", "127.0.0.1", "::1"):
+            o_host = (parsed_o.hostname or "").lower()
+            allowed_hosts = {"localhost", "127.0.0.1", "::1"}
+            for hdr_name in ("Host", "X-Forwarded-Host"):
+                raw_h = (self.headers.get(hdr_name) or "").strip()
+                if raw_h:
+                    first_h = raw_h.split(",")[0].strip()
+                    hp = urlparse(f"http://{first_h}")
+                    if hp.hostname:
+                        allowed_hosts.add(hp.hostname.lower())
+            extra_env = os.environ.get("WORKFLOW_ALLOW_ORIGINS", "")
+            for tok in extra_env.split(","):
+                tok = tok.strip()
+                if tok:
+                    ep = urlparse(tok if "://" in tok else f"http://{tok}")
+                    if ep.hostname:
+                        allowed_hosts.add(ep.hostname.lower())
+            if o_host not in allowed_hosts:
                 return False, f"Forbidden Origin: {origin}"
         return True, ""
 

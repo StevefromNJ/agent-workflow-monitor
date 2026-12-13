@@ -1740,6 +1740,10 @@
     if (state.data) drawEdges(state.data);
   });
 
+  if (window.innerWidth <= 900 && els.inspector) {
+    els.inspector.classList.add("collapsed");
+  }
+
   fetchState().then(() => {
     fetchModels();
     fetchGithubPrs(true);

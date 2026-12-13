@@ -309,6 +309,36 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx3:
                     urllib.request.urlopen(req_st, timeout=3)
                 self.assertEqual(ctx3.exception.code, 400)
+
+                # Tailscale Serve forwarded Origin matching X-Forwarded-Host is allowed (reaches handler -> 200)
+                req_ts = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/automation",
+                    data=json.dumps({"enabled": False}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-CSRF-Token": server.CSRF_TOKEN,
+                        "Origin": "https://my-pc.tailnet-abc.ts.net",
+                        "X-Forwarded-Host": "my-pc.tailnet-abc.ts.net",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ts, timeout=3) as resp_ts:
+                    self.assertEqual(resp_ts.status, 200)
+
+                # Cross-site mismatched Origin must still be 403 Forbidden
+                req_evil = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/automation",
+                    data=json.dumps({"enabled": True}).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-CSRF-Token": server.CSRF_TOKEN,
+                        "Origin": "https://evil.example",
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_evil:
+                    urllib.request.urlopen(req_evil, timeout=3)
+                self.assertEqual(ctx_evil.exception.code, 403)
             finally:
                 httpd.shutdown()
                 httpd.server_close()

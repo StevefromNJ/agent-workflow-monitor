@@ -1395,6 +1395,129 @@ html, body {
 .gate-fail { color: var(--failed); font-weight: 700; }
 .gate-blocked { color: var(--ready); font-weight: 700; }
 
+/* Mobile & Tablet Responsive Layout (Phone / Tailscale Access) */
+@media (max-width: 900px) {
+  html, body {
+    overflow: auto;
+    height: auto;
+    min-height: 100%;
+  }
+
+  .app-shell {
+    height: auto;
+    min-height: 100vh;
+  }
+
+  .topbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .topbar-left, .topbar-center, .topbar-right {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .topbar-left {
+    justify-content: space-between;
+  }
+
+  .topbar-right {
+    justify-content: flex-start;
+  }
+
+  .version-select {
+    flex: 1 1 140px;
+    min-height: 34px;
+    font-size: 13px;
+  }
+
+  .btn-secondary, .btn-primary, .btn-danger {
+    min-height: 34px;
+  }
+
+  .hub-strip {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .hub-card {
+    padding: 3px 8px;
+    border-right: none;
+    background: rgba(21, 30, 46, 0.55);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    flex: 1 1 140px;
+  }
+
+  .hub-card:last-child {
+    margin-left: 0;
+  }
+
+  .usage-strip {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .usage-item {
+    flex: 1 1 145px;
+    min-width: 135px;
+  }
+
+  .pr-launch-bar {
+    padding: 10px 12px;
+  }
+
+  .workspace {
+    flex-direction: column;
+    overflow: visible;
+    flex: none;
+  }
+
+  .canvas-pane {
+    min-height: 460px;
+  }
+
+  .dag-scroll {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .node-select {
+    min-height: 28px;
+    font-size: 11px;
+  }
+
+  .btn-stage {
+    padding: 6px 6px;
+    font-size: 11px;
+  }
+
+  .inspector {
+    position: fixed;
+    inset: 0;
+    width: 100% !important;
+    max-width: 100% !important;
+    z-index: 60;
+    border-left: none;
+    box-shadow: none;
+  }
+
+  .inspector.collapsed {
+    display: none;
+  }
+
+  .bottom-drawer {
+    position: static;
+    height: auto;
+  }
+
+  .watchdog-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .pr-role-head {
   display: flex;
   align-items: center;

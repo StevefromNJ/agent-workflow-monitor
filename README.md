@@ -64,6 +64,17 @@ Then run `/reload` in an active Pi session and use:
 - `/start-agent-monitor-workflow status` — Check health and PID
 - `/start-agent-monitor-workflow stop` — Stop the background server
 
+## Mobile / Phone Access via Tailscale
+
+1. Install **Tailscale** on your PC (`winget install Tailscale.Tailscale` on Windows, or via https://tailscale.com/download) and on your phone (iOS/Android), signing into the same account.
+2. Start the monitor locally (`./scripts/start_monitor.sh`) and expose it privately over HTTPS to your tailnet:
+   ```bash
+   ./scripts/tailscale_setup.sh        # runs: tailscale serve --bg http://127.0.0.1:8765
+   ./scripts/tailscale_setup.sh status # prints your private https://<pc>.<tailnet>.ts.net URL
+   ./scripts/tailscale_setup.sh off    # turns off Tailscale Serve
+   ```
+3. Open the printed `https://<pc>.<tailnet>.ts.net` URL on your phone (you can also tap **Add to Home Screen**). `server.py` stays safely bound to `127.0.0.1` and accepts same-host / `X-Forwarded-Host` origins with valid CSRF tokens while rejecting cross-site origins.
+
 ## Tests
 
 ```bash
