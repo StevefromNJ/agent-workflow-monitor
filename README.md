@@ -44,7 +44,6 @@ Then open **http://localhost:8765** in your browser.
 - `POST /api/stage/action` *(requires `X-CSRF-Token`)* — Execute `start`, `stop`, or `resume` on an individual pipeline stage (preserving worktree progress on stop/resume for mid-run model switches).
 - `GET /api/automation` / `POST /api/automation` *(requires `X-CSRF-Token`)* — Inspect or toggle **Auto-Start PRs** (off by default on launch; when enabled, automatically starts `Software Architect → Orchestrator` whenever a brand-new open `vX.Y.Z-spec` PR is detected on GitHub).
 - `GET /api/pm-chat?project=<id>` / `POST /api/pm-chat/{send,stop,reset}` *(requires `X-CSRF-Token`)* — Interactive multi-turn chat with `agents/product-manager.md` (with inline look-lock image galleries + PDF links).
-- `GET /api/agent-chat/profiles?project=<id>` / `GET /api/agent-chat?project=<id>&agent=<id>` / `POST /api/agent-chat/{send,stop,reset}` *(requires `X-CSRF-Token`)* — Centralized **Agent Hub** letting you chat with `default` or any discovered `.pi/profiles/*.json` / `~/.pi-profile-switch/profiles/*.json` agent with persistent per-agent `pi.dev` sessions.
 - `GET /api/log?project=<id>&file=<rel>&tail=220` — Tail of a child agent log inside the project's orchestrator runtime directory.
 - `GET /api/brief?project=<id>&file=<rel>` — Compiled Ticket Context Packet markdown.
 

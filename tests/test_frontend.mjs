@@ -371,12 +371,12 @@ function createMockRuntime(customStateOverrides = {}) {
   };
 
   let automationEnabled = false;
-  let hubMessages = [
+  let pmMessages = [
     {
       role: "assistant",
       text: "Look-lock deck ready: docs/references/v0.2.0/option-a.png",
-      ts: "2026-12-13T00:10:00Z",
-      images: ["docs/references/v0.2.0/option-a.png"],
+      utc: "2026-12-13T00:10:00Z",
+      images: [{ path: "docs/references/v0.2.0/option-a.png", label: "option-a" }],
       pdf_versions: ["v0.2.0"],
     },
   ];
@@ -618,78 +618,41 @@ function createMockRuntime(customStateOverrides = {}) {
     if (url.startsWith("/api/brief")) {
       return { ok: true, status: 200, json: async () => ({ content: "# Context Packet for SOFTWARE-ARCHITECT" }) };
     }
-    if (url.startsWith("/api/agent-chat/profiles")) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          profiles: [
-            { id: "default", label: "Default Assistant", description: "General pi agent", available: true, busy: false, defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "medium" } },
-            { id: "product-manager", label: "Product Manager", description: "Spec & look-lock PM", available: true, busy: false, defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" } },
-          ],
-        }),
-      };
-    }
-    if (url.startsWith("/api/agent-chat/commands")) {
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          commands: [
-            { name: "start-agent-monitor-workflow", description: "Start or restart the workflow monitor", source: "prompt" },
-            { name: "skill:grill-me", description: "Relentless interview to sharpen a plan", source: "skill" },
-            { name: "antigravity.doctor", description: "Antigravity ACP diagnostics", source: "extension" },
-            { name: "model", description: "Switch active provider/model", source: "builtin" },
-            { name: "thinking", description: "Set thinking level", source: "builtin" },
-            { name: "new", description: "Start a fresh session", source: "builtin" },
-          ],
-        }),
-      };
-    }
-    if (url.startsWith("/api/agent-chat/send") && method === "POST") {
-      hubMessages = [...hubMessages, { role: "user", text: body.message, ts: "2026-12-13T00:56:00Z" }];
-      const nextDefaults = body.message.startsWith("/model openai-codex/gpt-6.3-astra:low")
-        ? { provider: "openai-codex", model: "gpt-6.3-astra", thinking: "low" }
-        : { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+    if (url.startsWith("/api/pm-chat/send") && method === "POST") {
+      pmMessages = [...pmMessages, { role: "user", text: body.message, utc: "2026-12-13T00:56:00Z" }];
       return {
         ok: true,
         status: 200,
         json: async () => ({
           available: true,
           busy: false,
-          label: "Product Manager",
-          description: "Spec & look-lock PM",
-          defaults: nextDefaults,
-          messages: hubMessages,
+          defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+          messages: pmMessages,
         }),
       };
     }
-    if (url.startsWith("/api/agent-chat/reset") && method === "POST") {
-      hubMessages = [];
+    if (url.startsWith("/api/pm-chat/reset") && method === "POST") {
+      pmMessages = [];
       return {
         ok: true,
         status: 200,
         json: async () => ({
           available: true,
           busy: false,
-          label: "Product Manager",
-          description: "Spec & look-lock PM",
           defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
           messages: [],
         }),
       };
     }
-    if (url.startsWith("/api/agent-chat")) {
+    if (url.startsWith("/api/pm-chat")) {
       return {
         ok: true,
         status: 200,
         json: async () => ({
           available: true,
           busy: false,
-          label: "Product Manager",
-          description: "Spec & look-lock PM",
           defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
-          messages: hubMessages,
+          messages: pmMessages,
         }),
       };
     }
@@ -777,11 +740,14 @@ function createMockRuntime(customStateOverrides = {}) {
 
 // ---------- Component Tests ----------
 
-test("HTML/CSS/JS structural integrity and removal of top-right PM Chat button", () => {
-  // 1. PM chat top-right button must be removed everywhere
+test("HTML/CSS/JS structural integrity and removal of top-right PM Chat button and Agent Hub", () => {
+  // 1. PM chat top-right button and Agent Hub feature must be removed everywhere
   assert.doesNotMatch(INDEX_HTML, /id="btn-pm-chat"/);
   assert.doesNotMatch(APP_JS, /getElementById\("btn-pm-chat"\)/);
   assert.doesNotMatch(STYLES_CSS, /#btn-pm-chat|\.btn-pm-chat/);
+  assert.doesNotMatch(INDEX_HTML, /id="agent-hub-view"|id="page-switch"/);
+  assert.doesNotMatch(APP_JS, /\/api\/agent-chat|agent-hub-view|page-switch/);
+  assert.doesNotMatch(STYLES_CSS, /\.agent-hub-view|\.page-switch|\.hub-slash-menu/);
 
   // 2. Every static getElementById in app.js (excluding dynamically rendered ones) exists in index.html
   const dynamicIds = new Set([
@@ -808,7 +774,7 @@ test("HTML/CSS/JS structural integrity and removal of top-right PM Chat button",
   const opens = (STYLES_CSS.match(/\{/g) || []).length;
   const closes = (STYLES_CSS.match(/\}/g) || []).length;
   assert.equal(opens, closes, "Unbalanced braces in styles.css");
-  for (const cls of [".delegation-view", ".office3d-stage", ".glass-hud", ".cold-review-subpanel", ".agent-hub-view", ".dag-scroll"]) {
+  for (const cls of [".delegation-view", ".office3d-stage", ".glass-hud", ".cold-review-subpanel", ".pm-chat-drawer", ".dag-scroll"]) {
     assert.ok(STYLES_CSS.includes(cls), `Missing ${cls} in styles.css`);
   }
 });
@@ -994,39 +960,43 @@ test("Classic DAG view, Inspector Breakdown (Logs/Brief/Cold Review), and Bottom
   assert.equal(tabsBody.classList.contains("collapsed"), !wasCollapsed);
 });
 
-test("Agent Hub page, PM shortcut routing from 3D office, chat send/reset, and image lightbox", async () => {
+test("PM Chat drawer routing from 3D office, chat send/reset, and image lightbox", async () => {
   const { doc, windowObj, apiCalls, office3dCalls, flush } = createMockRuntime();
   await flush();
 
-  // Clicking Product Manager agent in 3D office routes directly to Agent Hub with product-manager selected
+  // Clicking Product Manager agent in 3D office opens the PM Chat drawer
   office3dCalls.onSelectAgent(null, "product-manager");
   await flush();
 
-  assert.equal(doc.querySelector(".app-shell").dataset.page, "agents");
-  assert.ok(doc.getElementById("agent-hub-list").innerHTML.includes("Product Manager"));
-  assert.match(doc.getElementById("hub-chat-messages").innerHTML, /option-a\.png/);
+  const drawer = doc.getElementById("pm-chat-drawer");
+  assert.ok(!drawer.classList.contains("collapsed"), "Expected PM Chat drawer to open");
+  assert.match(doc.getElementById("pm-chat-messages").innerHTML, /option-a\.png/);
 
   // Clicking inline image card opens lightbox; Escape closes it
-  const imgCard = doc.getElementById("hub-chat-messages").querySelector(".pm-img-card");
-  assert.ok(imgCard, "Expected inline look-lock image card in Agent Hub chat");
+  const imgCard = doc.getElementById("pm-chat-messages").querySelector(".pm-img-card");
+  assert.ok(imgCard, "Expected inline look-lock image card in PM Chat");
   imgCard.click();
   assert.equal(doc.getElementById("img-lightbox").style.display, "flex");
   windowObj.dispatchEvent({ type: "keydown", key: "Escape" });
   assert.equal(doc.getElementById("img-lightbox").style.display, "none");
 
-  // Send a message in Agent Hub
-  const input = doc.getElementById("hub-chat-input");
+  // Send a message in PM Chat
+  const input = doc.getElementById("pm-chat-input");
   input.value = "Draft v0.3.0 spec";
-  doc.getElementById("btn-hub-send").click();
+  doc.getElementById("btn-pm-send").click();
   await flush();
-  const sendCall = apiCalls.find((c) => c.url === "/api/agent-chat/send" && c.method === "POST");
-  assert.ok(sendCall, "Expected POST /api/agent-chat/send");
+  const sendCall = apiCalls.find((c) => c.url === "/api/pm-chat/send" && c.method === "POST");
+  assert.ok(sendCall, "Expected POST /api/pm-chat/send");
   assert.equal(sendCall.body.message, "Draft v0.3.0 spec");
 
-  // Reset chat in Agent Hub
-  doc.getElementById("btn-hub-reset").click();
+  // Reset chat in PM Chat
+  doc.getElementById("btn-pm-reset").click();
   await flush();
-  assert.ok(apiCalls.some((c) => c.url === "/api/agent-chat/reset" && c.method === "POST"));
+  assert.ok(apiCalls.some((c) => c.url === "/api/pm-chat/reset" && c.method === "POST"));
+
+  // Close drawer
+  doc.getElementById("btn-pm-close").click();
+  assert.ok(drawer.classList.contains("collapsed"));
 });
 
 test("Mobile navigation bar and collapsible hub summary toggle", async () => {
@@ -1041,65 +1011,23 @@ test("Mobile navigation bar and collapsible hub summary toggle", async () => {
   hubToggle.click();
   assert.ok(hubStrip.classList.contains("mobile-open"));
 
-  // Mobile nav switching across pipeline -> agents -> timeline -> watchdog -> processes
+  // Mobile nav switching across pipeline -> pm-chat -> watchdog -> processes -> pipeline
   const shell = doc.querySelector(".app-shell");
-  doc.querySelector('.mobile-nav-btn[data-view="agents"]').click();
+  const drawer = doc.getElementById("pm-chat-drawer");
+  doc.querySelector('.mobile-nav-btn[data-view="pm-chat"]').click();
   await flush();
-  assert.equal(shell.dataset.page, "agents");
+  assert.equal(shell.dataset.mobileView, "pm-chat");
+  assert.ok(!drawer.classList.contains("collapsed"));
 
   doc.querySelector('.mobile-nav-btn[data-view="watchdog"]').click();
-  assert.equal(shell.dataset.page, "pipeline");
+  assert.ok(drawer.classList.contains("collapsed"));
   assert.ok(doc.getElementById("tab-watchdog").classList.contains("active"));
 
   doc.querySelector('.mobile-nav-btn[data-view="processes"]').click();
   assert.ok(doc.getElementById("tab-processes").classList.contains("active"));
 
   doc.querySelector('.mobile-nav-btn[data-view="pipeline"]').click();
-  assert.equal(shell.dataset.page, "pipeline");
-});
-
-test("Agent Hub pi.dev slash command autocomplete, keyboard selection, and /model sync", async () => {
-  const { doc, apiCalls, flush } = createMockRuntime();
-  await flush();
-
-  // Open Agent Hub -> loads /api/agent-chat/commands
-  doc.querySelector('.page-switch-btn[data-page="agents"]').click();
-  await flush();
-  assert.ok(apiCalls.some((c) => c.url.startsWith("/api/agent-chat/commands")));
-
-  const input = doc.getElementById("hub-chat-input");
-  const menu = doc.getElementById("hub-slash-menu");
-
-  // Typing "/" opens slash command autocomplete with extension/prompt/skill/builtin badges
-  input.value = "/";
-  input.dispatchEvent({ type: "input" });
-  assert.equal(menu.style.display, "flex");
-  assert.match(menu.innerHTML, /\/antigravity\.doctor/);
-  assert.match(menu.innerHTML, /\/skill:grill-me/);
-  assert.match(menu.innerHTML, /\/start-agent-monitor-workflow/);
-
-  // Typing "/ant" filters down to antigravity.doctor; Tab selects it and closes menu
-  input.value = "/ant";
-  input.dispatchEvent({ type: "input" });
-  assert.equal(menu.querySelectorAll(".hub-slash-item").length, 1);
-  input.dispatchEvent({ type: "keydown", key: "Tab" });
-  assert.equal(input.value, "/antigravity.doctor ");
-  assert.equal(menu.style.display, "none");
-
-  // Escape closes an open menu
-  input.value = "/";
-  input.dispatchEvent({ type: "input" });
-  assert.equal(menu.style.display, "flex");
-  input.dispatchEvent({ type: "keydown", key: "Escape" });
-  assert.equal(menu.style.display, "none");
-
-  // Sending /model syncs Agent Hub provider/model/thinking dropdowns
-  input.value = "/model openai-codex/gpt-6.3-astra:low";
-  doc.getElementById("btn-hub-send").click();
-  await flush();
-  assert.equal(doc.getElementById("hub-sel-provider").value, "openai-codex");
-  assert.equal(doc.getElementById("hub-sel-model").value, "gpt-6.3-astra");
-  assert.equal(doc.getElementById("hub-sel-thinking").value, "low");
+  assert.equal(shell.dataset.mobileView, "pipeline");
 });
 
 test("3D office navigation: every POI/desk seat is clear and all 552 A* routes avoid every furniture obstacle", () => {

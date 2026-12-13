@@ -670,37 +670,6 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual([o["label"] for o in opts], ["A", "B"])
             self.assertTrue(opts[1]["is_recommended"])
 
-    def test_agent_hub_lists_default_and_project_profiles(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "hub-demo"
-            (repo / ".pi" / "profiles").mkdir(parents=True)
-            (repo / ".pi" / "profiles" / "custom-helper.json").write_text(
-                json.dumps(
-                    {
-                        "label": "Custom Helper",
-                        "description": "Helps with custom tasks",
-                        "defaultProvider": "openai-codex",
-                        "defaultModel": "gpt-6.3-astra",
-                        "defaultThinkingLevel": "medium",
-                    }
-                ),
-                encoding="utf-8",
-            )
-            orch = repo / ".orchestrator"
-            orch.mkdir()
-
-            profiles = server.list_agent_chat_profiles("hub-demo", repo, orch)
-            ids = [p["id"] for p in profiles]
-            for excluded in ("default", "orchestrator", "code-reviewer", "art-reviewer", "ask"):
-                self.assertNotIn(excluded, ids)
-            self.assertIn("custom-helper", ids)
-            ch = next(p for p in profiles if p["id"] == "custom-helper")
-            self.assertEqual(ch["defaults"]["model"], "gpt-6.3-astra")
-
-            # Repo-scoped profiles require a local checkout
-            st_pm_remote = server.get_agent_chat_state("remote-only", "product-manager", None, None)
-            self.assertFalse(st_pm_remote["available"])
-
     def test_pipeline_model_overrides_propagate_through_http_state_and_stage_execution(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -900,6 +869,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                         if path in ("/", "/index.html"):
                             self.assertIn(f'name="csrf-token" content="{server.CSRF_TOKEN}"', body)
                             self.assertNotIn('id="btn-pm-chat"', body)
+                            self.assertNotIn('id="agent-hub-view"', body)
+                            self.assertNotIn('id="page-switch"', body)
 
                 # Favicon returns 204 No Content
                 with urllib.request.urlopen(f"{base}/favicon.ico", timeout=3) as resp:
@@ -935,7 +906,6 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     "/api/pipeline/overrides",
                     "/api/pipeline/stop",
                     "/api/stage/action",
-                    "/api/agent-chat/reset",
                     "/api/pm-chat/reset",
                     "/api/project/clone",
                 ):
@@ -1054,9 +1024,9 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
 
-    def test_agent_chat_pm_chat_stage_stop_and_api_validation(self) -> None:
+    def test_pm_chat_stage_stop_and_api_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "hub-http-demo"
+            repo = Path(td) / "pm-http-demo"
             orch = repo / "Saved" / "Logs" / "orchestrator"
             (repo / "tools" / "orchestrator").mkdir(parents=True)
             (repo / "agents").mkdir(parents=True)
@@ -1083,29 +1053,32 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 base = f"http://127.0.0.1:{port}"
                 hdrs = {"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN}
 
-                # GET /api/projects, /api/usage, /api/automation, /api/agent-chat/profiles, /api/agent-chat
+                # GET /api/projects, /api/usage, /api/pm-chat
                 projs = json.loads(urllib.request.urlopen(f"{base}/api/projects", timeout=3).read().decode("utf-8"))
-                self.assertTrue(any(p["id"] == "hub-http-demo" for p in projs["projects"]))
+                self.assertTrue(any(p["id"] == "pm-http-demo" for p in projs["projects"]))
 
-                usage = json.loads(urllib.request.urlopen(f"{base}/api/usage?project=hub-http-demo", timeout=3).read().decode("utf-8"))
+                usage = json.loads(urllib.request.urlopen(f"{base}/api/usage?project=pm-http-demo", timeout=3).read().decode("utf-8"))
                 self.assertIn("system", usage)
 
-                profs = json.loads(
-                    urllib.request.urlopen(f"{base}/api/agent-chat/profiles?project=hub-http-demo", timeout=3).read().decode("utf-8")
-                )
-                prof_ids = [p["id"] for p in profs["profiles"]]
-                for excluded in ("default", "orchestrator", "code-reviewer", "art-reviewer", "ask"):
-                    self.assertNotIn(excluded, prof_ids)
-
                 chat_st = json.loads(
-                    urllib.request.urlopen(f"{base}/api/agent-chat?project=hub-http-demo&agent=product-manager", timeout=3).read().decode("utf-8")
+                    urllib.request.urlopen(f"{base}/api/pm-chat?project=pm-http-demo", timeout=3).read().decode("utf-8")
                 )
                 self.assertTrue(chat_st["available"])
 
-                # Empty message to /api/agent-chat/send returns 400
+                # Removed Agent Hub endpoints must return 404
+                for removed_ep in (
+                    "/api/agent-chat/profiles?project=pm-http-demo",
+                    "/api/agent-chat?project=pm-http-demo&agent=product-manager",
+                    "/api/agent-chat/commands?project=pm-http-demo&agent=product-manager",
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_gone:
+                        urllib.request.urlopen(f"{base}{removed_ep}", timeout=3)
+                    self.assertEqual(ctx_gone.exception.code, 404)
+
+                # Empty message to /api/pm-chat/send returns 400
                 req_empty = urllib.request.Request(
-                    f"{base}/api/agent-chat/send",
-                    data=json.dumps({"project": "hub-http-demo", "agent": "product-manager", "message": "   "}).encode("utf-8"),
+                    f"{base}/api/pm-chat/send",
+                    data=json.dumps({"project": "pm-http-demo", "message": "   "}).encode("utf-8"),
                     headers=hdrs,
                     method="POST",
                 )
@@ -1113,12 +1086,10 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     urllib.request.urlopen(req_empty, timeout=3)
                 self.assertEqual(ctx_empty.exception.code, 400)
 
-                # Reset & stop on agent-chat and pm-chat return 200
+                # Reset & stop on pm-chat return 200
                 for ep, body in [
-                    ("/api/agent-chat/reset", {"project": "hub-http-demo", "agent": "product-manager"}),
-                    ("/api/agent-chat/stop", {"project": "hub-http-demo", "agent": "product-manager"}),
-                    ("/api/pm-chat/reset", {"project": "hub-http-demo"}),
-                    ("/api/pm-chat/stop", {"project": "hub-http-demo"}),
+                    ("/api/pm-chat/reset", {"project": "pm-http-demo"}),
+                    ("/api/pm-chat/stop", {"project": "pm-http-demo"}),
                 ]:
                     req = urllib.request.Request(f"{base}{ep}", data=json.dumps(body).encode("utf-8"), headers=hdrs, method="POST")
                     with urllib.request.urlopen(req, timeout=3) as resp:
@@ -1129,7 +1100,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     f"{base}/api/stage/action",
                     data=json.dumps(
                         {
-                            "project": "hub-http-demo",
+                            "project": "pm-http-demo",
                             "version": "v0.6.0",
                             "stage_id": "ARCHITECT-COLD-REVIEW",
                             "action": "stop",
@@ -1147,9 +1118,9 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
 
                 # Invalid stage_id / action / version return 400
                 for bad_payload in [
-                    {"project": "hub-http-demo", "version": "v0.6.0", "stage_id": "../bad", "action": "start"},
-                    {"project": "hub-http-demo", "version": "v0.6.0", "stage_id": "SOFTWARE-ARCHITECT", "action": "nuke"},
-                    {"project": "hub-http-demo", "version": "badver", "stage_id": "SOFTWARE-ARCHITECT", "action": "start"},
+                    {"project": "pm-http-demo", "version": "v0.6.0", "stage_id": "../bad", "action": "start"},
+                    {"project": "pm-http-demo", "version": "v0.6.0", "stage_id": "SOFTWARE-ARCHITECT", "action": "nuke"},
+                    {"project": "pm-http-demo", "version": "badver", "stage_id": "SOFTWARE-ARCHITECT", "action": "start"},
                 ]:
                     req_bad = urllib.request.Request(
                         f"{base}/api/stage/action",
@@ -1218,235 +1189,6 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(cr["passes"], 1)
             self.assertEqual(cr["findings"], 0)
             self.assertIn("Spec verified clean", cr["summary"])
-
-    def test_agent_hub_slash_command_discovery_builtins_and_raw_passthrough(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "slash-demo"
-            orch = repo / "Saved" / "Logs" / "orchestrator"
-            (repo / ".pi" / "prompts").mkdir(parents=True)
-            (repo / ".pi" / "skills" / "my-skill").mkdir(parents=True)
-            (repo / ".pi" / "profiles").mkdir(parents=True)
-            orch.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-
-            (repo / ".pi" / "prompts" / "my-deploy.md").write_text(
-                "---\ndescription: Deploy staging build\n---\nDeploy now.\n", encoding="utf-8"
-            )
-            (repo / ".pi" / "skills" / "my-skill" / "SKILL.md").write_text(
-                "---\ndescription: Custom repo skill\n---\nInstructions.\n", encoding="utf-8"
-            )
-            (repo / ".pi" / "profiles" / "product-manager.json").write_text(
-                json.dumps({"label": "Product Manager", "instructions": "Follow PM rules."}),
-                encoding="utf-8",
-            )
-
-            prev_cfg = server.WorkflowHandler.config
-            server.WorkflowHandler.config = server.MonitorConfig([repo], [])
-            httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
-            port = httpd.server_address[1]
-            t = threading.Thread(target=httpd.serve_forever, daemon=True)
-            t.start()
-            try:
-                base = f"http://127.0.0.1:{port}"
-                hdrs = {"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN}
-
-                # 1. Discovery merges RPC extension commands, local prompts/skills, and built-ins
-                fake_rpc = [{"name": "antigravity.doctor", "description": "Antigravity diagnostics", "source": "extension"}]
-                with mock.patch.object(server, "_query_pi_rpc_commands", return_value=fake_rpc):
-                    cmd_res = json.loads(
-                        urllib.request.urlopen(
-                            f"{base}/api/agent-chat/commands?project=slash-demo&agent=product-manager&refresh=1", timeout=3
-                        ).read().decode("utf-8")
-                    )
-                names = {c["name"]: c["source"] for c in cmd_res["commands"]}
-                self.assertEqual(names["antigravity.doctor"], "extension")
-                self.assertEqual(names["my-deploy"], "prompt")
-                self.assertEqual(names["skill:my-skill"], "skill")
-                for b in ("help", "new", "clear", "compact", "model", "thinking"):
-                    self.assertEqual(names[b], "builtin")
-
-                def post_send(msg: str) -> dict:
-                    req = urllib.request.Request(
-                        f"{base}/api/agent-chat/send",
-                        data=json.dumps({"project": "slash-demo", "agent": "product-manager", "message": msg}).encode("utf-8"),
-                        headers=hdrs,
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=3) as resp:
-                        self.assertEqual(resp.status, 200)
-                        return json.loads(resp.read().decode("utf-8"))
-
-                # 2. Built-in /help, /model, /thinking, /new commands work instantaneously
-                with mock.patch.object(server, "_query_pi_rpc_commands", return_value=fake_rpc):
-                    help_st = post_send("/help")
-                self.assertIn("/antigravity.doctor", help_st["messages"][-1]["text"])
-
-                mod_st = post_send("/model openai-codex/gpt-6.3-astra:low")
-                self.assertEqual(mod_st["defaults"], {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "low"})
-
-                th_st = post_send("/thinking high")
-                self.assertEqual(th_st["defaults"]["thinking"], "high")
-
-                new_st = post_send("/new")
-                self.assertEqual(len(new_st["messages"]), 1)
-                self.assertIn("fresh session", new_st["messages"][0]["text"])
-
-                # 3. Real pi.dev slash command on turn 1 passes profile instructions via --append-system-prompt
-                #    and leaves `/antigravity.doctor` verbatim as the final prompt argument!
-                captured_cmds: list[list[str]] = []
-
-                class _DummyProc:
-                    pid = 98765
-                    def wait(self) -> int:
-                        return 0
-
-                def _fake_popen(cmd, **kwargs):
-                    captured_cmds.append(list(cmd))
-                    stdout_fh = kwargs.get("stdout")
-                    if stdout_fh and hasattr(stdout_fh, "write"):
-                        stdout_fh.write("Antigravity doctor OK\n")
-                    return _DummyProc()
-
-                with mock.patch.object(server.subprocess, "Popen", side_effect=_fake_popen):
-                    post_send("/antigravity.doctor")
-                    deadline = time.time() + 3.0
-                    pi_cmds: list[list[str]] = []
-                    while time.time() < deadline:
-                        pi_cmds = [c for c in captured_cmds if c and ("pi-profile" in c[0] or Path(c[0]).name == "pi")]
-                        if pi_cmds:
-                            break
-                        time.sleep(0.02)
-
-                self.assertEqual(len(pi_cmds), 1, f"Expected 1 pi command, got {captured_cmds}")
-                c = pi_cmds[0]
-                self.assertIn("--append-system-prompt", c)
-                self.assertIn("Follow PM rules.", c[c.index("--append-system-prompt") + 1])
-                self.assertEqual(c[-2], "--")
-                self.assertEqual(c[-1], "/antigravity.doctor")
-
-                # Verify /model slash switch is inherited by subsequent turns with empty model args
-                captured_cmds.clear()
-                st_sw, _ = server.send_agent_chat_message(
-                    "slash-demo", "product-manager", repo, orch, "/model openai-codex/gpt-6.3-astra:xhigh"
-                )
-                self.assertEqual(st_sw, 200)
-                with mock.patch("server.subprocess.Popen", side_effect=_fake_popen):
-                    st_next, _ = server.send_agent_chat_message(
-                        "slash-demo", "product-manager", repo, orch, "Follow-up message"
-                    )
-                    self.assertEqual(st_next, 200)
-                    deadline = time.time() + 3.0
-                    pi_cmds2: list[list[str]] = []
-                    while time.time() < deadline:
-                        pi_cmds2 = [x for x in captured_cmds if x and ("pi-profile" in x[0] or Path(x[0]).name == "pi")]
-                        if pi_cmds2:
-                            break
-                        time.sleep(0.02)
-                self.assertEqual(len(pi_cmds2), 1)
-                c2 = pi_cmds2[0]
-                self.assertEqual(c2[c2.index("--provider") + 1], "openai-codex")
-                self.assertEqual(c2[c2.index("--model") + 1], "gpt-6.3-astra")
-                self.assertEqual(c2[c2.index("--thinking") + 1], "xhigh")
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
-                server.WorkflowHandler.config = prev_cfg
-
-    def test_agent_hub_file_and_video_upload_range_and_prompt_attachment(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "upload-demo"
-            orch = repo / "Saved" / "Logs" / "orchestrator"
-            orch.mkdir(parents=True)
-            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-
-            prev_cfg = server.WorkflowHandler.config
-            server.WorkflowHandler.config = server.MonitorConfig([repo], [], None)
-            httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
-            port = httpd.server_address[1]
-            threading.Thread(target=httpd.serve_forever, daemon=True).start()
-            base = f"http://127.0.0.1:{port}"
-            try:
-                # 1) Upload a video file
-                video_bytes = b"\x00\x00\x00\x18ftypmp42DEMO_VIDEO_PAYLOAD"
-                req_up = urllib.request.Request(
-                    f"{base}/api/agent-chat/upload?project=upload-demo&agent=product-manager&filename=walkthrough.mp4",
-                    data=video_bytes,
-                    headers={
-                        "Content-Type": "application/octet-stream",
-                        "X-CSRF-Token": server.CSRF_TOKEN,
-                        "X-File-Type": "video/mp4",
-                        "Origin": base,
-                    },
-                    method="POST",
-                )
-                up_resp = json.loads(urllib.request.urlopen(req_up, timeout=5).read().decode("utf-8"))
-                self.assertEqual(up_resp["kind"], "video")
-                self.assertEqual(up_resp["name"], "walkthrough.mp4")
-                self.assertEqual(up_resp["size"], len(video_bytes))
-                self.assertTrue(Path(up_resp["abs_path"]).is_file())
-
-                # 2) Verify Range request (206 Partial Content) for HTML5 video seeking
-                req_rng = urllib.request.Request(f"{base}{up_resp['url']}", headers={"Range": "bytes=0-7"})
-                with urllib.request.urlopen(req_rng, timeout=5) as r:
-                    self.assertEqual(r.status, 206)
-                    self.assertEqual(r.read(), video_bytes[:8])
-
-                # 3) Verify path traversal is rejected with 404
-                with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
-                    urllib.request.urlopen(
-                        f"{base}/api/agent-chat/upload?project=upload-demo&agent=product-manager&file=../../etc/passwd",
-                        timeout=5,
-                    )
-                self.assertEqual(ctx_trav.exception.code, 404)
-
-                # 4) Send attachment-only message and verify prompt includes exact file path
-                captured: list[list[str]] = []
-
-                class _FakeProc:
-                    pid = 99999
-                    def wait(self) -> int:
-                        return 0
-
-                def _fake_popen(cmd, **kwargs):
-                    captured.append(list(cmd))
-                    return _FakeProc()
-
-                with mock.patch("server.subprocess.Popen", side_effect=_fake_popen):
-                    req_send = urllib.request.Request(
-                        f"{base}/api/agent-chat/send",
-                        data=json.dumps({
-                            "project": "upload-demo",
-                            "agent": "product-manager",
-                            "message": "",
-                            "attachments": [up_resp],
-                        }).encode("utf-8"),
-                        headers={
-                            "Content-Type": "application/json",
-                            "X-CSRF-Token": server.CSRF_TOKEN,
-                            "Origin": base,
-                        },
-                        method="POST",
-                    )
-                    send_resp = json.loads(urllib.request.urlopen(req_send, timeout=5).read().decode("utf-8"))
-                    deadline = time.time() + 3.0
-                    pi_cmds: list[list[str]] = []
-                    while time.time() < deadline:
-                        pi_cmds = [c for c in captured if c and ("pi-profile" in c[0] or Path(c[0]).name == "pi")]
-                        if pi_cmds:
-                            break
-                        time.sleep(0.02)
-
-                self.assertEqual(len(pi_cmds), 1)
-                prompt_arg = pi_cmds[0][-1]
-                self.assertIn(up_resp["abs_path"], prompt_arg)
-                self.assertIn("walkthrough.mp4", prompt_arg)
-                user_msgs = [m for m in send_resp.get("messages", []) if m.get("role") == "user"]
-                self.assertTrue(user_msgs and user_msgs[-1].get("attachments"))
-                self.assertEqual(user_msgs[-1]["attachments"][0]["kind"], "video")
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
-                server.WorkflowHandler.config = prev_cfg
 
 
 if __name__ == "__main__":

@@ -35,7 +35,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 import urllib.error
-import urllib.parse
 import urllib.request
 
 APP_DIR = Path(__file__).resolve().parent
@@ -1800,120 +1799,24 @@ def extract_pm_message_media(
     }
 
 
-AGENT_PROFILE_ORDER: tuple[str, ...] = (
-    "product-manager",
-    "software-architect",
-    "designer",
-    "implementer",
-    "technical-artist",
-    "character-artist",
-    "art-auditor",
-)
-
-EXCLUDED_AGENT_HUB_PROFILES: frozenset[str] = frozenset({
-    "default",
-    "orchestrator",
-    "code-reviewer",
-    "art-reviewer",
-    "ask",
-})
+def _pm_chat_dir(orch_dir: Path) -> Path:
+    return orch_dir / "pm-chat"
 
 
-def _normalize_agent_id(raw: str | None) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", (raw or "product-manager").strip().lower()).strip("-")
-    return cleaned or "product-manager"
-
-
-def _agent_chat_key(project_id: str, agent_id: str) -> str:
-    return f"{project_id}:{agent_id}"
-
-
-def _agent_chat_dir(orch_dir: Path | None, project_id: str, agent_id: str) -> Path:
-    if orch_dir is not None:
-        if agent_id == "product-manager":
-            return orch_dir / "pm-chat"
-        return orch_dir / "agent-chats" / agent_id
-    cache_root = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "agent-workflow-monitor" / "agent-chats"
-    return cache_root / project_id / agent_id
-
-
-MAX_AGENT_UPLOAD_BYTES = 250 * 1024 * 1024  # 250 MiB (supports videos, archives, documents)
-
-
-def _agent_uploads_dir(orch_dir: Path | None, project_id: str, agent_id: str) -> Path:
-    return _agent_chat_dir(orch_dir, project_id, agent_id) / "uploads"
-
-
-def _sanitize_upload_filename(raw_name: str) -> str:
-    base = Path(str(raw_name or "").replace("\\", "/")).name.strip()
-    if not base or base in (".", ".."):
-        return "upload.bin"
-    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(base).stem).strip("._-") or "upload"
-    suffix = re.sub(r"[^A-Za-z0-9.]+", "", Path(base).suffix)[:16]
-    return f"{stem[:96]}{suffix}"
-
-
-def _classify_upload_kind(filename: str, mime: str) -> str:
-    m = (mime or "").lower()
-    ext = Path(filename).suffix.lower()
-    if m.startswith("image/") or ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"):
-        return "image"
-    if m.startswith("video/") or ext in (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"):
-        return "video"
-    if m.startswith("audio/") or ext in (".mp3", ".wav", ".ogg", ".m4a", ".flac"):
-        return "audio"
-    return "file"
-
-
-def _resolve_agent_upload(
-    orch_dir: Path | None,
-    project_id: str,
-    agent_id: str,
-    stored_name: str,
-) -> Path | None:
-    if not stored_name or "/" in stored_name or "\\" in stored_name or stored_name in (".", ".."):
-        return None
-    up_dir = _agent_uploads_dir(orch_dir, project_id, agent_id).resolve()
-    target = (up_dir / stored_name).resolve()
-    if not str(target).startswith(str(up_dir) + os.sep) or not target.is_file():
-        return None
-    return target
-
-
-def _load_pi_user_defaults() -> dict[str, str]:
-    defaults = {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "medium"}
-    settings_p = Path.home() / ".pi" / "agent" / "settings.json"
-    if settings_p.is_file():
-        data = safe_read_json(settings_p)
-        if isinstance(data, dict):
-            if data.get("defaultProvider"):
-                defaults["provider"] = str(data["defaultProvider"])
-            if data.get("defaultModel"):
-                defaults["model"] = str(data["defaultModel"])
-            if data.get("defaultThinkingLevel"):
-                defaults["thinking"] = str(data["defaultThinkingLevel"])
-    return defaults
-
-
-def _find_profile_json(project_dir: Path | None, agent_id: str) -> Path | None:
-    if agent_id == "default":
-        return None
+def _find_pm_profile_json(project_dir: Path | None) -> Path | None:
     if project_dir and project_dir.is_dir():
-        proj_p = project_dir / ".pi" / "profiles" / f"{agent_id}.json"
+        proj_p = project_dir / ".pi" / "profiles" / "product-manager.json"
         if proj_p.is_file():
             return proj_p
-    global_p = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / f"{agent_id}.json"
+    global_p = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / "product-manager.json"
     if global_p.is_file():
         return global_p
     return None
 
 
-def _agent_chat_defaults(project_dir: Path | None, agent_id: str) -> dict[str, str]:
-    user_def = _load_pi_user_defaults()
-    if agent_id == "default":
-        return user_def
-    defaults = dict(FALLBACK_ROLE_DEFAULTS.get(agent_id) or user_def)
-    pf = _find_profile_json(project_dir, agent_id)
+def _pm_chat_defaults(project_dir: Path | None) -> dict[str, str]:
+    defaults = dict(FALLBACK_ROLE_DEFAULTS.get("product-manager") or {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"})
+    pf = _find_pm_profile_json(project_dir)
     if pf:
         data = safe_read_json(pf)
         if isinstance(data, dict):
@@ -1926,29 +1829,28 @@ def _agent_chat_defaults(project_dir: Path | None, agent_id: str) -> dict[str, s
     return defaults
 
 
-def _load_agent_profile_instructions(project_dir: Path | None, agent_id: str) -> str:
-    if agent_id == "default":
-        return ""
-    pf = _find_profile_json(project_dir, agent_id)
+def _load_pm_profile_instructions(project_dir: Path) -> str:
+    pf = _find_pm_profile_json(project_dir)
     if pf:
         data = safe_read_json(pf)
         if isinstance(data, dict) and data.get("instructions"):
             return str(data["instructions"]).strip()
-    if project_dir and (project_dir / "agents" / f"{agent_id}.md").is_file():
-        return f"You are operating as `{agent_id}`. Read `agents/{agent_id}.md` in full and follow it strictly."
+    md = project_dir / "agents" / "product-manager.md"
+    if md.is_file():
+        return "You are operating as the Product Manager. Read `agents/product-manager.md` in full and follow it strictly."
     return ""
 
 
-def _read_agent_history(orch_dir: Path | None, project_id: str, agent_id: str) -> dict[str, Any]:
-    hist_p = _agent_chat_dir(orch_dir, project_id, agent_id) / "history.json"
+def _read_pm_history(orch_dir: Path) -> dict[str, Any]:
+    hist_p = _pm_chat_dir(orch_dir) / "history.json"
     data = safe_read_json(hist_p)
     if isinstance(data, dict) and isinstance(data.get("messages"), list):
         return data
     return {"session_file": "", "messages": []}
 
 
-def _write_agent_history(orch_dir: Path | None, project_id: str, agent_id: str, data: dict[str, Any]) -> None:
-    cdir = _agent_chat_dir(orch_dir, project_id, agent_id)
+def _write_pm_history(orch_dir: Path, data: dict[str, Any]) -> None:
+    cdir = _pm_chat_dir(orch_dir)
     cdir.mkdir(parents=True, exist_ok=True)
     hist_p = cdir / "history.json"
     tmp = hist_p.with_suffix(".json.tmp." + str(os.getpid()))
@@ -1956,95 +1858,25 @@ def _write_agent_history(orch_dir: Path | None, project_id: str, agent_id: str, 
     os.replace(tmp, hist_p)
 
 
-def list_agent_chat_profiles(
-    project_id: str,
-    project_dir: Path | None,
-    orch_dir: Path | None,
-) -> list[dict[str, Any]]:
-    """Discover project and global pi-profile-switch profiles for the Agent Hub (excluding filtered roles)."""
-    user_def = _load_pi_user_defaults()
-    profiles_map: dict[str, dict[str, Any]] = {}
-
-    global_dir = Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles"
-    search_dirs: list[tuple[str, Path]] = [("global", global_dir)]
-    if project_dir and project_dir.is_dir():
-        search_dirs.append(("project", project_dir / ".pi" / "profiles"))
-
-    for src_label, pdir in search_dirs:
-        if not pdir.is_dir():
-            continue
-        for jf in sorted(pdir.glob("*.json")):
-            aid = _normalize_agent_id(jf.stem)
-            if aid in EXCLUDED_AGENT_HUB_PROFILES:
-                continue
-            data = safe_read_json(jf)
-            if not isinstance(data, dict):
-                continue
-            defs = dict(FALLBACK_ROLE_DEFAULTS.get(aid) or user_def)
-            if data.get("defaultProvider"):
-                defs["provider"] = str(data["defaultProvider"])
-            if data.get("defaultModel"):
-                defs["model"] = str(data["defaultModel"])
-            if data.get("defaultThinkingLevel"):
-                defs["thinking"] = str(data["defaultThinkingLevel"])
-            profiles_map[aid] = {
-                "id": aid,
-                "label": str(data.get("label") or aid.replace("-", " ").title()),
-                "description": str(data.get("description") or "").strip(),
-                "source": src_label,
-                "defaults": defs,
-            }
-
-    order_idx = {k: i for i, k in enumerate(AGENT_PROFILE_ORDER)}
-    ordered = sorted(profiles_map.values(), key=lambda x: (order_idx.get(x["id"], 999), x["label"].lower()))
-
-    with _PM_CHAT_LOCK:
-        for item in ordered:
-            key = _agent_chat_key(project_id, item["id"])
-            act = _PM_CHAT_ACTIVE.get(key)
-            item["busy"] = bool(act and act.get("busy"))
-            hist = _read_agent_history(orch_dir, project_id, item["id"])
-            item["message_count"] = len(hist.get("messages") or [])
-
-    return ordered
-
-
-def get_agent_chat_state(
-    project_id: str,
-    agent_id: str,
-    project_dir: Path | None,
-    orch_dir: Path | None,
-) -> dict[str, Any]:
-    aid = _normalize_agent_id(agent_id)
-    has_local = bool(project_dir is not None and project_dir.is_dir())
-    if not has_local and aid != "default":
+def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path | None) -> dict[str, Any]:
+    if project_dir is None or orch_dir is None or not project_dir.is_dir():
         return {
             "available": False,
-            "agent_id": aid,
-            "reason": "Clone this repository locally to chat with repo-scoped profiles.",
+            "reason": "Clone this repository locally to chat with its Product Manager.",
             "busy": False,
-            "defaults": _agent_chat_defaults(None, aid),
+            "defaults": _pm_chat_defaults(None),
             "messages": [],
             "live_output": "",
             "elapsed_sec": 0,
             "error": "",
         }
 
-    eff_orch = orch_dir if has_local else None
-    pf = _find_profile_json(project_dir if has_local else None, aid)
-    pf_data = safe_read_json(pf) if pf else None
-    label = "Default Assistant" if aid == "default" else str((pf_data or {}).get("label") or aid.replace("-", " ").title())
-    desc = (
-        "General-purpose pi.dev agent with your default configuration."
-        if aid == "default"
-        else str((pf_data or {}).get("description") or "").strip()
-    )
-    defaults = _agent_chat_defaults(project_dir if has_local else None, aid)
-    hist = _read_agent_history(eff_orch, project_id, aid)
-    chat_key = _agent_chat_key(project_id, aid)
+    pf = _find_pm_profile_json(project_dir)
+    defaults = _pm_chat_defaults(project_dir)
+    hist = _read_pm_history(orch_dir)
 
     with _PM_CHAT_LOCK:
-        active = _PM_CHAT_ACTIVE.get(chat_key)
+        active = _PM_CHAT_ACTIVE.get(project_id)
         busy = bool(active and active.get("busy"))
         live_log_path = Path(active["log_file"]) if (active and active.get("log_file")) else None
         started_ts = float(active.get("started_ts") or 0.0) if active else 0.0
@@ -2057,12 +1889,8 @@ def get_agent_chat_state(
 
     return {
         "available": True,
-        "agent_id": aid,
-        "label": label,
-        "description": desc,
-        "has_profile": bool(pf is not None or aid == "default"),
-        "has_pm_profile": bool(pf is not None) if aid == "product-manager" else False,
-        "cwd": str(project_dir) if has_local else str(Path.home()),
+        "has_pm_profile": bool(pf is not None),
+        "cwd": str(project_dir),
         "busy": busy,
         "defaults": active_model or defaults,
         "session_file": hist.get("session_file") or "",
@@ -2073,424 +1901,33 @@ def get_agent_chat_state(
     }
 
 
-_SLASH_CMD_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
-_SLASH_CMD_LOCK = threading.Lock()
-_SLASH_CMD_TTL_SEC = 60.0
-
-_BUILTIN_SLASH_COMMANDS: tuple[dict[str, str], ...] = (
-    {"name": "help", "description": "List available pi.dev slash commands (extensions, prompts, skills, built-ins)", "source": "builtin"},
-    {"name": "new", "description": "Start a fresh chat session with this agent", "source": "builtin"},
-    {"name": "clear", "description": "Clear chat history and start a fresh session", "source": "builtin"},
-    {"name": "compact", "description": "Compact the current pi.dev session context (usage: /compact [instructions])", "source": "builtin"},
-    {"name": "model", "description": "Switch active provider/model for this agent (usage: /model [provider/]model)", "source": "builtin"},
-    {"name": "thinking", "description": "Set thinking level (usage: /thinking off|minimal|low|medium|high|xhigh)", "source": "builtin"},
-)
-
-
-def _extract_frontmatter_desc(md_path: Path) -> str:
-    try:
-        head = md_path.read_text(encoding="utf-8", errors="replace")[:1500]
-    except OSError:
-        return ""
-    if head.startswith("---"):
-        end = head.find("\n---", 3)
-        if end != -1:
-            fm = head[3:end]
-            m = re.search(r"^description:\s*(.+)$", fm, re.MULTILINE)
-            if m:
-                return m.group(1).strip().strip('"').strip("'")
-    for line in head.splitlines():
-        s = line.strip().lstrip("#").strip()
-        if s and not s.startswith("---"):
-            return s[:160]
-    return ""
-
-
-def _scan_local_slash_commands(project_dir: Path | None) -> list[dict[str, str]]:
-    """Fast filesystem scan for pi.dev prompt templates and skills (used as fallback or merge)."""
-    found: dict[str, dict[str, str]] = {}
-    prompt_dirs: list[Path] = [Path.home() / ".pi" / "agent" / "prompts"]
-    skill_dirs: list[Path] = [
-        Path.home() / ".pi" / "agent" / "skills",
-        Path.home() / ".agents" / "skills",
-    ]
-    if project_dir and project_dir.is_dir():
-        prompt_dirs.append(project_dir / ".pi" / "prompts")
-        prompt_dirs.append(project_dir / "prompts")
-        skill_dirs.append(project_dir / ".pi" / "skills")
-        skill_dirs.append(project_dir / "skills")
-
-    for pdir in prompt_dirs:
-        if not pdir.is_dir():
-            continue
-        for fp in sorted(pdir.glob("*.md")):
-            name = fp.stem
-            if name and name not in found:
-                found[name] = {
-                    "name": name,
-                    "description": _extract_frontmatter_desc(fp) or f"Prompt template ({fp.name})",
-                    "source": "prompt",
-                }
-
-    for sdir in skill_dirs:
-        if not sdir.is_dir():
-            continue
-        for child in sorted(sdir.iterdir()):
-            skill_md = child / "SKILL.md" if child.is_dir() else (child if child.name == "SKILL.md" else None)
-            if skill_md and skill_md.is_file():
-                sname = f"skill:{child.name if child.is_dir() else child.parent.name}"
-                if sname not in found:
-                    found[sname] = {
-                        "name": sname,
-                        "description": _extract_frontmatter_desc(skill_md) or f"Skill ({sname})",
-                        "source": "skill",
-                    }
-
-    return list(found.values())
-
-
-def _query_pi_rpc_commands(project_dir: Path | None, agent_id: str) -> list[dict[str, str]]:
-    """Ask pi / pi-profile via `--mode rpc` `get_commands` for live extension, prompt, and skill commands."""
-    aid = _normalize_agent_id(agent_id)
-    has_local = bool(project_dir is not None and project_dir.is_dir())
-    work_dir = project_dir if has_local and project_dir is not None else Path.home()
-    pf = _find_profile_json(project_dir if has_local else None, aid)
-    use_pi_profile = bool(aid != "default" and shutil.which("pi-profile") and pf is not None)
-    if use_pi_profile:
-        cmd = ["pi-profile", aid, "--", "--mode", "rpc", "--no-session", "--approve"]
-    else:
-        pi_bin = shutil.which("pi")
-        if not pi_bin:
-            return []
-        cmd = [pi_bin, "--mode", "rpc", "--no-session", "--approve"]
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(work_dir),
-            input='{"id":"cmd-list","type":"get_commands"}\n',
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-
-    out: list[dict[str, str]] = []
-    for raw_line in proc.stdout.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if obj.get("type") == "response" and obj.get("command") == "get_commands" and obj.get("success"):
-            cmds = (obj.get("data") or {}).get("commands") or []
-            for item in cmds:
-                if not isinstance(item, dict) or not item.get("name"):
-                    continue
-                out.append({
-                    "name": str(item["name"]).lstrip("/"),
-                    "description": str(item.get("description") or "").strip(),
-                    "source": str(item.get("source") or "extension"),
-                })
-            break
-    return out
-
-
-def list_agent_slash_commands(
-    project_dir: Path | None,
-    agent_id: str = "default",
-    force_refresh: bool = False,
-) -> list[dict[str, str]]:
-    """Return merged built-in + live pi.dev (extension/prompt/skill) slash commands for Agent Hub."""
-    aid = _normalize_agent_id(agent_id)
-    cache_key = f"{str(project_dir.resolve()) if (project_dir and project_dir.is_dir()) else 'home'}:{aid}"
-    now = time.time()
-    if not force_refresh:
-        with _SLASH_CMD_LOCK:
-            cached = _SLASH_CMD_CACHE.get(cache_key)
-            if cached and (now - cached[0]) < _SLASH_CMD_TTL_SEC:
-                return cached[1]
-
-    merged: dict[str, dict[str, str]] = {}
-    for b in _BUILTIN_SLASH_COMMANDS:
-        merged[b["name"]] = dict(b)
-    for item in _query_pi_rpc_commands(project_dir, aid):
-        merged[item["name"]] = item
-    for item in _scan_local_slash_commands(project_dir):
-        merged.setdefault(item["name"], item)
-
-    source_rank = {"prompt": 0, "skill": 1, "extension": 2, "builtin": 3}
-    result = sorted(merged.values(), key=lambda c: (source_rank.get(c.get("source", ""), 9), c["name"].lower()))
-    with _SLASH_CMD_LOCK:
-        _SLASH_CMD_CACHE[cache_key] = (now, result)
-    return result
-
-
-def _handle_builtin_slash_command(
+def send_pm_chat_message(
     project_id: str,
-    aid: str,
-    project_dir: Path | None,
-    eff_orch: Path | None,
-    msg: str,
-    eff_provider: str,
-    eff_model: str,
-    eff_thinking: str,
-) -> tuple[int, dict[str, Any]] | None:
-    """Handle interactive pi.dev session slash commands (/new, /clear, /compact, /model, /thinking, /help)."""
-    if not msg.startswith("/"):
-        return None
-    parts = msg[1:].strip().split(None, 1)
-    if not parts:
-        return None
-    cmd_name = parts[0].lower()
-    arg_str = parts[1].strip() if len(parts) > 1 else ""
-
-    if cmd_name in ("new", "clear"):
-        _, st = reset_agent_chat(project_id, aid, project_dir, eff_orch)
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        hist = _read_agent_history(eff_orch, project_id, aid)
-        label = st.get("label", aid) if isinstance(st, dict) else aid
-        hist["messages"].append({
-            "id": f"a-{int(time.time() * 1000)}",
-            "role": "assistant",
-            "text": f"Started a fresh session for **{label}** (`/{cmd_name}`).",
-            "utc": now_utc,
-            "model": "slash-command",
-        })
-        _write_agent_history(eff_orch, project_id, aid, hist)
-        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
-
-    if cmd_name in ("help", "commands"):
-        cmds = list_agent_slash_commands(project_dir, aid)
-        lines = ["**Available `pi.dev` Slash Commands:**", ""]
-        for c in cmds:
-            desc = f" — {c['description']}" if c.get("description") else ""
-            lines.append(f"- `/{c['name']}` *({c.get('source', 'cmd')})*{desc}")
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        hist = _read_agent_history(eff_orch, project_id, aid)
-        hist["messages"].append({"id": f"u-{int(time.time() * 1000)}", "role": "user", "text": msg, "utc": now_utc})
-        hist["messages"].append({
-            "id": f"a-{int(time.time() * 1000) + 1}",
-            "role": "assistant",
-            "text": "\n".join(lines),
-            "utc": now_utc,
-            "model": "slash-command",
-        })
-        _write_agent_history(eff_orch, project_id, aid, hist)
-        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
-
-    if cmd_name == "thinking":
-        lvl = arg_str.lower()
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if lvl not in VALID_THINKING_LEVELS:
-            reply = f"Usage: `/thinking <{'|'.join(VALID_THINKING_LEVELS)}>` (current: `{eff_thinking}`)"
-        else:
-            eff_thinking = lvl
-            chat_key = _agent_chat_key(project_id, aid)
-            with _PM_CHAT_LOCK:
-                rec = _PM_CHAT_ACTIVE.setdefault(chat_key, {"busy": False})
-                rec["model_cfg"] = {"provider": eff_provider, "model": eff_model, "thinking": eff_thinking}
-            reply = f"Set thinking level to **`{eff_thinking}`** (active: `{eff_provider}/{eff_model} ({eff_thinking})`)."
-        hist = _read_agent_history(eff_orch, project_id, aid)
-        hist["messages"].append({"id": f"u-{int(time.time() * 1000)}", "role": "user", "text": msg, "utc": now_utc})
-        hist["messages"].append({
-            "id": f"a-{int(time.time() * 1000) + 1}",
-            "role": "assistant",
-            "text": reply,
-            "utc": now_utc,
-            "model": f"{eff_provider}/{eff_model} ({eff_thinking})",
-        })
-        _write_agent_history(eff_orch, project_id, aid, hist)
-        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
-
-    if cmd_name == "model":
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if not arg_str:
-            reply = f"Active model: **`{eff_provider}/{eff_model}`** (thinking: `{eff_thinking}`). Usage: `/model [provider/]model[:thinking]`"
-        else:
-            spec = arg_str
-            if ":" in spec:
-                spec_part, th_part = spec.rsplit(":", 1)
-                if th_part.strip().lower() in VALID_THINKING_LEVELS:
-                    eff_thinking = th_part.strip().lower()
-                    spec = spec_part
-            if "/" in spec:
-                p_part, m_part = spec.split("/", 1)
-                eff_provider = p_part.strip() or eff_provider
-                eff_model = m_part.strip() or eff_model
-            else:
-                eff_model = spec.strip()
-            chat_key = _agent_chat_key(project_id, aid)
-            with _PM_CHAT_LOCK:
-                rec = _PM_CHAT_ACTIVE.setdefault(chat_key, {"busy": False})
-                rec["model_cfg"] = {"provider": eff_provider, "model": eff_model, "thinking": eff_thinking}
-            reply = f"Switched model to **`{eff_provider}/{eff_model}`** (thinking: `{eff_thinking}`)."
-        hist = _read_agent_history(eff_orch, project_id, aid)
-        hist["messages"].append({"id": f"u-{int(time.time() * 1000)}", "role": "user", "text": msg, "utc": now_utc})
-        hist["messages"].append({
-            "id": f"a-{int(time.time() * 1000) + 1}",
-            "role": "assistant",
-            "text": reply,
-            "utc": now_utc,
-            "model": f"{eff_provider}/{eff_model} ({eff_thinking})",
-        })
-        _write_agent_history(eff_orch, project_id, aid, hist)
-        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
-
-    if cmd_name == "compact":
-        hist = _read_agent_history(eff_orch, project_id, aid)
-        session_file_str = str(hist.get("session_file") or "").strip()
-        now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if not session_file_str or not Path(session_file_str).is_file():
-            reply = "No active session file to compact yet. Send a message first."
-        else:
-            has_local = bool(project_dir is not None and project_dir.is_dir())
-            work_dir = project_dir if has_local and project_dir is not None else Path.home()
-            pf = _find_profile_json(project_dir if has_local else None, aid)
-            use_pi_profile = bool(aid != "default" and shutil.which("pi-profile") and pf is not None)
-            rpc_cmd = (
-                ["pi-profile", aid, "--", "--mode", "rpc", "--session", session_file_str, "--provider", eff_provider, "--model", eff_model, "--approve"]
-                if use_pi_profile
-                else [shutil.which("pi") or "pi", "--mode", "rpc", "--session", session_file_str, "--provider", eff_provider, "--model", eff_model, "--approve"]
-            )
-            payload: dict[str, Any] = {"id": "compact-1", "type": "compact"}
-            if arg_str:
-                payload["customInstructions"] = arg_str
-            try:
-                proc = subprocess.run(
-                    rpc_cmd,
-                    cwd=str(work_dir),
-                    input=json.dumps(payload) + "\n",
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=90,
-                    check=False,
-                )
-                reply = "Session compaction completed."
-                for raw_l in proc.stdout.splitlines():
-                    try:
-                        ev = json.loads(raw_l)
-                    except json.JSONDecodeError:
-                        continue
-                    if ev.get("type") == "response" and ev.get("command") == "compact":
-                        if not ev.get("success"):
-                            reply = f"Compaction failed: {ev.get('error') or 'unknown error'}"
-                        else:
-                            d_res = ev.get("data") or {}
-                            tok = d_res.get("tokensBefore")
-                            reply = f"Session compacted{f' (from {tok} tokens)' if tok else ''}."
-                        break
-            except Exception as exc:
-                reply = f"Compaction error: {exc}"
-        hist["messages"].append({"id": f"u-{int(time.time() * 1000)}", "role": "user", "text": msg, "utc": now_utc})
-        hist["messages"].append({
-            "id": f"a-{int(time.time() * 1000) + 1}",
-            "role": "assistant",
-            "text": reply,
-            "utc": now_utc,
-            "model": f"{eff_provider}/{eff_model} ({eff_thinking})",
-        })
-        _write_agent_history(eff_orch, project_id, aid, hist)
-        return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir, eff_orch)
-
-    return None
-
-
-def send_agent_chat_message(
-    project_id: str,
-    agent_id: str,
-    project_dir: Path | None,
-    orch_dir: Path | None,
+    project_dir: Path,
+    orch_dir: Path,
     user_message: str,
     provider: str = "",
     model: str = "",
     thinking: str = "",
-    attachments: list[dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    aid = _normalize_agent_id(agent_id)
     msg = user_message.strip()
-    has_local = bool(project_dir is not None and project_dir.is_dir())
-    eff_orch = orch_dir if has_local else None
+    if not msg:
+        return HTTPStatus.BAD_REQUEST, {"error": "Message is required."}
 
-    # Validate any attached uploaded files against this agent's uploads directory
-    verified_attachments: list[dict[str, Any]] = []
-    if isinstance(attachments, list):
-        for raw_att in attachments[:20]:
-            if not isinstance(raw_att, dict):
-                continue
-            stored = str(raw_att.get("stored_name") or "").strip()
-            resolved = _resolve_agent_upload(eff_orch, project_id, aid, stored)
-            if resolved is None:
-                continue
-            orig_name = str(raw_att.get("name") or stored).strip() or stored
-            mime = str(raw_att.get("mime") or "").strip() or (mimetypes.guess_type(orig_name)[0] or "application/octet-stream")
-            kind = _classify_upload_kind(orig_name, mime)
-            try:
-                fsize = resolved.stat().st_size
-            except OSError:
-                fsize = 0
-            rel_p = ""
-            if has_local and project_dir is not None:
-                try:
-                    rel_p = resolved.relative_to(project_dir.resolve()).as_posix()
-                except ValueError:
-                    rel_p = ""
-            verified_attachments.append({
-                "stored_name": stored,
-                "name": orig_name,
-                "abs_path": str(resolved),
-                "rel_path": rel_p,
-                "size": fsize,
-                "mime": mime,
-                "kind": kind,
-                "url": f"/api/agent-chat/upload?project={urllib.parse.quote(project_id, safe='')}&agent={urllib.parse.quote(aid, safe='')}&file={urllib.parse.quote(stored, safe='')}",
-            })
-
-    if not msg and not verified_attachments:
-        return HTTPStatus.BAD_REQUEST, {"error": "Message or attachment is required."}
-
-    if not has_local and aid != "default":
-        return HTTPStatus.BAD_REQUEST, {"error": "Clone this project locally before chatting with repo-scoped profiles."}
-
-    work_dir = project_dir if has_local and project_dir is not None else Path.home()
-    defaults = _agent_chat_defaults(project_dir if has_local else None, aid)
-    chat_key = _agent_chat_key(project_id, aid)
+    defaults = _pm_chat_defaults(project_dir)
     with _PM_CHAT_LOCK:
-        cur = _PM_CHAT_ACTIVE.get(chat_key)
+        cur = _PM_CHAT_ACTIVE.get(project_id)
         if cur and cur.get("busy"):
-            return HTTPStatus.CONFLICT, {"error": f"Agent '{aid}' is already responding to a message."}
+            return HTTPStatus.CONFLICT, {"error": "Product Manager is already responding to a message."}
         active_cfg = cur.get("model_cfg") if isinstance(cur, dict) and isinstance(cur.get("model_cfg"), dict) else None
-    eff_provider = provider.strip() or (str(active_cfg.get("provider") or "").strip() if active_cfg else "") or defaults["provider"]
-    eff_model = model.strip() or (str(active_cfg.get("model") or "").strip() if active_cfg else "") or defaults["model"]
-    eff_thinking = thinking.strip().lower() or (str(active_cfg.get("thinking") or "").strip().lower() if active_cfg else "") or defaults["thinking"]
 
-    builtin_resp = _handle_builtin_slash_command(
-        project_id,
-        aid,
-        project_dir if has_local else None,
-        eff_orch,
-        msg,
-        eff_provider,
-        eff_model,
-        eff_thinking,
-    )
-    if builtin_resp is not None:
-        return builtin_resp
+        eff_provider = provider.strip() or (str(active_cfg.get("provider") or "").strip() if active_cfg else "") or defaults["provider"]
+        eff_model = model.strip() or (str(active_cfg.get("model") or "").strip() if active_cfg else "") or defaults["model"]
+        eff_thinking = thinking.strip().lower() or (str(active_cfg.get("thinking") or "").strip().lower() if active_cfg else "") or defaults["thinking"]
 
-    with _PM_CHAT_LOCK:
-        cur = _PM_CHAT_ACTIVE.get(chat_key)
-        if cur and cur.get("busy"):
-            return HTTPStatus.CONFLICT, {"error": f"Agent '{aid}' is already responding to a message."}
-
-        cdir = _agent_chat_dir(eff_orch, project_id, aid)
+        cdir = _pm_chat_dir(orch_dir)
         cdir.mkdir(parents=True, exist_ok=True)
-        hist = _read_agent_history(eff_orch, project_id, aid)
+        hist = _read_pm_history(orch_dir)
         session_file_str = str(hist.get("session_file") or "").strip()
         is_first_turn = not session_file_str or not Path(session_file_str).is_file()
         if is_first_turn:
@@ -2501,16 +1938,13 @@ def send_agent_chat_message(
             session_file = Path(session_file_str)
 
         now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        user_entry: dict[str, Any] = {
+        hist["messages"].append({
             "id": f"u-{int(time.time() * 1000)}",
             "role": "user",
             "text": msg,
             "utc": now_utc,
-        }
-        if verified_attachments:
-            user_entry["attachments"] = verified_attachments
-        hist["messages"].append(user_entry)
-        _write_agent_history(eff_orch, project_id, aid, hist)
+        })
+        _write_pm_history(orch_dir, hist)
 
         turn_log = cdir / "current-turn.log"
         turn_log.write_text("", encoding="utf-8")
@@ -2524,54 +1958,39 @@ def send_agent_chat_message(
             "error": "",
             "model_cfg": {"provider": eff_provider, "model": eff_model, "thinking": eff_thinking},
         }
-        _PM_CHAT_ACTIVE[chat_key] = active_rec
+        _PM_CHAT_ACTIVE[project_id] = active_rec
 
-    # Keep prompt_to_send untouched (starting with `/` for pi.dev slash commands, prompt templates,
-    # skills, and extension commands) by passing first-turn profile instructions via --append-system-prompt.
-    prompt_to_send = msg
-    if verified_attachments:
-        att_lines = [
-            "The user attached the following uploaded files from their computer. Inspect/use them directly via their file paths:"
-        ]
-        for att in verified_attachments:
-            rel_note = f" (repo-relative: `{att['rel_path']}`)" if att.get("rel_path") else ""
-            att_lines.append(
-                f"- `{att['abs_path']}`{rel_note} — original name: `{att['name']}`, type: `{att['mime']}`, size: {att['size']} bytes"
-            )
-        att_block = "\n".join(att_lines)
-        prompt_to_send = f"{msg}\n\n{att_block}" if msg else att_block
     append_sys_prompt = ""
-    if is_first_turn and aid != "default":
-        instr = _load_agent_profile_instructions(project_dir if has_local else None, aid)
+    if is_first_turn:
+        instr = _load_pm_profile_instructions(project_dir)
         parts: list[str] = []
         if instr:
-            parts.append(f"## Role Profile Instructions ({aid})\n\n{instr}")
+            parts.append(f"## Role Profile Instructions (product-manager)\n\n{instr}")
         parts.append("Note: You are chatting interactively with the project owner inside Agent Workflow Monitor.")
-        if aid == "product-manager" and has_local and project_dir is not None:
-            local_ll = project_dir / "tools" / "art" / "run_look_lock.py"
-            monitor_ll = Path(__file__).resolve().parent / "tools" / "art" / "run_look_lock.py"
-            ll_script = local_ll if local_ll.is_file() else monitor_ll
-            ll_cmd = (
-                f"python3 tools/art/run_look_lock.py --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
-                if ll_script == local_ll
-                else f"python3 {ll_script} --repo-root {project_dir} --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
-            )
-            parts.append(
-                "## Agent Hub Look-Lock & Spec PR Workflow\n"
-                "- When visual/art look-lock options are needed during consultation, spawn the headless Designer Look-Lock workflow directly via bash:\n"
-                f"  `{ll_cmd}`\n"
-                "- This spawns `pi-profile designer` to generate A/B/C mockups under `docs/references/vX.Y.Z/`, writes `Saved/Logs/look-lock/vX.Y.Z/manifest.json`, and builds `vX.Y.Z-look-lock.pdf`.\n"
-                "- In your reply, ALWAYS include the exact relative mockup paths (`docs/references/vX.Y.Z/ART-XXX-*.png`) alongside the A/B/C option summaries so Agent Hub renders every look-lock image inline in this same chat.\n"
-                "- Once the owner picks their look-lock options and explicitly approves the product spec, lock the chosen directions in `docs/specs/vX.Y.Z.md`, branch `vX.Y.Z-spec`, commit & push `docs/specs/vX.Y.Z.md`, `docs/decisions.md`, and locked `docs/references/vX.Y.Z/` mockups, and open the GitHub PR `vX.Y.Z: Specify <summary>`."
-            )
+        local_ll = project_dir / "tools" / "art" / "run_look_lock.py"
+        monitor_ll = Path(__file__).resolve().parent / "tools" / "art" / "run_look_lock.py"
+        ll_script = local_ll if local_ll.is_file() else monitor_ll
+        ll_cmd = (
+            "python3 tools/art/run_look_lock.py --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
+            if ll_script == local_ll
+            else f"python3 {ll_script} --repo-root {project_dir} --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
+        )
+        parts.append(
+            "## Product Manager Look-Lock & Spec PR Workflow\n"
+            "- When visual/art look-lock options are needed during consultation, spawn the headless Designer Look-Lock workflow directly via bash:\n"
+            f"  `{ll_cmd}`\n"
+            "- This spawns `pi-profile designer` to generate A/B/C mockups under `docs/references/vX.Y.Z/`, writes `Saved/Logs/look-lock/vX.Y.Z/manifest.json`, and builds `vX.Y.Z-look-lock.pdf`.\n"
+            "- In your reply, ALWAYS include the exact relative mockup paths (`docs/references/vX.Y.Z/ART-XXX-*.png`) alongside the A/B/C option summaries so Product Manager Chat renders every look-lock image inline in this same chat.\n"
+            "- Once the owner picks their look-lock options and explicitly approves the product spec, lock the chosen directions in `docs/specs/vX.Y.Z.md`, branch `vX.Y.Z-spec`, commit & push `docs/specs/vX.Y.Z.md`, `docs/decisions.md`, and locked `docs/references/vX.Y.Z/` mockups, and open the GitHub PR `vX.Y.Z: Specify <summary>`."
+        )
         append_sys_prompt = "\n\n".join(parts)
 
-    pf = _find_profile_json(project_dir if has_local else None, aid)
-    use_pi_profile = bool(aid != "default" and shutil.which("pi-profile") and pf is not None)
+    pf = _find_pm_profile_json(project_dir)
+    use_pi_profile = bool(shutil.which("pi-profile") and pf is not None)
     if use_pi_profile:
         cmd = [
             "pi-profile",
-            aid,
+            "product-manager",
             "--",
             "-p",
             "--session",
@@ -2601,14 +2020,14 @@ def send_agent_chat_message(
         ]
     if append_sys_prompt:
         cmd.extend(["--append-system-prompt", append_sys_prompt])
-    cmd.extend(["--", prompt_to_send])
+    cmd.extend(["--", msg])
 
     def _worker() -> None:
         env = os.environ.copy()
         if eff_provider == "antigravity":
             env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
             env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
-            env["ANTIGRAVITY_ACP_MODE"] = "plan" if aid in ("ask", "art-reviewer", "art-auditor") else "auto"
+            env["ANTIGRAVITY_ACP_MODE"] = "auto"
 
         rc = -1
         err_note = ""
@@ -2616,7 +2035,7 @@ def send_agent_chat_message(
             with turn_log.open("w", encoding="utf-8", buffering=1) as fh:
                 proc = subprocess.Popen(
                     cmd,
-                    cwd=str(work_dir),
+                    cwd=str(project_dir),
                     stdin=subprocess.DEVNULL,
                     stdout=fh,
                     stderr=subprocess.STDOUT,
@@ -2637,19 +2056,15 @@ def send_agent_chat_message(
         if turn_log.is_file():
             reply_text = turn_log.read_text(encoding="utf-8", errors="replace").strip()
         if not reply_text and err_note:
-            reply_text = f"Error invoking {aid}: {err_note}"
+            reply_text = f"Error invoking Product Manager: {err_note}"
         elif not reply_text:
-            reply_text = f"(Agent '{aid}' exited with code {rc} without text output.)"
+            reply_text = f"(Product Manager exited with code {rc} without text output.)"
 
         turn_started_ts = float(active_rec.get("started_ts") or 0.0)
-        media = (
-            extract_pm_message_media(project_dir, reply_text, turn_started_ts=turn_started_ts)
-            if has_local and project_dir is not None
-            else {"images": [], "look_lock": [], "pdf_versions": []}
-        )
+        media = extract_pm_message_media(project_dir, reply_text, turn_started_ts=turn_started_ts)
         done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with _PM_CHAT_LOCK:
-            hist_now = _read_agent_history(eff_orch, project_id, aid)
+            hist_now = _read_pm_history(orch_dir)
             hist_now["messages"].append({
                 "id": f"a-{int(time.time() * 1000)}",
                 "role": "assistant",
@@ -2661,7 +2076,7 @@ def send_agent_chat_message(
                 "look_lock": media["look_lock"],
                 "pdf_versions": media["pdf_versions"],
             })
-            _write_agent_history(eff_orch, project_id, aid, hist_now)
+            _write_pm_history(orch_dir, hist_now)
             active_rec["busy"] = False
             active_rec["pid"] = None
             active_rec["pgid"] = None
@@ -2673,16 +2088,14 @@ def send_agent_chat_message(
             _CACHE.clear()
 
     threading.Thread(target=_worker, daemon=True).start()
-    return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir if has_local else None, eff_orch)
+    return HTTPStatus.OK, get_pm_chat_state(project_id, project_dir, orch_dir)
 
 
-def stop_agent_chat_turn(project_id: str, agent_id: str) -> tuple[int, dict[str, Any]]:
+def stop_pm_chat_turn(project_id: str) -> tuple[int, dict[str, Any]]:
     import signal as _sig
 
-    aid = _normalize_agent_id(agent_id)
-    chat_key = _agent_chat_key(project_id, aid)
     with _PM_CHAT_LOCK:
-        active = _PM_CHAT_ACTIVE.get(chat_key)
+        active = _PM_CHAT_ACTIVE.get(project_id)
         if not active or not active.get("busy"):
             return HTTPStatus.OK, {"stopped": False, "reason": "Not running"}
         pgid = active.get("pgid")
@@ -2707,49 +2120,17 @@ def stop_agent_chat_turn(project_id: str, agent_id: str) -> tuple[int, dict[str,
         time.sleep(0.6)
 
     with _PM_CHAT_LOCK:
-        if chat_key in _PM_CHAT_ACTIVE:
-            _PM_CHAT_ACTIVE[chat_key]["busy"] = False
-    return HTTPStatus.OK, {"stopped": True, "agent_id": aid}
-
-
-def reset_agent_chat(
-    project_id: str,
-    agent_id: str,
-    project_dir: Path | None,
-    orch_dir: Path | None,
-) -> tuple[int, dict[str, Any]]:
-    aid = _normalize_agent_id(agent_id)
-    has_local = bool(project_dir is not None and project_dir.is_dir())
-    eff_orch = orch_dir if has_local else None
-    stop_agent_chat_turn(project_id, aid)
-    with _PM_CHAT_LOCK:
-        _PM_CHAT_ACTIVE.pop(_agent_chat_key(project_id, aid), None)
-        _write_agent_history(eff_orch, project_id, aid, {"session_file": "", "messages": []})
-    return HTTPStatus.OK, get_agent_chat_state(project_id, aid, project_dir if has_local else None, eff_orch)
-
-
-def get_pm_chat_state(project_id: str, project_dir: Path | None, orch_dir: Path | None) -> dict[str, Any]:
-    return get_agent_chat_state(project_id, "product-manager", project_dir, orch_dir)
-
-
-def send_pm_chat_message(
-    project_id: str,
-    project_dir: Path,
-    orch_dir: Path,
-    user_message: str,
-    provider: str = "",
-    model: str = "",
-    thinking: str = "",
-) -> tuple[int, dict[str, Any]]:
-    return send_agent_chat_message(project_id, "product-manager", project_dir, orch_dir, user_message, provider, model, thinking)
-
-
-def stop_pm_chat_turn(project_id: str) -> tuple[int, dict[str, Any]]:
-    return stop_agent_chat_turn(project_id, "product-manager")
+        if project_id in _PM_CHAT_ACTIVE:
+            _PM_CHAT_ACTIVE[project_id]["busy"] = False
+    return HTTPStatus.OK, {"stopped": True}
 
 
 def reset_pm_chat(project_id: str, project_dir: Path, orch_dir: Path) -> tuple[int, dict[str, Any]]:
-    return reset_agent_chat(project_id, "product-manager", project_dir, orch_dir)
+    stop_pm_chat_turn(project_id)
+    with _PM_CHAT_LOCK:
+        _PM_CHAT_ACTIVE.pop(project_id, None)
+        _write_pm_history(orch_dir, {"session_file": "", "messages": []})
+    return HTTPStatus.OK, get_pm_chat_state(project_id, project_dir, orch_dir)
 
 
 def get_automation_snapshot() -> dict[str, Any]:
@@ -5317,86 +4698,6 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(get_pm_chat_state(proj["id"], p_dir, o_dir))
             return
 
-        if path == "/api/agent-chat/profiles":
-            proj, _ = self.config.resolve_project(project_id)
-            p_dir = Path(proj["path"]) if proj.get("path") else None
-            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
-            self.send_json({"profiles": list_agent_chat_profiles(proj["id"], p_dir, o_dir)})
-            return
-
-        if path == "/api/agent-chat/commands":
-            proj, _ = self.config.resolve_project(project_id)
-            agent_id = qs.get("agent", ["product-manager"])[0]
-            refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
-            p_dir = Path(proj["path"]) if proj.get("path") else None
-            self.send_json({"commands": list_agent_slash_commands(p_dir, agent_id, force_refresh=refresh)})
-            return
-
-        if path == "/api/agent-chat":
-            proj, _ = self.config.resolve_project(project_id)
-            agent_id = qs.get("agent", ["product-manager"])[0]
-            p_dir = Path(proj["path"]) if proj.get("path") else None
-            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
-            self.send_json(get_agent_chat_state(proj["id"], agent_id, p_dir, o_dir))
-            return
-
-        if path == "/api/agent-chat/upload":
-            proj, _ = self.config.resolve_project(project_id)
-            agent_id = _normalize_agent_id(qs.get("agent", ["product-manager"])[0])
-            stored_name = qs.get("file", [""])[0]
-            p_dir = Path(proj["path"]) if proj.get("path") else None
-            o_dir = Path(proj["orch_dir"]) if (proj.get("orch_dir") and p_dir and p_dir.is_dir()) else None
-            target = _resolve_agent_upload(o_dir, proj["id"], agent_id, stored_name)
-            if target is None:
-                self.send_error(HTTPStatus.NOT_FOUND, "Uploaded file not found")
-                return
-            ctype, _ = mimetypes.guess_type(target.name)
-            ctype = ctype or "application/octet-stream"
-            file_size = target.stat().st_size
-            range_hdr = (self.headers.get("Range") or "").strip()
-            start = 0
-            end = file_size - 1
-            status = HTTPStatus.OK
-            if range_hdr.startswith("bytes=") and file_size > 0:
-                m_rng = re.match(r"^bytes=(\d*)-(\d*)$", range_hdr)
-                if m_rng:
-                    r_start, r_end = m_rng.group(1), m_rng.group(2)
-                    if r_start:
-                        start = int(r_start)
-                        end = int(r_end) if r_end else (file_size - 1)
-                    elif r_end:
-                        suffix_len = int(r_end)
-                        start = max(0, file_size - suffix_len)
-                        end = file_size - 1
-                    if start >= file_size or end < start:
-                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                        self.send_header("Content-Range", f"bytes */{file_size}")
-                        self.end_headers()
-                        return
-                    end = min(end, file_size - 1)
-                    status = HTTPStatus.PARTIAL_CONTENT
-            length = max(0, end - start + 1) if file_size > 0 else 0
-            self.send_response(status)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(length))
-            if status == HTTPStatus.PARTIAL_CONTENT:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            with target.open("rb") as fh:
-                if start > 0:
-                    fh.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = fh.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
-            return
-
         if path == "/api/project-file":
             rel = qs.get("path", [""])[0]
             proj, _ = self.config.resolve_project(project_id)
@@ -5521,72 +4822,6 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        # Binary file/video upload endpoint for Agent Hub (streams raw bytes directly to disk)
-        if path == "/api/agent-chat/upload":
-            qs = parse_qs(parsed.query)
-            project_id = qs.get("project", [None])[0]
-            proj, _ = self.config.resolve_project(project_id)
-            agent_id = _normalize_agent_id(qs.get("agent", ["product-manager"])[0])
-            raw_fname = qs.get("filename", ["upload.bin"])[0]
-            safe_name = _sanitize_upload_filename(raw_fname)
-            try:
-                length = int(self.headers.get("Content-Length") or "0")
-            except ValueError:
-                length = 0
-            if length <= 0:
-                self.send_json({"error": "Empty upload body."}, status=HTTPStatus.BAD_REQUEST)
-                return
-            if length > MAX_AGENT_UPLOAD_BYTES:
-                self.send_json(
-                    {"error": f"File exceeds maximum upload limit ({MAX_AGENT_UPLOAD_BYTES // (1024 * 1024)} MB)."},
-                    status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                )
-                return
-            p_dir = Path(proj["path"]) if proj.get("path") else None
-            has_local = bool(p_dir is not None and p_dir.is_dir())
-            o_dir = Path(proj["orch_dir"]) if (proj.get("orch_dir") and has_local) else None
-            up_dir = _agent_uploads_dir(o_dir, proj["id"], agent_id)
-            up_dir.mkdir(parents=True, exist_ok=True)
-            ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
-            stored_name = f"{ts}-{secrets.token_hex(3)}-{safe_name}"
-            dest = up_dir / stored_name
-            tmp = up_dir / f".tmp-{stored_name}-{os.getpid()}"
-            written = 0
-            try:
-                with tmp.open("wb") as fh:
-                    remaining = length
-                    while remaining > 0:
-                        chunk = self.rfile.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        written += len(chunk)
-                        remaining -= len(chunk)
-                os.replace(tmp, dest)
-            except Exception as exc:
-                tmp.unlink(missing_ok=True)
-                self.send_json({"error": f"Upload failed: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
-                return
-            mime = (self.headers.get("X-File-Type") or "").strip() or (mimetypes.guess_type(safe_name)[0] or "application/octet-stream")
-            kind = _classify_upload_kind(safe_name, mime)
-            rel_p = ""
-            if has_local and p_dir is not None:
-                try:
-                    rel_p = dest.resolve().relative_to(p_dir.resolve()).as_posix()
-                except ValueError:
-                    rel_p = ""
-            self.send_json({
-                "stored_name": stored_name,
-                "name": Path(raw_fname.replace("\\", "/")).name or safe_name,
-                "abs_path": str(dest.resolve()),
-                "rel_path": rel_p,
-                "size": written,
-                "mime": mime,
-                "kind": kind,
-                "url": f"/api/agent-chat/upload?project={urllib.parse.quote(proj['id'], safe='')}&agent={urllib.parse.quote(agent_id, safe='')}&file={urllib.parse.quote(stored_name, safe='')}",
-            })
-            return
-
         body = self._read_json_body()
         if body is None:
             self.send_json({"error": "Invalid JSON body"}, status=HTTPStatus.BAD_REQUEST)
@@ -5603,30 +4838,6 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/project/clone":
             status_code, resp = self.config.clone_github_project(proj)
-            self.send_json(resp, status=status_code)
-            return
-
-        # Agent Hub chat endpoints work for `default` even on remote-only projects
-        if path in ("/api/agent-chat/send", "/api/agent-chat/stop", "/api/agent-chat/reset"):
-            agent_id = str(body.get("agent") or "product-manager")
-            p_dir = Path(proj["path"]) if proj.get("path") else None
-            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
-            if path == "/api/agent-chat/send":
-                status_code, resp = send_agent_chat_message(
-                    project_id=proj["id"],
-                    agent_id=agent_id,
-                    project_dir=p_dir,
-                    orch_dir=o_dir,
-                    user_message=str(body.get("message") or ""),
-                    provider=str(body.get("provider") or ""),
-                    model=str(body.get("model") or ""),
-                    thinking=str(body.get("thinking") or ""),
-                    attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else None,
-                )
-            elif path == "/api/agent-chat/stop":
-                status_code, resp = stop_agent_chat_turn(proj["id"], agent_id)
-            else:
-                status_code, resp = reset_agent_chat(proj["id"], agent_id, p_dir, o_dir)
             self.send_json(resp, status=status_code)
             return
 

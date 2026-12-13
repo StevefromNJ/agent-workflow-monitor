@@ -29,10 +29,6 @@
             <div class="subtitle" id="project-subtitle">Connecting to orchestrator...</div>
           </div>
         </div>
-        <div class="page-switch" id="page-switch" role="tablist" aria-label="Workspace view">
-          <button class="page-switch-btn active" data-page="pipeline" type="button">◈ Pipeline</button>
-          <button class="page-switch-btn" data-page="agents" type="button">✦ Agent Hub</button>
-        </div>
         <select id="project-select" class="version-select" title="Select GitHub / local project"></select>
         <button id="btn-clone-project" class="btn-secondary" style="display:none;" title="Clone this GitHub repository locally">Clone Locally</button>
         <select id="version-select" class="version-select" title="Select open PR version"></select>
@@ -211,52 +207,7 @@
       </div>
     </footer>
 
-    <!-- Dedicated Centralized Agent Hub Page (separate tab from Workflow Pipeline) -->
-    <section class="agent-hub-view" id="agent-hub-view" style="display:none;" aria-label="Centralized Agent Hub">
-      <aside class="agent-hub-sidebar">
-        <div class="agent-hub-sidebar-head">
-          <span>Agents &amp; Profiles</span>
-          <button id="btn-hub-refresh-profiles" class="btn-icon" type="button" title="Refresh profiles">↻</button>
-        </div>
-        <div class="agent-hub-list" id="agent-hub-list"></div>
-      </aside>
-
-      <div class="agent-hub-main">
-        <div class="agent-hub-topbar">
-          <div class="agent-hub-active-info">
-            <select id="agent-hub-mobile-select" class="version-select agent-hub-mobile-select" title="Select agent profile"></select>
-            <div>
-              <div class="agent-hub-title" id="hub-agent-title">Product Manager</div>
-              <div class="agent-hub-desc" id="hub-agent-desc">Product Manager role for drafting product specs, spawning Designer look-lock mockups, and opening vX.Y.Z-spec PRs.</div>
-            </div>
-          </div>
-          <div class="agent-hub-controls">
-            <select id="hub-sel-provider" class="pr-select" title="Provider"></select>
-            <select id="hub-sel-model" class="pr-select" title="Model"></select>
-            <select id="hub-sel-thinking" class="pr-select" title="Thinking"></select>
-            <button id="btn-hub-reset" class="btn-secondary" type="button" title="Start a fresh session with this agent">New Chat</button>
-          </div>
-        </div>
-
-        <div class="pm-chat-messages agent-hub-messages" id="hub-chat-messages"></div>
-
-        <div class="pm-chat-composer agent-hub-composer" id="hub-composer">
-          <div class="hub-slash-menu" id="hub-slash-menu" style="display:none;" role="listbox" aria-label="pi.dev slash commands"></div>
-          <div class="hub-attachments-tray" id="hub-attachments-tray" style="display:none;"></div>
-          <div class="hub-composer-row">
-            <input type="file" id="hub-file-input" multiple style="display:none;" />
-            <button id="btn-hub-attach" class="btn-secondary hub-attach-btn" type="button" title="Upload files, images, or videos from your computer">📎</button>
-            <textarea id="hub-chat-input" class="pm-chat-input" rows="2" placeholder="Message Product Manager (type / for slash commands, or drop/paste files &amp; videos)..."></textarea>
-            <div class="pm-chat-composer-btns">
-              <button id="btn-hub-stop" class="btn-danger" type="button" style="display:none;">Stop</button>
-              <button id="btn-hub-send" class="btn-primary" type="button">Send</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Product Manager Interactive Chat Drawer (Desktop slide-over) -->
+    <!-- Product Manager Interactive Chat Drawer (Desktop slide-over / Mobile full-screen tab) -->
     <aside class="pm-chat-drawer collapsed" id="pm-chat-drawer" aria-label="Product Manager Chat">
       <div class="pm-chat-header">
         <div>
@@ -301,9 +252,9 @@
         <span class="mnav-ico">◈</span>
         <span>Pipeline</span>
       </button>
-      <button class="mobile-nav-btn" data-view="agents" type="button">
-        <span class="mnav-ico">✦</span>
-        <span>Agents</span>
+      <button class="mobile-nav-btn" data-view="pm-chat" type="button">
+        <span class="mnav-ico">💬</span>
+        <span>PM Chat</span>
       </button>
       <button class="mobile-nav-btn" data-view="timeline" type="button">
         <span class="mnav-ico">◷</span>
