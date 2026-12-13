@@ -425,6 +425,44 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(by_step["approve"]["status"], "completed")
             self.assertEqual(details["approval"]["delegated_decisions"], 1)
 
+    def test_ticket_and_review_stage_substeps_extract_shift_left_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = Path(td)
+            log_p = orch / "v0.2.0" / "ARCH-001-20261213-021000.log"
+            log_p.parent.mkdir(parents=True)
+            log_p.write_text(
+                "\n".join(
+                    [
+                        "Ran 14 tests in 0.2s\nOK",
+                        "## Gate: Code Quality & Design",
+                        "- **Decision:** **PASS** (exit code `0`)",
+                        "- **Findings:** Critical=0, High=0, Medium=0, Low=0",
+                        "## Gate: Security & Privacy",
+                        "- **Decision:** **PASS** (exit code `0`)",
+                        "- **Findings:** Critical=0, High=0, Medium=0, Low=0",
+                        "## Completion Report",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            node = {
+                "id": "ARCH-001",
+                "status": "merged",
+                "role_key": "implementer",
+                "brief_rel_path": "v0.2.0/briefs/ARCH-001.md",
+                "git": {"exists": True, "ahead_count": 2, "dirty_count": 0},
+                "runs": [{"rel_path": "v0.2.0/ARCH-001-20261213-021000.log"}],
+            }
+            td_res = server.parse_ticket_substeps(orch, node)
+            by_step = {s["id"]: s for s in td_res["substeps"]}
+            self.assertEqual(by_step["author"]["status"], "completed")
+            self.assertEqual(by_step["verify"]["status"], "completed")
+            self.assertEqual(by_step["gates"]["status"], "completed")
+            self.assertIn("CQ: PASS", by_step["gates"]["detail"])
+            self.assertIn("SP: PASS", by_step["gates"]["detail"])
+            self.assertEqual(by_step["merge"]["status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()

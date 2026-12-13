@@ -1970,47 +1970,27 @@ ARCH_STEP_APPROVED_RE = re.compile(
 SPEC_APPROVED_RE = re.compile(r"^\s*\*{0,2}Status\s*:?\*{0,2}\s*:?\s*Approved\b", re.IGNORECASE | re.MULTILINE)
 
 
-def parse_architect_substeps(
-    orch_dir: Path,
-    arch_runs: list[dict[str, Any]],
-    arch_state: dict[str, Any],
-    arch_status: str,
-    spec_text: str,
-    spec_tickets: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Extract live Draft, Quality Gates, Cold Review, and Approve/Push telemetry for Software Architect."""
-    log_text = ""
-    if arch_runs:
-        latest_rel = arch_runs[-1].get("rel_path")
-        if latest_rel:
-            lp = orch_dir / latest_rel
-            if lp.is_file():
-                try:
-                    size = lp.stat().st_size
-                    with lp.open("rb") as fh:
-                        if size > 262144:
-                            fh.seek(size - 262144)
-                        log_text = fh.read().decode("utf-8", errors="replace")
-                except OSError:
-                    log_text = ""
+def _read_latest_run_log(orch_dir: Path, runs: list[dict[str, Any]], max_bytes: int = 262144) -> str:
+    if not runs:
+        return ""
+    latest_rel = runs[-1].get("rel_path")
+    if not latest_rel:
+        return ""
+    lp = orch_dir / latest_rel
+    if not lp.is_file():
+        return ""
+    try:
+        size = lp.stat().st_size
+        with lp.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            return fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
 
-    # 1. Draft Technical Spec
-    has_spec = bool(spec_text and spec_text.strip())
-    ticket_cnt = len(spec_tickets)
-    if has_spec:
-        draft_status = "completed"
-        draft_detail = f"{ticket_cnt} ticket{'s' if ticket_cnt != 1 else ''}" if ticket_cnt else "Spec written"
-    elif arch_status == "running":
-        draft_status = "running"
-        draft_detail = "Drafting spec..."
-    elif arch_status == "failed":
-        draft_status = "failed"
-        draft_detail = "No spec produced"
-    else:
-        draft_status = "pending"
-        draft_detail = "Pending"
 
-    # 2. Deterministic Quality Gates (requirements-architecture + security-privacy)
+def _extract_gate_results(log_text: str) -> tuple[dict[str, dict[str, Any]], int]:
+    """Parse all `## Gate: ...` blocks from `quality-gates/run_gates.py` log output."""
     gates_map: dict[str, dict[str, Any]] = {}
     gate_runs = 0
     for m in GATE_SECTION_RE.finditer(log_text):
@@ -2031,9 +2011,395 @@ def parse_architect_substeps(
             if f_m
             else None
         )
-        key = "RA" if "requirement" in gname.lower() or "architecture" in gname.lower() else ("SP" if "security" in gname.lower() else gname[:12])
+        low = gname.lower()
+        if "requirement" in low or "architecture" in low:
+            key = "RA"
+        elif "security" in low or "privacy" in low:
+            key = "SP"
+        elif "quality" in low and "art" not in low:
+            key = "CQ"
+        elif "correctness" in low or "maintainability" in low:
+            key = "RC"
+        elif "art" in low and "quality" in low:
+            key = "AQ"
+        elif "art" in low and "inventory" in low:
+            key = "AI"
+        elif "product" in low and "spec" in low:
+            key = "PS"
+        else:
+            key = gname[:12]
         gates_map[key] = {"key": key, "name": gname, "decision": decision, "findings": findings}
         gate_runs += 1
+    return gates_map, gate_runs
+
+
+def parse_ticket_substeps(
+    orch_dir: Path,
+    node: dict[str, Any],
+) -> dict[str, Any]:
+    """Extract live Context, Authoring, Verification, Shift-Left Gates, and Merge sub-steps for an ARCH-NNN ticket."""
+    st = node["status"]
+    runs = node.get("runs") or []
+    git = node.get("git") or {}
+    log_text = _read_latest_run_log(orch_dir, runs)
+    role_key = node.get("role_key") or ""
+
+    # 1. Context & Worktree
+    has_brief = bool(node.get("brief_rel_path"))
+    has_wt = bool(git.get("exists"))
+    if has_brief or has_wt or runs:
+        ctx_st = "completed"
+        ctx_det = "Packet + WT" if (has_brief and has_wt) else ("Packet ready" if has_brief else "Worktree ready")
+    else:
+        ctx_st = "pending"
+        ctx_det = "Queued"
+
+    # 2. Authoring & Commits
+    ahead = int(git.get("ahead_count") or 0)
+    dirty = int(git.get("dirty_count") or 0)
+    if ahead > 0 and st in ("completed", "merged"):
+        auth_st = "completed"
+        auth_det = f"{ahead} commit{'s' if ahead != 1 else ''}"
+    elif st == "running":
+        auth_st = "running"
+        auth_det = f"{dirty} edited" if dirty else (f"{ahead} committed" if ahead else "Authoring...")
+    elif st == "failed":
+        auth_st = "failed"
+        auth_det = f"{dirty} dirty / {ahead} commits" if (dirty or ahead) else "Failed"
+    elif st in ("completed", "merged"):
+        auth_st = "completed"
+        auth_det = "Committed"
+    else:
+        auth_st = "pending"
+        auth_det = "Not started"
+
+    # 3. Focused Verification & Intermediate Render Checkpoints
+    is_art_role = role_key in ("technical-artist", "character-artist", "designer")
+    has_preview = bool(re.search(r"Saved/Previews/|contact.?sheet|render\s+checkpoint|swatch", log_text, re.I))
+    verify_pass_m = re.findall(r"(?:PASS|passed|Ran\s+\d+\s+tests?.*?\bOK\b|0\s+failed)", log_text, re.I)
+    verify_fail_m = re.findall(r"(?:\bFAIL(?:ED)?\b|AssertionError|exit\s+code\s+[1-9])", log_text)
+    has_verify_cmd = bool(re.search(r"verify-all\.sh|unittest|pytest|lint_art\.py|T-CORE-|T-ENG-|LINT-ART-|PT-\d+", log_text))
+    if st in ("completed", "merged"):
+        ver_st = "completed"
+        if is_art_role and has_preview:
+            ver_det = "Checks + Previews PASS"
+        elif verify_pass_m:
+            ver_det = "Checks PASS"
+        else:
+            ver_det = "Verified"
+    elif st == "running" and (has_verify_cmd or has_preview):
+        ver_st = "running"
+        ver_det = "Previews + checks..." if (is_art_role and has_preview) else "Running checks..."
+    elif st == "failed" and verify_fail_m:
+        ver_st = "failed"
+        ver_det = "Check failure"
+    else:
+        ver_st = "pending"
+        ver_det = "Tests + Previews" if is_art_role else "Focused checks"
+
+    # 4. Shift-Left Deterministic Quality Gates (CQ / RC / SP)
+    gates_map, gate_runs = _extract_gate_results(log_text)
+    if gates_map:
+        all_pass = all(g["decision"] == "PASS" for g in gates_map.values())
+        any_fail = any(g["decision"] in ("FAIL", "BLOCKED") for g in gates_map.values())
+        g_st = "completed" if all_pass else ("running" if (st == "running" and any_fail) else "failed")
+        g_det = " · ".join(f"{k}: {g['decision']}" for k, g in gates_map.items())
+    elif "run_gates.py" in log_text and st == "running":
+        g_st = "running"
+        g_det = "Running CQ/RC/SP..."
+    elif st in ("completed", "merged"):
+        g_st = "completed"
+        g_det = "Shift-left PASS"
+    else:
+        g_st = "pending"
+        g_det = "CQ · RC · SP"
+
+    # 5. Audit & Merge to vX.Y.Z-impl
+    has_report = bool(re.search(r"##\s*Completion\s+Report|Verification\s+Results", log_text, re.I))
+    if st == "merged":
+        m_st = "completed"
+        m_det = "Merged"
+    elif st == "completed":
+        m_st = "running" if not has_report else "completed"
+        m_det = "Ready to merge"
+    elif st == "failed":
+        m_st = "failed"
+        m_det = "Audit blocked"
+    else:
+        m_st = "pending"
+        m_det = "Pending merge"
+
+    substeps = [
+        {"id": "author", "label": "Authoring", "status": auth_st, "detail": auth_det},
+        {"id": "verify", "label": "Verification", "status": ver_st, "detail": ver_det},
+        {"id": "gates", "label": "Shift-Left Gates", "status": g_st, "detail": g_det},
+        {"id": "merge", "label": "Audit & Merge", "status": m_st, "detail": m_det},
+    ]
+    metrics = [
+        {"label": "Context Packet", "value": ctx_det},
+        {"label": "Shift-Left Runs", "value": str(gate_runs) if gate_runs else "0"},
+        {"label": "Render Checkpoint", "value": "Detected" if has_preview else ("N/A" if not is_art_role else "Pending")},
+        {"label": "Completion Report", "value": "Present" if has_report else "Pending"},
+    ]
+    return {
+        "title": f"{node['id']} Gate & Verification Breakdown",
+        "substeps": substeps,
+        "gates": list(gates_map.values()),
+        "metrics": metrics,
+        "notes": [],
+    }
+
+
+def parse_orchestrator_substeps(
+    watchdog_health: dict[str, Any],
+    ticket_nodes: list[dict[str, Any]],
+    node_status_map: dict[str, str],
+    orch_status: str,
+) -> dict[str, Any]:
+    """Build live phase breakdown for the Orchestrator stage."""
+    done_states = {"completed", "merged"}
+    wd_ok = bool(watchdog_health.get("healthy"))
+    wd_st = "completed" if wd_ok else ("running" if orch_status == "running" else "pending")
+    wd_det = f"v{watchdog_health.get('version') or '5.1'} healthy" if wd_ok else str(watchdog_health.get("state") or "Offline")
+
+    total_t = len(ticket_nodes)
+    done_t = sum(1 for n in ticket_nodes if n["status"] in done_states)
+    run_t = sum(1 for n in ticket_nodes if n["status"] == "running")
+    fail_t = sum(1 for n in ticket_nodes if n["status"] == "failed")
+    if total_t > 0 and done_t == total_t:
+        dag_st = "completed"
+        dag_det = f"{done_t}/{total_t} merged"
+    elif run_t > 0:
+        dag_st = "running"
+        dag_det = f"{done_t}/{total_t} done · {run_t} live"
+    elif fail_t > 0:
+        dag_st = "failed"
+        dag_det = f"{done_t}/{total_t} done · {fail_t} failed"
+    else:
+        dag_st = "pending"
+        dag_det = f"0/{total_t} tickets" if total_t else "Awaiting tech spec"
+
+    s1_ids = [sid for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART") if sid in node_status_map]
+    if s1_ids:
+        s1_states = [node_status_map[sid] for sid in s1_ids]
+        if all(x in done_states for x in s1_states):
+            s1_st, s1_det = "completed", "All PASS"
+        elif any(x == "running" for x in s1_states):
+            s1_st, s1_det = "running", "In progress"
+        elif any(x == "failed" for x in s1_states):
+            s1_st, s1_det = "failed", "Remediation needed"
+        else:
+            s1_st, s1_det = "pending", "Gates + Visual"
+    else:
+        s1_st, s1_det = "pending", "Gates + Visual"
+
+    cr_raw = node_status_map.get("CODE-REVIEW", "pending")
+    cr_st = "completed" if cr_raw in done_states else ("running" if cr_raw == "running" else ("failed" if cr_raw == "failed" else "pending"))
+    cr_det = cr_raw.upper() if cr_raw != "pending" else "Single pass"
+
+    rel_raw = node_status_map.get("RELEASE-LOCK", "pending")
+    rel_st = "completed" if rel_raw in done_states else ("running" if rel_raw == "running" else ("failed" if rel_raw == "failed" else "pending"))
+    rel_det = rel_raw.upper() if rel_raw != "pending" else "PR · Merge · Win64"
+
+    substeps = [
+        {"id": "watchdog", "label": "Watchdog v5.1", "status": wd_st, "detail": wd_det},
+        {"id": "dag", "label": "Ticket DAG", "status": dag_st, "detail": dag_det},
+        {"id": "stage1", "label": "Stage 1 Gates & Art", "status": s1_st, "detail": s1_det},
+        {"id": "stage2", "label": "Stage 2 Code Review", "status": cr_st, "detail": cr_det},
+        {"id": "stage3", "label": "Stage 3 Release", "status": rel_st, "detail": rel_det},
+    ]
+    return {
+        "title": "Orchestrator Execution Breakdown",
+        "substeps": substeps,
+        "gates": [],
+        "metrics": [
+            {"label": "Watchdog", "value": wd_det},
+            {"label": "Tickets Merged", "value": f"{done_t} / {total_t}"},
+            {"label": "Active Workers", "value": str(run_t)},
+            {"label": "Stage 3 Release", "value": rel_det},
+        ],
+        "notes": [],
+    }
+
+
+def parse_review_stage_substeps(
+    project_dir: Path,
+    orch_dir: Path,
+    version: str,
+    node: dict[str, Any],
+) -> dict[str, Any]:
+    """Extract live gate/review/release sub-steps for STAGE1-GATES, REVIEW-DESIGN, REVIEW-ART, CODE-REVIEW, RELEASE-LOCK."""
+    sid = node["id"]
+    st = node["status"]
+    runs = node.get("runs") or []
+    log_text = _read_latest_run_log(orch_dir, runs)
+    gates_map, gate_runs = _extract_gate_results(log_text)
+    notes: list[str] = []
+
+    if sid == "STAGE1-GATES":
+        substeps = []
+        for code, lbl in (("CQ", "Code Quality"), ("RC", "Correctness"), ("SP", "Security & Privacy"), ("AQ", "Art Quality")):
+            g = gates_map.get(code)
+            if g:
+                dec = g["decision"]
+                gst = "completed" if dec == "PASS" else ("running" if st == "running" else "failed")
+                f = g.get("findings")
+                det = f"{dec} ({f['critical']}/{f['high']}/{f['medium']}/{f['low']})" if f else dec
+            elif st == "running":
+                gst, det = "running", "Scanning..."
+            elif st == "completed":
+                gst, det = "completed", "PASS"
+            else:
+                gst, det = "pending", "Pending"
+            substeps.append({"id": f"gate-{code.lower()}", "label": lbl, "status": gst, "detail": det})
+        return {
+            "title": "Stage 1 Deterministic Quality Gates",
+            "substeps": substeps,
+            "gates": list(gates_map.values()),
+            "metrics": [{"label": "Gate Checks Parsed", "value": str(gate_runs)}],
+            "notes": notes,
+        }
+
+    if sid == "REVIEW-DESIGN":
+        review_doc = project_dir / "tests" / "playtest" / f"{version}-visual-review.md"
+        doc_text = review_doc.read_text(encoding="utf-8", errors="replace") if review_doc.is_file() else ""
+        pass_cnt = len(re.findall(r"\|\s*PASS\s*\|", doc_text, re.I))
+        fail_cnt = len(re.findall(r"\|\s*FAIL\s*\|", doc_text, re.I))
+        baselines_dir = project_dir / "tests" / "playtest" / "baselines" / version
+        bl_count = len(list(baselines_dir.glob("*.png"))) if baselines_dir.is_dir() else 0
+
+        s_ref = "completed" if (doc_text or st == "completed") else ("running" if st == "running" else "pending")
+        s_doc = "completed" if (doc_text and fail_cnt == 0) else ("failed" if fail_cnt > 0 else ("running" if st == "running" else "pending"))
+        doc_det = f"{pass_cnt} PASS · {fail_cnt} FAIL" if (pass_cnt or fail_cnt) else ("Written" if doc_text else "visual-review.md")
+        s_bl = "completed" if bl_count > 0 else "pending"
+        bl_det = f"{bl_count} locked" if bl_count > 0 else "Awaiting Art Reviewer"
+
+        substeps = [
+            {"id": "boards", "label": "Side-by-Side Boards", "status": s_ref, "detail": "Look-Dev vs PT-N"},
+            {"id": "review-doc", "label": "Visual Review", "status": s_doc, "detail": doc_det},
+            {"id": "baselines", "label": "Baseline Lock", "status": s_bl, "detail": bl_det},
+        ]
+        return {
+            "title": "Designer Mode D Visual Review Breakdown",
+            "substeps": substeps,
+            "gates": [],
+            "metrics": [
+                {"label": "PT-N PASS / FAIL", "value": f"{pass_cnt} / {fail_cnt}" if (pass_cnt or fail_cnt) else "—"},
+                {"label": "Locked Baselines", "value": str(bl_count)},
+            ],
+            "notes": notes,
+        }
+
+    if sid == "REVIEW-ART":
+        art_docs = sorted((project_dir / "tests" / "playtest").glob(f"{version}-art-review*.md")) if (project_dir / "tests" / "playtest").is_dir() else []
+        doc_text = art_docs[-1].read_text(encoding="utf-8", errors="replace") if art_docs else ""
+        verdict_m = re.search(r"\b(?:Verdict|Overall)\s*[:*]+\s*(PASS|FAIL)\b", doc_text or log_text, re.I)
+        verdict = verdict_m.group(1).upper() if verdict_m else ""
+        pass_cnt = len(re.findall(r"\|\s*PASS\s*\|", doc_text, re.I))
+        fail_cnt = len(re.findall(r"\|\s*FAIL\s*\|", doc_text, re.I))
+
+        c_st = "completed" if (runs or doc_text or st == "completed") else "pending"
+        l_st = "completed" if verdict == "PASS" else ("failed" if verdict == "FAIL" else ("running" if st == "running" else "pending"))
+        l_det = f"{pass_cnt} PASS · {fail_cnt} FAIL" if (pass_cnt or fail_cnt) else (verdict or "PROC-004 check")
+        p_st = "completed" if (verdict == "PASS" or st == "completed") else ("failed" if verdict == "FAIL" else "pending")
+
+        substeps = [
+            {"id": "cold", "label": "Cold Read-Only", "status": c_st, "detail": "plan mode (isolated)"},
+            {"id": "likeness", "label": "Likeness & Framing", "status": l_st, "detail": l_det},
+            {"id": "provenance", "label": "Provenance Gate", "status": p_st, "detail": verdict or "ART-RULE-003"},
+        ]
+        return {
+            "title": "Cold Independent Art Reviewer (PROC-004)",
+            "substeps": substeps,
+            "gates": [],
+            "metrics": [
+                {"label": "Verdict", "value": verdict or st.upper()},
+                {"label": "Review Reports", "value": str(len(art_docs))},
+            ],
+            "notes": notes,
+        }
+
+    if sid == "CODE-REVIEW":
+        verdict_m = re.search(r"\b(APPROVED|CHANGES\s+APPLIED|BLOCKED)\b", log_text, re.I)
+        verdict = verdict_m.group(1).upper() if verdict_m else ""
+        rem_m = re.search(r"Remaining\s+Findings[^:\n]*:\s*(\d+|None|0)", log_text, re.I)
+        rem_txt = rem_m.group(1) if rem_m else "0"
+
+        d_st = "completed" if st == "completed" else ("running" if st == "running" else ("failed" if st == "failed" else "pending"))
+        if gates_map:
+            all_pass = all(g["decision"] == "PASS" for g in gates_map.values())
+            g_st = "completed" if all_pass else ("running" if st == "running" else "failed")
+            g_det = " · ".join(f"{k}: {g['decision']}" for k, g in gates_map.items())
+        elif st == "completed":
+            g_st, g_det = "completed", "PASS"
+        elif st == "running":
+            g_st, g_det = "running", "Running CQ/RC/SP..."
+        else:
+            g_st, g_det = "pending", "CQ · RC · SP"
+
+        v_st = "completed" if (verdict in ("APPROVED", "CHANGES APPLIED") or st == "completed") else ("failed" if verdict == "BLOCKED" or st == "failed" else "pending")
+        substeps = [
+            {"id": "diff", "label": "Single-Pass Diff", "status": d_st, "detail": "Source/tools/tests"},
+            {"id": "gates", "label": "Scoped Gates", "status": g_st, "detail": g_det},
+            {"id": "verdict", "label": "Review Verdict", "status": v_st, "detail": verdict or "Pending"},
+        ]
+        return {
+            "title": "Stage 2 Independent Code Review Breakdown",
+            "substeps": substeps,
+            "gates": list(gates_map.values()),
+            "metrics": [
+                {"label": "Verdict", "value": verdict or st.upper()},
+                {"label": "Remaining Findings", "value": rem_txt},
+            ],
+            "notes": notes,
+        }
+
+    # RELEASE-LOCK (Stage 3 Automated PR, Merge, Win64 Shipping Build, Release & Cleanup)
+    has_tag = bool(run_cmd(["git", "-C", str(project_dir), "tag", "-l", version], timeout=2.0).strip()) if version else False
+    s_done = st == "completed" or has_tag
+    substeps = [
+        {"id": "pr-merge", "label": "PR & Merge to main", "status": "completed" if s_done else ("running" if st == "running" else "pending"), "detail": "spec + impl -> main"},
+        {"id": "win64", "label": "Win64 Shipping & T-TOOL-06", "status": "completed" if s_done else ("running" if st == "running" else "pending"), "detail": "BuildCookRun + Notices"},
+        {"id": "release", "label": "GitHub Release & Cleanup", "status": "completed" if s_done else "pending", "detail": f"Tag {version}" if has_tag else "gh release + prune"},
+    ]
+    return {
+        "title": "Stage 3 Release & Cleanup Breakdown",
+        "substeps": substeps,
+        "gates": [],
+        "metrics": [{"label": "Release Tag", "value": version if has_tag else "Not tagged yet"}],
+        "notes": notes,
+    }
+
+
+def parse_architect_substeps(
+    orch_dir: Path,
+    arch_runs: list[dict[str, Any]],
+    arch_state: dict[str, Any],
+    arch_status: str,
+    spec_text: str,
+    spec_tickets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Extract live Draft, Quality Gates, Cold Review, and Approve/Push telemetry for Software Architect."""
+    log_text = _read_latest_run_log(orch_dir, arch_runs)
+
+    # 1. Draft Technical Spec
+    has_spec = bool(spec_text and spec_text.strip())
+    ticket_cnt = len(spec_tickets)
+    if has_spec:
+        draft_status = "completed"
+        draft_detail = f"{ticket_cnt} ticket{'s' if ticket_cnt != 1 else ''}" if ticket_cnt else "Spec written"
+    elif arch_status == "running":
+        draft_status = "running"
+        draft_detail = "Drafting spec..."
+    elif arch_status == "failed":
+        draft_status = "failed"
+        draft_detail = "No spec produced"
+    else:
+        draft_status = "pending"
+        draft_detail = "Pending"
+
+    # 2. Deterministic Quality Gates (requirements-architecture + security-privacy)
+    gates_map, gate_runs = _extract_gate_results(log_text)
 
     for gm in ARCH_STEP_GATES_RE.finditer(log_text):
         gates_map.setdefault("RA", {"key": "RA", "name": "Requirements & Architecture", "decision": gm.group(1).upper(), "findings": None})
@@ -2920,6 +3286,24 @@ def collect_state(
                     "active": rn["status"] in ("running", "ready") and node_status_map.get(dep) in done_states,
                     "done": rn["status"] in done_states and node_status_map.get(dep) in done_states,
                 })
+
+    # Attach live gate/verification/review sub-steps to every pipeline stage node
+    ticket_nodes_all = [n for n in nodes if n["kind"] == "ticket"]
+    for n in nodes:
+        if n["id"] == "SOFTWARE-ARCHITECT":
+            continue
+        if n["id"] == "ORCHESTRATOR":
+            od = parse_orchestrator_substeps(watchdog_health, ticket_nodes_all, node_status_map, n["status"])
+            n["substeps"] = od["substeps"]
+            n["stage_details"] = od
+        elif n["kind"] == "ticket":
+            td = parse_ticket_substeps(orch_dir, n)
+            n["substeps"] = td["substeps"]
+            n["stage_details"] = td
+        elif n["kind"] == "milestone":
+            md = parse_review_stage_substeps(project_dir, orch_dir, version, n)
+            n["substeps"] = md["substeps"]
+            n["stage_details"] = md
 
     # Activity timeline
     timeline: list[dict[str, Any]] = []

@@ -1253,6 +1253,59 @@
           ${handoffHtml}
         </div>
       `;
+    } else if (n.stage_details) {
+      const sd = n.stage_details;
+      const stepsRows = (sd.substeps || [])
+        .map(
+          (s) => `
+          <div class="substep-row" style="padding:5px 8px; font-size:11.5px;">
+            <span class="substep-left">
+              <span class="substep-dot ${esc(s.status)}"></span>
+              <span>${esc(s.label)}</span>
+            </span>
+            <span class="substep-detail" style="max-width:none; font-size:11px;">${esc(s.detail)}</span>
+          </div>`
+        )
+        .join("");
+
+      const gatesList = sd.gates || [];
+      const gatesHtml = gatesList.length
+        ? `
+          <div class="kv-k" style="margin-top:8px;">Deterministic Quality Gates</div>
+          <table class="gate-mini-table">
+            <thead><tr><th>Gate</th><th>Decision</th><th>Findings (C/H/M/L)</th></tr></thead>
+            <tbody>
+              ${gatesList
+                .map((g) => {
+                  const cls = g.decision === "PASS" ? "gate-pass" : g.decision === "BLOCKED" ? "gate-blocked" : "gate-fail";
+                  const fStr = g.findings
+                    ? `${g.findings.critical}/${g.findings.high}/${g.findings.medium}/${g.findings.low}`
+                    : "—";
+                  return `<tr><td>${esc(g.name)}</td><td class="${cls}">${esc(g.decision)}</td><td>${esc(fStr)}</td></tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>`
+        : "";
+
+      const metricsHtml =
+        sd.metrics && sd.metrics.length
+          ? `
+            <div class="kv-grid" style="margin-top:8px;">
+              ${sd.metrics
+                .map((m) => `<div class="kv-item"><div class="kv-k">${esc(m.label)}</div><div class="kv-v">${esc(m.value)}</div></div>`)
+                .join("")}
+            </div>`
+          : "";
+
+      sections += `
+        <div class="insp-section">
+          <h3>${esc(sd.title || "Stage Gates & Verification")}</h3>
+          <div style="display:flex; flex-direction:column; gap:4px;">${stepsRows}</div>
+          ${gatesHtml}
+          ${metricsHtml}
+        </div>
+      `;
     }
 
     if (n.role_key) {
