@@ -54,6 +54,7 @@ _ORCH_MODS_LOCK = threading.Lock()
 _ORCH_MODS_CACHE: dict[str, dict[str, Any] | None] = {}
 
 SPEC_PR_BRANCH_RE = re.compile(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)-spec$")
+GITHUB_PR_VERSION_RE = re.compile(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)-(?:spec|impl)$")
 MODEL_OVERRIDE_HEADING_RE = re.compile(
     r"^#{2,3}\s+(?:Workflow\s+Model\s+Overrides|Agent\s+Model\s+Overrides|Model\s+Overrides|Model\s+Routing)\b",
     re.IGNORECASE,
@@ -691,12 +692,20 @@ def _fetch_pr_product_spec_text(
     return ""
 
 
+def _sort_versions_desc(versions: set[str] | list[str]) -> list[str]:
+    def ver_key(v: str) -> tuple[int, ...]:
+        nums = re.findall(r"\d+", v)
+        return tuple(int(x) for x in nums) if nums else (0,)
+
+    return sorted(set(versions), key=ver_key, reverse=True)
+
+
 def fetch_github_spec_prs(
     project_dir: Path,
     orch_dir: Path,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Poll GitHub via `gh pr list` for open `vX.Y.Z-spec` PRs and parse spec model overrides."""
+    """Poll GitHub via `gh pr list --state all` for versions (strictly GitHub) & open `vX.Y.Z-spec` PRs."""
     now = time.time()
     key = str(project_dir.resolve())
     if not force_refresh:
@@ -707,14 +716,28 @@ def fetch_github_spec_prs(
 
     slug = _parse_github_slug(project_dir)
     if not slug:
-        res = {"checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "repo": None, "prs": [], "error": "No GitHub origin remote"}
+        res = {
+            "checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "repo": None,
+            "prs": [],
+            "github_versions": [],
+            "version_meta": {},
+            "error": "No GitHub origin remote",
+        }
         with _PR_CACHE_LOCK:
             _PR_CACHE[key] = (now, res)
         return res
 
     gh_bin = shutil.which("gh")
     if not gh_bin:
-        res = {"checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "repo": slug, "prs": [], "error": "gh CLI not found"}
+        res = {
+            "checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "repo": slug,
+            "prs": [],
+            "github_versions": [],
+            "version_meta": {},
+            "error": "gh CLI not found",
+        }
         with _PR_CACHE_LOCK:
             _PR_CACHE[key] = (now, res)
         return res
@@ -727,15 +750,17 @@ def fetch_github_spec_prs(
             "--repo",
             slug,
             "--state",
-            "open",
+            "all",
             "--limit",
-            "20",
+            "50",
             "--json",
-            "number,title,headRefName,headRefOid,url,updatedAt,author,isDraft",
+            "number,title,headRefName,headRefOid,url,updatedAt,author,isDraft,state",
         ],
         timeout=8.0,
     )
     prs: list[dict[str, Any]] = []
+    gh_versions_set: set[str] = set()
+    version_meta: dict[str, dict[str, Any]] = {}
     err = ""
     if raw.strip():
         try:
@@ -747,6 +772,23 @@ def fetch_github_spec_prs(
             if not isinstance(item, dict):
                 continue
             head_ref = str(item.get("headRefName") or "")
+            pr_state = str(item.get("state") or "").upper()
+            vm = GITHUB_PR_VERSION_RE.match(head_ref)
+            if vm:
+                ver = vm.group(1)
+                gh_versions_set.add(ver)
+                cur = version_meta.get(ver)
+                # Prefer OPEN spec PR metadata over merged/closed PRs
+                if cur is None or (pr_state == "OPEN" and cur.get("state") != "OPEN"):
+                    version_meta[ver] = {
+                        "state": pr_state,
+                        "pr_number": int(item.get("number") or 0),
+                        "branch": head_ref,
+                        "url": str(item.get("url") or ""),
+                    }
+
+            if pr_state != "OPEN":
+                continue
             m = SPEC_PR_BRANCH_RE.match(head_ref)
             if not m:
                 continue
@@ -773,6 +815,8 @@ def fetch_github_spec_prs(
         "checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "repo": slug,
         "prs": prs,
+        "github_versions": _sort_versions_desc(gh_versions_set),
+        "version_meta": version_meta,
         "error": err,
     }
     with _PR_CACHE_LOCK:
@@ -940,7 +984,7 @@ def read_tech_spec_text(project_dir: Path, worktrees: list[dict[str, str]], vers
                 pass
 
     if is_git_repo(project_dir):
-        for ref in (f"{version}-impl", f"{version}-spec", "main", "HEAD"):
+        for ref in (f"{version}-impl", f"{version}-spec", f"origin/{version}-impl", f"origin/{version}-spec", "main", "HEAD"):
             for rel in rel_candidates:
                 rel_posix = rel.as_posix()
                 out = run_cmd(
@@ -1439,9 +1483,15 @@ def collect_state(
 
     orch_dir = resolve_orch_dir(project_dir, explicit_orch_rel)
     worktrees = get_worktrees(project_dir)
-    gh_snapshot = _get_cached_github_prs(project_dir, orch_dir)
-    gh_versions = [p["version"] for p in gh_snapshot.get("prs", []) if p.get("version")]
-    versions = detect_versions(project_dir, orch_dir, worktrees, extra_versions=gh_versions)
+    gh_slug = _parse_github_slug(project_dir)
+    if gh_slug:
+        gh_snapshot = fetch_github_spec_prs(project_dir, orch_dir, force_refresh=False)
+        versions = list(gh_snapshot.get("github_versions") or [])
+        version_source = "github"
+    else:
+        gh_snapshot = _get_cached_github_prs(project_dir, orch_dir)
+        versions = detect_versions(project_dir, orch_dir, worktrees)
+        version_source = "local"
     version = requested_version if (requested_version in versions) else (versions[0] if versions else "default")
 
     pipeline_state = safe_read_json(orch_dir / version / "pipeline-state.json") or {}
@@ -2178,6 +2228,8 @@ def collect_state(
             "orch_dir": str(orch_dir),
             "version": version,
             "versions": versions or [version],
+            "version_source": version_source,
+            "version_meta": gh_snapshot.get("version_meta") or {},
             "spec_path": str(spec_path) if spec_path else None,
         },
         "summary": summary,

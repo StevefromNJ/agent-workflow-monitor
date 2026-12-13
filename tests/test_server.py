@@ -277,6 +277,53 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
 
+    def test_github_backed_repo_tracks_versions_strictly_from_github(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "gh-repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "remote", "add", "origin", "https://github.com/zunsxl/gh-repo.git"],
+                check=True,
+            )
+            # Create a local-only version that does NOT exist on GitHub
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v9.9.9.md").write_text("# local only\n", encoding="utf-8")
+            (repo / ".orchestrator" / "v9.9.9").mkdir(parents=True)
+
+            fake_gh = {
+                "checked_utc": "2026-12-13T02:00:00Z",
+                "repo": "zunsxl/gh-repo",
+                "prs": [
+                    {
+                        "number": 19,
+                        "title": "v0.2.0: Specify",
+                        "version": "v0.2.0",
+                        "branch": "v0.2.0-spec",
+                        "head_sha": "abc123",
+                        "url": "https://github.com/zunsxl/gh-repo/pull/19",
+                        "has_product_spec": True,
+                        "spec_overrides": {},
+                        "pipeline_status": "idle",
+                        "is_new": True,
+                    }
+                ],
+                "github_versions": ["v0.2.0", "v0.1.6"],
+                "version_meta": {
+                    "v0.2.0": {"state": "OPEN", "pr_number": 19, "branch": "v0.2.0-spec", "url": ""},
+                    "v0.1.6": {"state": "MERGED", "pr_number": 16, "branch": "v0.1.6-spec", "url": ""},
+                },
+                "error": "",
+            }
+            server._CACHE.clear()
+            projects = server.discover_projects([repo], [])
+            with mock.patch.object(server, "fetch_github_spec_prs", return_value=fake_gh):
+                state = server.collect_state(repo, projects[0]["id"], projects)
+            self.assertEqual(state["project"]["version_source"], "github")
+            self.assertEqual(state["project"]["versions"], ["v0.2.0", "v0.1.6"])
+            self.assertEqual(state["project"]["version"], "v0.2.0")
+            self.assertNotIn("v9.9.9", state["project"]["versions"])
+
 
 if __name__ == "__main__":
     unittest.main()

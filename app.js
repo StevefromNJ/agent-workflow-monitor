@@ -168,6 +168,9 @@
       }
 
       renderPrLaunchBar();
+      if (forceRefresh) {
+        await fetchState();
+      }
     } catch {
       // ignore transient gh poll errors
     }
@@ -528,8 +531,9 @@
     // Header
     els.projectName.textContent = d.project.name;
     const pipe = d.pipeline || {};
+    const srcTag = d.project.version_source === "github" ? "  •  GitHub Versions" : "";
     const toolkitTag = pipe.orchestrator_toolkit ? "  •  DAG Toolkit" : "";
-    els.projectSubtitle.textContent = `${d.project.path}  •  ${d.project.version}${toolkitTag}`;
+    els.projectSubtitle.textContent = `${d.project.path}  •  ${d.project.version}${srcTag}${toolkitTag}`;
 
     const wd = d.watchdog || {};
     const wdh = d.watchdog_health || {};
@@ -556,13 +560,23 @@
       els.projectSelect.style.display = "none";
     }
 
-    // Version dropdown
+    // Version dropdown (tracked from GitHub PRs when repo has a GitHub remote)
     const versions = d.project.versions || [];
-    const verKey = versions.join("|");
+    const vMeta = d.project.version_meta || {};
+    const verKey = versions
+      .map((v) => {
+        const m = vMeta[v];
+        return m ? `${v}:${m.state}:${m.pr_number}` : v;
+      })
+      .join("|");
     if (els.versionSelect.dataset.key !== verKey) {
       els.versionSelect.dataset.key = verKey;
       els.versionSelect.innerHTML = versions
-        .map((v) => `<option value="${esc(v)}" ${v === d.project.version ? "selected" : ""}>${esc(v)}</option>`)
+        .map((v) => {
+          const m = vMeta[v];
+          const suffix = m && m.state === "OPEN" ? ` (PR #${m.pr_number} · OPEN)` : m && m.state ? ` (${m.state})` : "";
+          return `<option value="${esc(v)}" ${v === d.project.version ? "selected" : ""}>${esc(v)}${esc(suffix)}</option>`;
+        })
         .join("");
     } else {
       els.versionSelect.value = d.project.version;

@@ -4,7 +4,7 @@ A zero-dependency local web dashboard and autonomous pipeline control plane for 
 
 ## Features
 - **Project-Agnostic & Multi-Repo:** Auto-discovers Git repositories under `--scan-root` (or watches explicit `--project` paths) with a live project switcher in the top bar.
-- **GitHub Spec PR Watcher & Model Picker:** Continuously polls GitHub (`gh pr list`) for open `vX.Y.Z-spec` pull requests, reads any `## Workflow Model Overrides` table from `docs/specs/vX.Y.Z.md` (reverting unset roles to repo defaults), populates live provider/model/thinking dropdowns from `pi --list-models`, and provides one-click **Start Pipeline** / **Stop Pipeline** controls.
+- **GitHub-Backed Version Selector & Spec PR Watcher:** For GitHub repositories, tracks versions strictly from remote GitHub PRs (`gh pr list --state all`) rather than local branches/files, surfaces open `vX.Y.Z-spec` PRs with `## Workflow Model Overrides` parsed from `docs/specs/vX.Y.Z.md` (reverting unset roles to repo defaults), populates live provider/model/thinking dropdowns from `pi --list-models`, and provides one-click **Start Pipeline** / **Stop Pipeline** controls.
 - **Unified End-to-End Pipeline Graph:** Visualizes `Spec PR → Software Architect → Orchestrator → Execution Pipeline (ARCH-NNN / TASK-NNN DAG) → Stage 1 Gates & Visual Review → Stage 2 Code Review → Release Gate`.
 - **Watchdog v5.0 / v5.1 Telemetry:** Displays watchdog health, heartbeat latency sparkline, live per-agent elapsed/idle/FS-idle metrics, process tree counts, bridge rescues, and alerts.
 - **Live Inspector:** Inspect uncommitted worktree file edits, recent commits, run attempts, live log tails (`/api/log`), and compiled Ticket Context Packets (`/api/brief`).
