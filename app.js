@@ -72,6 +72,10 @@
     btnPmStop: document.getElementById("btn-pm-stop"),
     btnPmReset: document.getElementById("btn-pm-reset"),
     btnPmClose: document.getElementById("btn-pm-close"),
+    imgLightbox: document.getElementById("img-lightbox"),
+    lightboxImg: document.getElementById("lightbox-img"),
+    lightboxCaption: document.getElementById("lightbox-caption"),
+    btnLightboxClose: document.getElementById("btn-lightbox-close"),
     btnCheckPrs: document.getElementById("btn-check-prs"),
     btnRefresh: document.getElementById("btn-refresh"),
     btnMobileHubToggle: document.getElementById("btn-mobile-hub-toggle"),
@@ -255,6 +259,84 @@
     }
   }
 
+  function openLightbox(src, caption) {
+    if (!els.imgLightbox || !els.lightboxImg) return;
+    els.lightboxImg.src = src;
+    if (els.lightboxCaption) els.lightboxCaption.textContent = caption || "";
+    els.imgLightbox.style.display = "flex";
+  }
+
+  function closeLightbox() {
+    if (!els.imgLightbox) return;
+    els.imgLightbox.style.display = "none";
+    if (els.lightboxImg) els.lightboxImg.src = "";
+  }
+
+  function renderPmMediaHtml(m) {
+    const decks = m.look_lock || [];
+    const imgs = m.images || [];
+    const pdfs = m.pdf_versions || [];
+    if (!decks.length && !imgs.length && !pdfs.length) return "";
+
+    const parts = [];
+
+    for (const deck of decks) {
+      for (const item of deck.items || []) {
+        const cards = (item.options || [])
+          .map((opt) => {
+            const imgUrl = `/api/project-file${buildQuery({ project: state.projectId, path: opt.image })}`;
+            const fullCap = `${item.art_id} ${item.name} — Option ${opt.label}: ${opt.title}${opt.summary ? ` (${opt.summary})` : ""}`;
+            return `
+              <div class="pm-img-card ${opt.is_recommended ? "is-rec" : ""}" data-full-src="${esc(imgUrl)}" data-full-cap="${esc(fullCap)}">
+                <img src="${esc(imgUrl)}" alt="${esc(fullCap)}" loading="lazy" />
+                <div class="pm-img-cap">
+                  <span><strong>${esc(opt.label)}</strong> ${esc(opt.title)}</span>
+                  ${opt.is_recommended ? `<span class="pm-rec-star">★ REC</span>` : ""}
+                </div>
+              </div>
+            `;
+          })
+          .join("");
+        parts.push(`
+          <div class="pm-looklock-group">
+            <div class="pm-looklock-head">
+              <span>${esc(item.art_id)} · ${esc(item.name)}</span>
+              ${item.recommendation ? `<span>Rec: ${esc(item.recommendation)}</span>` : ""}
+            </div>
+            <div class="pm-img-grid">${cards}</div>
+          </div>
+        `);
+      }
+    }
+
+    if (imgs.length) {
+      const imgCards = imgs
+        .map((im) => {
+          const imgUrl = `/api/project-file${buildQuery({ project: state.projectId, path: im.path })}`;
+          return `
+            <div class="pm-img-card" data-full-src="${esc(imgUrl)}" data-full-cap="${esc(im.path)}">
+              <img src="${esc(imgUrl)}" alt="${esc(im.label || im.path)}" loading="lazy" />
+              <div class="pm-img-cap"><strong>${esc(im.label || im.path)}</strong></div>
+            </div>
+          `;
+        })
+        .join("");
+      parts.push(`<div class="pm-img-grid">${imgCards}</div>`);
+    }
+
+    if (pdfs.length) {
+      const pdfLinks = pdfs
+        .map((ver) => {
+          const pdfUrl = `/api/pm-chat/pdf${buildQuery({ project: state.projectId, version: ver })}`;
+          return `<a class="pm-pdf-link" href="${esc(pdfUrl)}" target="_blank" rel="noopener noreferrer">📄 Open ${esc(ver)}-look-lock.pdf</a>`;
+        })
+        .join("");
+      parts.push(`<div class="pm-pdf-row">${pdfLinks}</div>`);
+    }
+
+    return `<div class="pm-media-wrap">${parts.join("")}</div>`;
+  }
+
   function renderChatMarkdown(rawText) {
     const escaped = esc(rawText || "");
     // Fenced code blocks first
@@ -333,10 +415,12 @@
       const cls = isUser ? "pm-msg pm-msg-user" : "pm-msg pm-msg-assistant";
       const metaLeft = isUser ? "You" : `Product Manager${m.model ? ` · ${m.model}` : ""}`;
       const timeOnly = m.utc ? m.utc.slice(11, 19) + "Z" : "";
+      const mediaHtml = !isUser ? renderPmMediaHtml(m) : "";
       return `
         <div class="${cls}">
           <div class="pm-msg-meta"><span>${esc(metaLeft)}</span><span>${esc(timeOnly)}</span></div>
           <div class="pm-msg-body">${renderChatMarkdown(m.text)}</div>
+          ${mediaHtml}
         </div>
       `;
     });
@@ -360,6 +444,11 @@
       `;
     } else {
       els.pmChatMessages.innerHTML = htmlParts.join("");
+      els.pmChatMessages.querySelectorAll(".pm-img-card").forEach((card) => {
+        card.addEventListener("click", () => {
+          openLightbox(card.dataset.fullSrc, card.dataset.fullCap);
+        });
+      });
       if (wasNearBottom || busy) {
         els.pmChatMessages.scrollTop = els.pmChatMessages.scrollHeight;
       }
@@ -1960,6 +2049,18 @@
       }
     });
   }
+
+  if (els.btnLightboxClose) {
+    els.btnLightboxClose.addEventListener("click", () => closeLightbox());
+  }
+  if (els.imgLightbox) {
+    els.imgLightbox.addEventListener("click", (ev) => {
+      if (ev.target === els.imgLightbox) closeLightbox();
+    });
+  }
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeLightbox();
+  });
 
   if (els.btnPmChat) {
     els.btnPmChat.addEventListener("click", () => setPmChatOpen(!state.pmChatOpen));

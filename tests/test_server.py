@@ -618,6 +618,53 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(rc, 200)
             self.assertEqual(reset_st["messages"], [])
 
+    def test_pm_media_extraction_and_safe_file_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "media-demo"
+            ref_dir = repo / "docs" / "references" / "v0.3.0"
+            ref_dir.mkdir(parents=True)
+            img_a = ref_dir / "ART-001-A.png"
+            img_b = ref_dir / "ART-001-B.png"
+            img_a.write_bytes(b"\x89PNG\r\n\x1a\n")
+            img_b.write_bytes(b"\x89PNG\r\n\x1a\n")
+            (repo / ".env.local").write_text("SECRET=nope\n", encoding="utf-8")
+
+            ll_dir = repo / "Saved" / "Logs" / "look-lock" / "v0.3.0"
+            ll_dir.mkdir(parents=True)
+            (ll_dir / "v0.3.0-look-lock.pdf").write_bytes(b"%PDF-1.4\n")
+            (ll_dir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "version": "v0.3.0",
+                        "title": "v0.3.0 Look Lock",
+                        "items": [
+                            {
+                                "art_id": "ART-001",
+                                "name": "Lantern",
+                                "recommendation": "B",
+                                "options": [
+                                    {"label": "A", "title": "Bronze", "image": "docs/references/v0.3.0/ART-001-A.png"},
+                                    {"label": "B", "title": "Jade", "image": "docs/references/v0.3.0/ART-001-B.png"},
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Safe resolver allows docs/references/*.png and blocks secrets/traversal
+            self.assertIsNotNone(server._resolve_safe_project_media(repo, "docs/references/v0.3.0/ART-001-A.png"))
+            self.assertIsNone(server._resolve_safe_project_media(repo, ".env.local"))
+            self.assertIsNone(server._resolve_safe_project_media(repo, "docs/references/../../.env.local"))
+
+            media = server.extract_pm_message_media(repo, "Saved v0.3.0-look-lock.pdf to your Desktop!", turn_started_ts=0.0)
+            self.assertEqual(media["pdf_versions"], ["v0.3.0"])
+            self.assertEqual(len(media["look_lock"]), 1)
+            opts = media["look_lock"][0]["items"][0]["options"]
+            self.assertEqual([o["label"] for o in opts], ["A", "B"])
+            self.assertTrue(opts[1]["is_recommended"])
+
 
 if __name__ == "__main__":
     unittest.main()
