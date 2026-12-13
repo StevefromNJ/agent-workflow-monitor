@@ -1,0 +1,1715 @@
+#!/usr/bin/env python3
+"""
+Agent Workflow Monitor Server
+Project-agnostic, read-only live dashboard for multi-agent orchestrator sessions.
+Uses Python 3 standard library only (zero external dependencies).
+
+Supports:
+- Auto-discovering multiple Git repositories under --scan-root (or explicit --project paths)
+- Dynamic orchestrator runtime directory detection (Saved/Logs/orchestrator, .orchestrator, logs/orchestrator)
+- Optional integration with a repository's tools/orchestrator/{build_ticket_brief,dispatch}.py toolkit
+- Watchdog v5.0 / v5.1 telemetry, DAG frontier, git worktrees, live logs, and context packets
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import importlib.util
+import json
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+APP_DIR = Path(__file__).resolve().parent
+
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+CACHE_TTL_SEC = 1.5
+
+_ORCH_MODS_LOCK = threading.Lock()
+_ORCH_MODS_CACHE: dict[str, dict[str, Any] | None] = {}
+
+DEFAULT_ORCH_REL_CANDIDATES: tuple[str, ...] = (
+    "Saved/Logs/orchestrator",
+    ".orchestrator",
+    "logs/orchestrator",
+    "tmp/orchestrator",
+)
+
+# Non-secret .env.local keys safe to inspect for optional build mirror / pipeline status
+SAFE_ENV_KEYS = {
+    "TWOM_WIN_MIRROR_DIR",
+    "TWOM_UE_DDC_DIR",
+    "TWOM_USE_WIN_MIRROR",
+    "UE_PLAYTEST_CONFIG",
+    "WIN_MIRROR_DIR",
+    "USE_WIN_MIRROR",
+}
+
+EXIT_FOOTER_RE = re.compile(
+    r"^===\s*ORCHESTRATOR CHILD EXIT\s+code=(-?\d+)\s+utc=([^\s=]+)\s*===\s*$",
+    re.M,
+)
+RUNTIME_LINE_RE = re.compile(
+    r"^(?P<runtime>[^\s(]+)(?:\s*\((?P<meta>[^)]*)\))?"
+)
+TICK_LOG_RE = re.compile(
+    r"^\[?([^\]\s]+)\]?\s+TICK\s+seq=(\d+)\s+active=(\d+)\s+(?:win_workers|win)=(\d+)"
+    r"(?:\s+crash=(\d+))?\s+tick_ms=(\d+)(?:\s+win_probe_ok=(True|False))?"
+)
+TICKET_ID_RE = re.compile(r"^[A-Z]{2,10}-\d+[A-Z0-9-]*$")
+VERSION_DIR_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
+
+
+def run_cmd(cmd: list[str], timeout: float = 4.0) -> str:
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.stdout or ""
+    except Exception:
+        return ""
+
+
+def safe_read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def safe_read_tail(path: Path, max_lines: int = 120, max_bytes: int = 131072) -> str:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+            raw = f.read()
+        text = raw.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        if len(lines) > max_lines:
+            lines = lines[-max_lines:]
+        return "\n".join(lines)
+    except Exception:
+        return ""
+
+
+def safe_read_head(path: Path, max_bytes: int = 131072) -> tuple[str, bool]:
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            raw = f.read(max_bytes)
+        text = raw.decode("utf-8", errors="replace")
+        return text, size > max_bytes
+    except Exception:
+        return "", False
+
+
+def parse_iso_utc(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.datetime.strptime(ts.strip(), "%Y-%m-%dT%H:%M:%SZ")
+        return dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def win_to_posix_path(raw: str) -> Path | None:
+    if not raw:
+        return None
+    s = raw.strip().strip('"').strip("'")
+    if not s:
+        return None
+    m = re.match(r"^([A-Za-z]):[/\\](.*)$", s)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/").lstrip("/")
+        return Path(f"/mnt/{drive}/{rest}")
+    return Path(s)
+
+
+def resolve_orch_dir(project_dir: Path, explicit_rel: str | None = None) -> Path:
+    """Locate the orchestrator runtime directory for a repository."""
+    if explicit_rel:
+        p = Path(explicit_rel)
+        return p if p.is_absolute() else (project_dir / p)
+    for rel in DEFAULT_ORCH_REL_CANDIDATES:
+        cand = project_dir / rel
+        if cand.is_dir():
+            return cand
+    return project_dir / DEFAULT_ORCH_REL_CANDIDATES[0]
+
+
+def is_git_repo(path: Path) -> bool:
+    return (path / ".git").exists()
+
+
+def looks_like_monitored_project(path: Path, explicit_orch_rel: str | None = None) -> bool:
+    """Return True if a Git repo has orchestrator runtime logs, toolkit, or technical specs."""
+    if not is_git_repo(path):
+        return False
+    if explicit_orch_rel and (path / explicit_orch_rel).is_dir():
+        return True
+    for rel in DEFAULT_ORCH_REL_CANDIDATES:
+        if (path / rel).is_dir():
+            return True
+    if (path / "tools" / "orchestrator" / "watchdog.py").is_file():
+        return True
+    if (path / "docs" / "specs").is_dir() and any((path / "docs" / "specs").glob("*-technical-spec.md")):
+        return True
+    return False
+
+
+def make_project_id(path: Path, existing_ids: set[str]) -> str:
+    base = re.sub(r"[^a-zA-Z0-9._-]+", "-", path.name).strip("-") or "project"
+    if base not in existing_ids:
+        return base
+    suffix = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:6]
+    return f"{base}-{suffix}"
+
+
+def discover_projects(
+    explicit_projects: list[Path],
+    scan_roots: list[Path],
+    explicit_orch_rel: str | None = None,
+) -> list[dict[str, Any]]:
+    """Build the deduplicated registry of monitored projects from explicit flags and scan roots."""
+    seen_paths: set[Path] = set()
+    ordered_paths: list[Path] = []
+
+    def add_path(p: Path) -> None:
+        resolved = p.resolve()
+        if resolved not in seen_paths and resolved.is_dir():
+            seen_paths.add(resolved)
+            ordered_paths.append(resolved)
+
+    for p in explicit_projects:
+        add_path(p)
+
+    for root in scan_roots:
+        r = root.resolve()
+        if not r.is_dir():
+            continue
+        if looks_like_monitored_project(r, explicit_orch_rel):
+            add_path(r)
+        try:
+            children = sorted(r.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            if looks_like_monitored_project(child, explicit_orch_rel):
+                add_path(child)
+
+    # Fallback: if nothing found, include current working directory if it is a git repo
+    if not ordered_paths:
+        cwd = Path.cwd().resolve()
+        top = run_cmd(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], timeout=2.0).strip()
+        if top:
+            add_path(Path(top))
+        else:
+            add_path(cwd)
+
+    projects: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
+    for p in ordered_paths:
+        pid = make_project_id(p, used_ids)
+        used_ids.add(pid)
+        orch_dir = resolve_orch_dir(p, explicit_orch_rel)
+        status_json = safe_read_json(orch_dir / "status.json") or {}
+        wd_health = evaluate_watchdog_health(orch_dir, status_json, time.time())
+        active_count = int(status_json.get("active_count") or 0) if wd_health["healthy"] else 0
+        if active_count == 0 and (orch_dir / "active").is_dir():
+            active_count = sum(
+                1 for f in (orch_dir / "active").glob("*.json") if not f.name.endswith(".exit.json")
+            )
+        projects.append({
+            "id": pid,
+            "name": p.name,
+            "path": str(p),
+            "orch_dir": str(orch_dir),
+            "watchdog_healthy": wd_health["healthy"],
+            "watchdog_state": wd_health["state"],
+            "active_count": active_count,
+            "has_toolkit": (p / "tools" / "orchestrator" / "dispatch.py").is_file(),
+        })
+
+    # Prefer projects with active agents or healthy watchdogs first if no explicit --project was given
+    if not explicit_projects and len(projects) > 1:
+        projects.sort(key=lambda item: (not item["watchdog_healthy"], -item["active_count"], not item["has_toolkit"], item["name"].lower()))
+
+    return projects
+
+
+def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
+    """Dynamically load a project's tools/orchestrator/{common,build_ticket_brief,dispatch}.py in isolation."""
+    key = str(project_dir.resolve())
+    with _ORCH_MODS_LOCK:
+        if key in _ORCH_MODS_CACHE:
+            return _ORCH_MODS_CACHE[key]
+
+        orch_tools = project_dir / "tools" / "orchestrator"
+        required = ("common.py", "build_ticket_brief.py", "dispatch.py")
+        if not all((orch_tools / name).is_file() for name in required):
+            _ORCH_MODS_CACHE[key] = None
+            return None
+
+        # Temporarily prepend orch_tools so intra-toolkit imports resolve for this project
+        orch_str = str(orch_tools)
+        saved_sys_path = list(sys.path)
+        saved_modules = {m: sys.modules.get(m) for m in ("common", "build_ticket_brief", "dispatch", "watchdog")}
+        try:
+            for m in list(saved_modules):
+                sys.modules.pop(m, None)
+            sys.path.insert(0, orch_str)
+
+            loaded: dict[str, Any] = {}
+            for mod_name in ("common", "build_ticket_brief", "dispatch"):
+                spec = importlib.util.spec_from_file_location(mod_name, orch_tools / f"{mod_name}.py")
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Cannot load {mod_name}")
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                spec.loader.exec_module(mod)
+                loaded[mod_name] = mod
+
+            result = {
+                "common": loaded["common"],
+                "brief": loaded["build_ticket_brief"],
+                "dispatch": loaded["dispatch"],
+            }
+            _ORCH_MODS_CACHE[key] = result
+            return result
+        except Exception:
+            _ORCH_MODS_CACHE[key] = None
+            return None
+        finally:
+            sys.path[:] = saved_sys_path
+            for m, prev in saved_modules.items():
+                if prev is None:
+                    sys.modules.pop(m, None)
+                else:
+                    sys.modules[m] = prev
+
+
+def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]]) -> dict[str, Any]:
+    """Inspect optional build mirror, DDC, and project pipeline capabilities (read-only, non-secret)."""
+    env_vals: dict[str, str] = {}
+    env_path = project_dir / ".env.local"
+    if env_path.is_file():
+        try:
+            for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k in SAFE_ENV_KEYS:
+                    env_vals[k] = v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+
+    mirror_raw = env_vals.get("TWOM_WIN_MIRROR_DIR") or env_vals.get("WIN_MIRROR_DIR") or ""
+    if not mirror_raw:
+        for m in active_metas:
+            if m.get("mirror_dir"):
+                mirror_raw = str(m["mirror_dir"])
+                break
+
+    ddc_raw = env_vals.get("TWOM_UE_DDC_DIR", "")
+    use_mirror = (env_vals.get("TWOM_USE_WIN_MIRROR") or env_vals.get("USE_WIN_MIRROR") or "") in (
+        "1",
+        "true",
+        "True",
+        "yes",
+    )
+    playtest_config = env_vals.get("UE_PLAYTEST_CONFIG", "")
+
+    mirror_posix = win_to_posix_path(mirror_raw)
+    ddc_posix = win_to_posix_path(ddc_raw)
+
+    mirror_exists = bool(mirror_posix and mirror_posix.is_dir())
+    warm_intermediate = bool(mirror_posix and (mirror_posix / "Intermediate").is_dir())
+    warm_cooked = bool(mirror_posix and (mirror_posix / "Saved" / "Cooked").is_dir())
+    warm_ddc = bool(
+        (ddc_posix and ddc_posix.is_dir())
+        or (mirror_posix and (mirror_posix / "DerivedDataCache").is_dir())
+    )
+
+    has_uproject = any(project_dir.glob("*.uproject"))
+    has_quality_gates = (project_dir / "quality-gates" / "run_gates.py").is_file()
+    has_art_review = (project_dir / "agents" / "art-reviewer.md").is_file()
+    has_design_review = (project_dir / "agents" / "designer.md").is_file()
+    has_code_review = (project_dir / "agents" / "code-reviewer.md").is_file()
+
+    return {
+        "orchestrator_toolkit": (project_dir / "tools" / "orchestrator" / "watchdog.py").is_file(),
+        "has_uproject": has_uproject,
+        "has_quality_gates": has_quality_gates,
+        "has_art_review": has_art_review,
+        "has_design_review": has_design_review,
+        "has_code_review": has_code_review,
+        "ue_step_chaining": (project_dir / "tools" / "ue_import" / "run_ue_steps.py").is_file(),
+        "mirror_script": (project_dir / "tools" / "orchestrator" / "sync_win_mirror.sh").is_file(),
+        "mirror_configured": bool(mirror_raw),
+        "mirror_enabled": use_mirror,
+        "mirror_dir": mirror_raw,
+        "mirror_exists": mirror_exists,
+        "warm_intermediate": warm_intermediate,
+        "warm_cooked": warm_cooked,
+        "warm_ddc": warm_ddc,
+        "ddc_dir": ddc_raw,
+        "playtest_config": playtest_config or ("Development" if has_uproject else ""),
+        "batch_playtest": (project_dir / "tests" / "playtest" / "run_playtests.py").is_file(),
+    }
+
+
+def get_worktrees(project_dir: Path) -> list[dict[str, str]]:
+    if not is_git_repo(project_dir):
+        return []
+    out = run_cmd(["git", "-C", str(project_dir), "worktree", "list", "--porcelain"])
+    worktrees: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for line in out.splitlines():
+        if not line.strip():
+            if cur:
+                worktrees.append(cur)
+                cur = {}
+            continue
+        if line.startswith("worktree "):
+            cur["path"] = line[len("worktree "):].strip()
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD "):].strip()
+        elif line.startswith("branch "):
+            ref = line[len("branch "):].strip()
+            cur["branch"] = ref.removeprefix("refs/heads/")
+        elif line == "detached":
+            cur["branch"] = "(detached)"
+    if cur:
+        worktrees.append(cur)
+    return worktrees
+
+
+def detect_versions(project_dir: Path, orch_dir: Path, worktrees: list[dict[str, str]]) -> list[str]:
+    versions: set[str] = set()
+    if orch_dir.is_dir():
+        for entry in orch_dir.iterdir():
+            if entry.is_dir() and VERSION_DIR_RE.match(entry.name):
+                versions.add(entry.name)
+    for wt in worktrees:
+        m = re.match(r"^(v\d+\.\d+\.\d+)-", wt.get("branch", ""))
+        if m:
+            versions.add(m.group(1))
+    specs_dir = project_dir / "docs" / "specs"
+    if specs_dir.is_dir():
+        for f in specs_dir.glob("v*-technical-spec.md"):
+            m = re.match(r"^(v\d+\.\d+\.\d+)-technical-spec\.md$", f.name)
+            if m:
+                versions.add(m.group(1))
+
+    def ver_key(v: str) -> tuple[int, ...]:
+        nums = re.findall(r"\d+", v)
+        return tuple(int(x) for x in nums) if nums else (0,)
+
+    return sorted(versions, key=ver_key, reverse=True)
+
+
+def read_tech_spec_text(project_dir: Path, worktrees: list[dict[str, str]], version: str) -> tuple[str | None, str]:
+    rel_candidates = (
+        Path("docs") / "specs" / f"{version}-technical-spec.md",
+        Path("docs") / "specs" / f"{version}-spec.md",
+        Path("specs") / f"{version}-technical-spec.md",
+    )
+    candidates: list[Path] = []
+    for rel in rel_candidates:
+        for wt in worktrees:
+            br = wt.get("branch", "")
+            if br in (f"{version}-impl", f"{version}-spec") or br.startswith(f"{version}-"):
+                candidates.append(Path(wt["path"]) / rel)
+        candidates.append(project_dir / rel)
+
+    for p in candidates:
+        if p.is_file():
+            try:
+                return str(p), p.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    if is_git_repo(project_dir):
+        for ref in (f"{version}-impl", f"{version}-spec", "main", "HEAD"):
+            for rel in rel_candidates:
+                rel_posix = rel.as_posix()
+                out = run_cmd(
+                    ["git", "-C", str(project_dir), "show", f"{ref}:{rel_posix}"],
+                    timeout=3.0,
+                )
+                if out and "## Implementation Tickets" in out:
+                    return f"git:{ref}:{rel_posix}", out
+    return None, ""
+
+
+def strip_md_links(text: str) -> str:
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = text.replace("`", "").replace("**", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_tech_spec(spec_text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse ## Implementation Tickets and ### Execution Plan from a technical spec."""
+    if not spec_text:
+        return [], []
+
+    lines = spec_text.splitlines()
+    tickets: list[dict[str, Any]] = []
+    groups: list[dict[str, Any]] = []
+
+    in_tickets = False
+    in_exec_plan = False
+
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"^##\s+Implementation Tickets\b", stripped, re.I):
+            in_tickets = True
+            in_exec_plan = False
+            continue
+        if in_tickets and re.match(r"^###\s+Execution Plan\b", stripped, re.I):
+            in_tickets = False
+            in_exec_plan = True
+            continue
+        if (in_tickets or in_exec_plan) and re.match(r"^##\s+", stripped):
+            in_tickets = False
+            in_exec_plan = False
+            continue
+
+        if in_tickets and stripped.startswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) >= 5:
+                tid = strip_md_links(cells[0])
+                if TICKET_ID_RE.match(tid):
+                    title = strip_md_links(cells[1])
+                    owner = strip_md_links(cells[2])
+                    scope_raw = strip_md_links(cells[3])
+                    deps_raw = strip_md_links(cells[4])
+                    deps = [d for d in re.findall(r"\b[A-Z]{2,10}-\d+\b", deps_raw) if d != tid]
+                    acs = re.findall(r"\b(?:AC|F|ART|REQ)-\d+\b", cells[5]) if len(cells) > 5 else []
+                    checks = (
+                        re.findall(r"\b(?:T-CORE|T-ENG|T-TOOL|LINT-ART|PT|TEST|QA|CHK)-\d+\b", cells[6])
+                        if len(cells) > 6
+                        else []
+                    )
+                    tickets.append({
+                        "id": tid,
+                        "title": title,
+                        "owner": owner,
+                        "scope": scope_raw[:420] + ("..." if len(scope_raw) > 420 else ""),
+                        "depends_on": deps,
+                        "acs_count": len(set(acs)),
+                        "checks": sorted(set(checks))[:12],
+                        "owns": [],
+                        "shared_edits": [],
+                        "hardware_notes": "",
+                        "verification_cmd": "",
+                    })
+
+        if in_exec_plan and stripped.startswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if len(cells) >= 3:
+                gname = strip_md_links(cells[0])
+                if re.match(r"^(?:Group|Stage|Wave|Phase)\s+\d+", gname, re.I):
+                    gtickets = re.findall(r"\b[A-Z]{2,10}-\d+\b", cells[1])
+                    parallel = cells[2].strip().lower() in ("yes", "true", "parallel")
+                    notes = strip_md_links(cells[3]) if len(cells) > 3 else ""
+                    groups.append({
+                        "name": gname,
+                        "tickets": gtickets,
+                        "parallel": parallel,
+                        "notes": notes[:280] + ("..." if len(notes) > 280 else ""),
+                    })
+
+    return tickets, groups
+
+
+def enrich_tickets_with_toolkit(
+    project_dir: Path,
+    spec_path: str | None,
+    spec_text: str,
+    spec_tickets: list[dict[str, Any]],
+) -> tuple[list[Any], dict[str, Any] | None]:
+    """Use the project's tools/orchestrator/build_ticket_brief.py when available for exact Owns/Shared edits."""
+    mods = load_orchestrator_modules(project_dir)
+    if not mods or not spec_text:
+        return [], mods
+
+    brief_mod = mods["brief"]
+    tmp_path: Path | None = None
+    try:
+        if spec_path and not spec_path.startswith("git:") and Path(spec_path).is_file():
+            target = Path(spec_path)
+        else:
+            with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8", delete=False) as tf:
+                tf.write(spec_text)
+                tmp_path = Path(tf.name)
+            target = tmp_path
+
+        parsed_specs = brief_mod.parse_technical_spec_tickets(target)
+        by_id = {t.ticket_id: t for t in parsed_specs}
+        for t in spec_tickets:
+            ps = by_id.get(t["id"])
+            if ps:
+                t["owns"] = list(ps.owns)
+                t["shared_edits"] = list(ps.shared_edits)
+                t["hardware_notes"] = ps.hardware_notes
+                t["verification_cmd"] = ps.verification_cmd
+                t["role_key"] = ps.role_key
+        return parsed_specs, mods
+    except Exception:
+        return [], mods
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def parse_log_metadata(
+    log_path: Path,
+    orch_dir: Path,
+    exit_markers: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Extract dispatch header and exit footer from orchestrator child logs (v5.0 & v5.1+ formats)."""
+    stat = log_path.stat()
+    size = stat.st_size
+    head_text = ""
+    tail_text = ""
+    try:
+        with log_path.open("rb") as f:
+            head_text = f.read(4096).decode("utf-8", errors="replace")
+            if size > 4096:
+                f.seek(max(0, size - 4096))
+                tail_text = f.read(4096).decode("utf-8", errors="replace")
+            else:
+                tail_text = head_text
+    except Exception:
+        pass
+
+    def find_field(text: str, key: str) -> str | None:
+        m = re.search(rf"^{re.escape(key)}:\s*(.+)$", text, re.M)
+        return m.group(1).strip() if m else None
+
+    ticket_id = find_field(head_text, "Ticket ID")
+    if not ticket_id:
+        m = re.match(r"^([A-Z0-9][A-Z0-9._-]+?)-\d{8}-\d{6}\.log$", log_path.name)
+        ticket_id = m.group(1) if m else log_path.stem
+
+    dispatch_utc = find_field(head_text, "Dispatch UTC")
+    run_id = find_field(head_text, "Run ID") or log_path.stem
+    attempt_str = find_field(head_text, "Attempt")
+    role_raw = find_field(head_text, "Role Profile") or ""
+    runtime_raw = find_field(head_text, "Runtime") or ""
+    model_raw = find_field(head_text, "Model Route") or ""
+    branch = find_field(head_text, "Branch")
+    worktree = find_field(head_text, "Worktree")
+    base_sha = find_field(head_text, "Base SHA") or ""
+
+    role = ""
+    if role_raw:
+        paren_m = re.search(r"\(([^)]+)\)", role_raw)
+        if "/" in role_raw and paren_m:
+            role = paren_m.group(1).strip()
+        else:
+            role = role_raw.split("(")[0].strip()
+
+    runtime = ""
+    provider = ""
+    model = ""
+    thinking = ""
+    if runtime_raw:
+        rm = RUNTIME_LINE_RE.match(runtime_raw.strip())
+        if rm:
+            runtime = rm.group("runtime") or ""
+            meta_str = rm.group("meta") or ""
+            pm = re.search(r"provider=([^,\s)]+)", meta_str)
+            mm = re.search(r"model=([^,\s)]+)", meta_str)
+            tm = re.search(r"thinking=([^,\s)]+)", meta_str)
+            if pm:
+                provider = pm.group(1)
+            if mm:
+                model = mm.group(1)
+            if tm:
+                thinking = tm.group(1)
+    if not model and model_raw:
+        prov_match = re.search(r"--provider\s+([^\s]+)", model_raw)
+        if prov_match:
+            provider = prov_match.group(1)
+        model_match = re.search(r"--model\s+([^\s]+)", model_raw)
+        model = model_match.group(1) if model_match else model_raw.split("(")[0].strip()
+        think_match = re.search(r"--thinking\s+([^\s]+)", model_raw)
+        if think_match:
+            thinking = think_match.group(1)
+
+    exit_code: int | None = None
+    completed_utc: str | None = None
+
+    footer_matches = list(EXIT_FOOTER_RE.finditer(tail_text))
+    if footer_matches:
+        last_m = footer_matches[-1]
+        try:
+            exit_code = int(last_m.group(1))
+        except ValueError:
+            exit_code = None
+        completed_utc = last_m.group(2).strip()
+    else:
+        exit_code_str = find_field(tail_text, "Exit Code")
+        completed_utc = find_field(tail_text, "Completed UTC")
+        if exit_code_str is not None:
+            try:
+                exit_code = int(exit_code_str)
+            except ValueError:
+                exit_code = None
+
+    if exit_code is None and exit_markers and ticket_id in exit_markers:
+        em = exit_markers[ticket_id]
+        if em.get("run_id") == run_id or str(log_path) == str(em.get("log_file", "")):
+            if isinstance(em.get("exit_code"), int):
+                exit_code = em["exit_code"]
+            if not completed_utc and em.get("completed_utc"):
+                completed_utc = str(em["completed_utc"])
+
+    start_ts = parse_iso_utc(dispatch_utc)
+    end_ts = parse_iso_utc(completed_utc)
+    duration_sec = int(end_ts - start_ts) if (start_ts and end_ts and end_ts >= start_ts) else None
+
+    try:
+        rel_log = str(log_path.relative_to(orch_dir))
+    except ValueError:
+        rel_log = log_path.name
+
+    return {
+        "ticket_id": ticket_id,
+        "run_id": run_id,
+        "attempt": attempt_str or "",
+        "role": role,
+        "runtime": runtime,
+        "provider": provider,
+        "model": model,
+        "thinking": thinking,
+        "branch": branch or "",
+        "worktree": worktree or "",
+        "base_sha": base_sha,
+        "dispatch_utc": dispatch_utc,
+        "completed_utc": completed_utc,
+        "duration_sec": duration_sec,
+        "exit_code": exit_code,
+        "size_bytes": size,
+        "mtime": stat.st_mtime,
+        "rel_path": rel_log,
+    }
+
+
+def get_worktree_git_info(
+    project_dir: Path,
+    wt_path: Path | None,
+    branch_name: str,
+    base_sha: str | None = None,
+) -> dict[str, Any]:
+    changes: list[dict[str, str]] = []
+    has_wt = bool(wt_path and wt_path.is_dir())
+    if has_wt and wt_path is not None:
+        status_out = run_cmd(["git", "-C", str(wt_path), "status", "--short"], timeout=3.0)
+        for line in status_out.splitlines():
+            if len(line) >= 4:
+                code = line[:2].strip() or "?"
+                fpath = line[3:].strip()
+                changes.append({"status": code, "path": fpath})
+
+    if not has_wt and not is_git_repo(project_dir):
+        return {"exists": False}
+
+    git_root = str(wt_path) if has_wt else str(project_dir)
+    ref = "HEAD" if has_wt else branch_name
+    log_out = run_cmd(["git", "-C", git_root, "log", "--format=%h|%s|%ci", "-n", "5", ref], timeout=3.0)
+    commits: list[dict[str, str]] = []
+    for line in log_out.splitlines():
+        parts = line.split("|", 2)
+        if len(parts) == 3:
+            commits.append({"sha": parts[0], "subject": parts[1], "date": parts[2]})
+
+    if not has_wt and not commits:
+        return {"exists": False}
+
+    ahead_count = 0
+    if base_sha:
+        cnt = run_cmd(["git", "-C", git_root, "rev-list", "--count", f"{base_sha}..{ref}"], timeout=3.0).strip()
+        if cnt.isdigit():
+            ahead_count = int(cnt)
+
+    return {
+        "exists": True,
+        "dirty_count": len(changes),
+        "changes": changes[:80],
+        "commits": commits,
+        "ahead_count": ahead_count,
+    }
+
+
+def get_live_processes(project_name: str) -> list[dict[str, Any]]:
+    out = run_cmd(["ps", "-eo", "pid,ppid,pcpu,pmem,etime,tty,args"], timeout=3.0)
+    procs: list[dict[str, Any]] = []
+    role_tokens = (
+        "implementer",
+        "designer",
+        "technical-artist",
+        "character-artist",
+        "art-reviewer",
+        "code-reviewer",
+        "art-auditor",
+        "software-architect",
+        "product-manager",
+        "reviewer",
+        "qa",
+    )
+    orch_cli_tokens = (
+        "orchestrator/dispatch.py",
+        "orchestrator/audit.py",
+        "orchestrator/build_ticket_brief.py",
+    )
+    pipeline_tokens = (
+        "sync_win_mirror.sh",
+        "run_ue_steps.py",
+        "run_playtests.py",
+        "build_all_meshes.py",
+        "pack_pbr_maps.py",
+        "render_contact_sheets.py",
+        "verify-all.sh",
+        "run_gates.py",
+    )
+
+    my_pid = os.getpid()
+    proj_low = project_name.lower()
+
+    for line in out.splitlines()[1:]:
+        parts = line.strip().split(None, 6)
+        if len(parts) < 7:
+            continue
+        pid_s, ppid_s, cpu, mem, etime, tty, args = parts
+        if not pid_s.isdigit() or int(pid_s) == my_pid:
+            continue
+        low = args.lower()
+        kind = None
+        if "subagent_watchdog.py" in low or "orchestrator/watchdog.py" in low or ("watchdog.py" in low and "run" in low):
+            kind = "watchdog"
+        elif any(tok in low for tok in orch_cli_tokens):
+            kind = "orchestrator_cli"
+        elif any(tok in low for tok in pipeline_tokens):
+            kind = "pipeline_worker"
+        elif "pi-profile" in low and any(r in low for r in role_tokens):
+            kind = "subagent"
+        elif "orchestrator child exit" in low or "__prompt_placeholder__" in low or (proj_low and proj_low in low and "agent-workflow-monitor" not in low):
+            kind = "subagent_wrapper"
+        elif (
+            re.search(r"(^|/)(pi|claude|codex)(\s|$)", low)
+            or "pi-profile" in low
+            or "agy acp" in low
+        ):
+            kind = "agent_runtime"
+
+        if kind:
+            short_cmd = args if len(args) <= 140 else args[:137] + "..."
+            procs.append({
+                "pid": int(pid_s),
+                "ppid": int(ppid_s) if ppid_s.isdigit() else 0,
+                "cpu": float(cpu),
+                "mem": float(mem),
+                "etime": etime,
+                "tty": tty,
+                "kind": kind,
+                "cmd": short_cmd,
+            })
+    return procs
+
+
+def evaluate_watchdog_health(orch_dir: Path, status_json: dict[str, Any], now: float) -> dict[str, Any]:
+    """Evaluate watchdog liveness and heartbeat freshness matching watchdog v5.0/v5.1 rules."""
+    state = str(status_json.get("state") or "OFFLINE")
+    version = str(status_json.get("version") or "")
+    interval_sec = int(status_json.get("interval_sec") or 30)
+    updated_utc = status_json.get("updated_utc")
+    updated_ts = parse_iso_utc(updated_utc)
+    age_sec = int(max(0.0, now - updated_ts)) if updated_ts is not None else None
+
+    pid = int(status_json.get("watchdog_pid") or 0)
+    pid_path = orch_dir / "watchdog.pid"
+    if pid_path.is_file():
+        try:
+            parts = pid_path.read_text(encoding="utf-8", errors="replace").strip().split()
+            if parts and parts[0].isdigit():
+                pid = int(parts[0])
+        except OSError:
+            pass
+
+    alive = pid_alive(pid) if pid > 0 else False
+    stale_limit = 2 * max(1, interval_sec) + 5
+    stale = bool(state == "RUNNING" and (age_sec is None or age_sec > stale_limit))
+    healthy = bool(state == "RUNNING" and alive and not stale)
+
+    reason = "healthy"
+    if state != "RUNNING":
+        reason = state.lower()
+    elif not alive:
+        reason = f"pid {pid} not alive"
+    elif stale:
+        reason = f"heartbeat stale ({age_sec}s > {stale_limit}s)"
+
+    return {
+        "healthy": healthy,
+        "stale": stale,
+        "pid_alive": alive,
+        "pid": pid,
+        "state": state,
+        "version": version,
+        "interval_sec": interval_sec,
+        "age_sec": age_sec,
+        "reason": reason,
+        "win_probe_ok": status_json.get("win_probe_ok", True),
+        "crash_dialogs": status_json.get("crash_dialogs") or [],
+    }
+
+
+def find_brief_file(orch_dir: Path, version: str, ticket_id: str, active_meta: dict[str, Any] | None) -> tuple[str | None, int]:
+    """Locate compiled Ticket Context Packet markdown for a ticket."""
+    candidates: list[Path] = []
+    if active_meta and active_meta.get("brief_file"):
+        candidates.append(Path(str(active_meta["brief_file"])))
+    briefs_dir = orch_dir / version / "briefs"
+    candidates.append(briefs_dir / f"{ticket_id}.md")
+    if briefs_dir.is_dir():
+        for p in sorted(briefs_dir.glob(f"{ticket_id}*.md")):
+            candidates.append(p)
+
+    orch_resolved = orch_dir.resolve()
+    for p in candidates:
+        if p.is_file():
+            try:
+                rel = str(p.resolve().relative_to(orch_resolved))
+                return rel, p.stat().st_size
+            except Exception:
+                continue
+    return None, 0
+
+
+def match_post_impl_stage(ticket_id: str, version: str) -> str | None:
+    """Map real orchestrator post-impl run IDs (e.g. CODE-REVIEW-v0.2.0) to canonical milestone nodes."""
+    up = ticket_id.upper()
+    v_up = version.upper()
+    if up in ("STAGE1-GATES", "QUALITY-GATES", f"QUALITY-GATES-{v_up}"):
+        return "STAGE1-GATES"
+    if (
+        up in ("REVIEW-DESIGN", "DESIGN-REVIEW", f"DESIGN-REVIEW-{v_up}", f"REVIEW-DESIGN-{v_up}")
+        or up.startswith("DESIGN-REVIEW-")
+    ):
+        return "REVIEW-DESIGN"
+    if (
+        up in ("REVIEW-ART", "ART-REVIEW", f"ART-REVIEW-{v_up}", f"REVIEW-ART-{v_up}")
+        or up.startswith("ART-REVIEW-")
+    ):
+        return "REVIEW-ART"
+    if up in ("CODE-REVIEW", f"CODE-REVIEW-{v_up}") or up.startswith("CODE-REVIEW-"):
+        return "CODE-REVIEW"
+    return None
+
+
+def collect_state(
+    project_dir: Path,
+    project_id: str,
+    projects_list: list[dict[str, Any]],
+    requested_version: str | None = None,
+    explicit_orch_rel: str | None = None,
+) -> dict[str, Any]:
+    now = time.time()
+    cache_key = f"{project_dir}:{requested_version or 'auto'}"
+    with _CACHE_LOCK:
+        cached = _CACHE.get(cache_key)
+        if cached and (now - cached[0]) < CACHE_TTL_SEC:
+            return cached[1]
+
+    orch_dir = resolve_orch_dir(project_dir, explicit_orch_rel)
+    worktrees = get_worktrees(project_dir)
+    versions = detect_versions(project_dir, orch_dir, worktrees)
+    version = requested_version if (requested_version in versions) else (versions[0] if versions else "default")
+
+    status_json = safe_read_json(orch_dir / "status.json") or {}
+    watchdog_health = evaluate_watchdog_health(orch_dir, status_json, now)
+
+    active_meta: dict[str, dict[str, Any]] = {}
+    exit_markers: dict[str, dict[str, Any]] = {}
+    active_dir = orch_dir / "active"
+    if active_dir.is_dir():
+        for f in sorted(active_dir.glob("*.json")):
+            data = safe_read_json(f)
+            if not isinstance(data, dict):
+                continue
+            if f.name.endswith(".exit.json"):
+                tid = f.name[: -len(".exit.json")]
+                exit_markers[tid] = data
+            elif data.get("ticket_id"):
+                active_meta[str(data["ticket_id"])] = data
+
+    # Parse version logs (or root orchestrator logs if no version folder exists)
+    ver_log_dir = orch_dir / version if (orch_dir / version).is_dir() else orch_dir
+    runs_by_ticket: dict[str, list[dict[str, Any]]] = {}
+    all_runs: list[dict[str, Any]] = []
+    if ver_log_dir.is_dir():
+        for log_file in sorted(ver_log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime):
+            if log_file.name in ("health.log", "alerts.log"):
+                continue
+            meta = parse_log_metadata(log_file, orch_dir, exit_markers=exit_markers)
+            runs_by_ticket.setdefault(meta["ticket_id"], []).append(meta)
+            all_runs.append(meta)
+
+    # Parse technical spec & enrich with project's tools/orchestrator toolkit when present
+    spec_path, spec_text = read_tech_spec_text(project_dir, worktrees, version)
+    spec_tickets, spec_groups = parse_tech_spec(spec_text)
+    parsed_toolkit_specs, orch_mods = enrich_tickets_with_toolkit(project_dir, spec_path, spec_text, spec_tickets)
+
+    ticket_group_map: dict[str, dict[str, Any]] = {}
+    for idx, g in enumerate(spec_groups):
+        for tid in g["tickets"]:
+            ticket_group_map[tid] = {
+                "index": idx + 1,
+                "name": g["name"],
+                "parallel": g["parallel"],
+            }
+
+    # Find impl branch HEAD to check merged tickets
+    impl_wt = next((w for w in worktrees if w.get("branch") == f"{version}-impl"), None)
+    impl_merged_branches: set[str] = set()
+    impl_base_sha: str | None = impl_wt.get("head") if impl_wt else None
+    if not impl_base_sha and is_git_repo(project_dir):
+        sha = run_cmd(["git", "-C", str(project_dir), "rev-parse", "--verify", f"{version}-impl"], timeout=3.0).strip()
+        if sha:
+            impl_base_sha = sha
+    if impl_base_sha and is_git_repo(project_dir):
+        merged_out = run_cmd(["git", "-C", str(project_dir), "branch", "--merged", f"{version}-impl"], timeout=3.0)
+        for line in merged_out.splitlines():
+            b = line.strip().lstrip("*+ ").strip()
+            if b:
+                impl_merged_branches.add(b)
+
+    spec_ids = {t["id"] for t in spec_tickets}
+    stage_ticket_map: dict[str, str] = {}
+    extra_tickets: list[dict[str, Any]] = []
+    seen_extra: set[str] = set()
+    for tid in list(runs_by_ticket.keys()) + list(active_meta.keys()):
+        if tid in spec_ids or tid in seen_extra:
+            continue
+        stage_key = match_post_impl_stage(tid, version)
+        if stage_key:
+            stage_ticket_map[stage_key] = tid
+            continue
+        seen_extra.add(tid)
+        runs = runs_by_ticket.get(tid, [])
+        last = runs[-1] if runs else {}
+        act = active_meta.get(tid) or {}
+        extra_tickets.append({
+            "id": tid,
+            "title": f"Task / Remediation ({tid})",
+            "owner": act.get("role") or last.get("role") or "Agent",
+            "scope": "Dispatched during orchestrator run.",
+            "depends_on": [],
+            "acs_count": 0,
+            "checks": [],
+            "owns": list(act.get("owns") or []),
+            "shared_edits": list(act.get("shared_edits") or []),
+            "hardware_notes": "",
+            "verification_cmd": "",
+        })
+
+    combined_tickets = spec_tickets + extra_tickets
+    wt_by_branch = {w.get("branch", ""): w for w in worktrees}
+    status_tickets = status_json.get("tickets", {}) if isinstance(status_json, dict) else {}
+
+    nodes: list[dict[str, Any]] = []
+    node_status_map: dict[str, str] = {}
+
+    for t in combined_tickets:
+        tid = t["id"]
+        runs = runs_by_ticket.get(tid, [])
+        latest_run = runs[-1] if runs else None
+        act = active_meta.get(tid)
+        live_stat = status_tickets.get(tid) if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None
+
+        branch_name = (
+            (act or {}).get("branch")
+            or (latest_run or {}).get("branch")
+            or (f"{version}-impl-{tid}" if version != "default" else tid)
+        )
+        wt = wt_by_branch.get(branch_name)
+        wt_path = Path(wt["path"]) if wt else (Path(act["worktree"]) if act and act.get("worktree") else None)
+        base_sha = (act or {}).get("base_sha") or (latest_run or {}).get("base_sha") or impl_base_sha
+
+        git_info = get_worktree_git_info(project_dir, wt_path, branch_name, base_sha)
+
+        is_running = bool(act or live_stat)
+        has_clean_exit = bool(latest_run and latest_run.get("exit_code") == 0)
+        has_failed_exit = bool(
+            latest_run
+            and not is_running
+            and (latest_run.get("exit_code") is None or latest_run.get("exit_code") != 0)
+        )
+        is_merged = bool(
+            branch_name in impl_merged_branches
+            and has_clean_exit
+            and git_info.get("ahead_count", 0) == 0
+        )
+
+        if is_running:
+            status = "running"
+        elif is_merged:
+            status = "merged"
+        elif has_clean_exit:
+            status = "completed"
+        elif has_failed_exit:
+            status = "failed"
+        elif git_info.get("ahead_count", 0) > 0:
+            status = "completed"
+        else:
+            status = "pending"
+
+        node_status_map[tid] = status
+        grp = ticket_group_map.get(tid, {"index": len(spec_groups) + 1, "name": "Tasks / Remediation", "parallel": True})
+
+        provider = (latest_run or {}).get("provider") or ""
+        model = (latest_run or {}).get("model") or ""
+        thinking = (latest_run or {}).get("thinking") or ""
+        runtime = (latest_run or {}).get("runtime") or ""
+        role = t["owner"] or (act or {}).get("role") or (latest_run or {}).get("role") or "Agent"
+        owns = list((act or {}).get("owns") or t.get("owns") or [])
+        shared_edits = list((act or {}).get("shared_edits") or t.get("shared_edits") or [])
+        brief_rel, brief_bytes = find_brief_file(orch_dir, version, tid, act)
+
+        nodes.append({
+            "id": tid,
+            "kind": "ticket",
+            "title": t["title"],
+            "owner": role,
+            "provider": provider,
+            "model": model,
+            "thinking": thinking,
+            "runtime": runtime,
+            "scope": t["scope"],
+            "depends_on": t["depends_on"],
+            "checks": t["checks"],
+            "acs_count": t["acs_count"],
+            "owns": owns,
+            "shared_edits": shared_edits,
+            "hardware_flag": (act or {}).get("hardware_flag") or "",
+            "needs_hardware": False,
+            "next_wave": False,
+            "block_reason": "",
+            "mirror_dir": (act or {}).get("mirror_dir") or "",
+            "brief_rel_path": brief_rel,
+            "brief_bytes": brief_bytes,
+            "group_index": grp["index"],
+            "group_name": grp["name"],
+            "parallel": grp["parallel"],
+            "status": status,
+            "branch": branch_name,
+            "worktree": str(wt_path) if wt_path else "",
+            "live": live_stat,
+            "active_meta": act,
+            "runs": runs,
+            "git": git_info,
+        })
+
+    # Compute DAG streaming plan when project provides tools/orchestrator/dispatch.py
+    done_states = {"completed", "merged"}
+    dag_plan: dict[str, Any] = {
+        "next_wave": [],
+        "spec_same_group_overlaps": [],
+        "active_hardware_busy": False,
+        "ready": [],
+        "blocked": [],
+    }
+    if parsed_toolkit_specs and orch_mods:
+        try:
+            dispatch_mod = orch_mods["dispatch"]
+            merged_ids = {tid for tid, st in node_status_map.items() if st in done_states}
+            active_ids = {tid for tid, st in node_status_map.items() if st == "running"}
+            active_bounds = {
+                tid: list(meta.get("owns") or []) + list(meta.get("shared_edits") or [])
+                for tid, meta in active_meta.items()
+            }
+            active_hw_busy = any(meta.get("hardware_flag") == "GRANTED" for meta in active_meta.values())
+            dag_plan = dispatch_mod.compute_dag_plan(
+                parsed_toolkit_specs,
+                merged_ids=merged_ids,
+                active_ids=active_ids,
+                active_boundaries=active_bounds,
+                active_hw_busy=active_hw_busy,
+            )
+        except Exception:
+            pass
+
+    next_wave_map = {item["ticket_id"]: item for item in dag_plan.get("next_wave", [])}
+    ready_plan_map = {item["ticket_id"]: item for item in dag_plan.get("ready", [])}
+    blocked_plan_map = {item["ticket_id"]: item for item in dag_plan.get("blocked", [])}
+
+    for n in nodes:
+        tid = n["id"]
+        plan_entry = next_wave_map.get(tid) or ready_plan_map.get(tid)
+        if plan_entry:
+            n["needs_hardware"] = bool(plan_entry.get("needs_hardware"))
+        if tid in next_wave_map:
+            n["next_wave"] = True
+            if not n["hardware_flag"]:
+                n["hardware_flag"] = next_wave_map[tid].get("recommended_hardware_flag", "")
+
+        if n["status"] == "pending":
+            b_entry = blocked_plan_map.get(tid)
+            if b_entry and b_entry.get("reason") == "active_boundary_overlap":
+                n["status"] = "blocked"
+                conflicts = [c.get("active_ticket", "?") for c in b_entry.get("conflicts", [])]
+                n["block_reason"] = f"Owns overlap with {', '.join(conflicts)}"
+            else:
+                deps = n["depends_on"]
+                if not deps or all(node_status_map.get(d) in done_states for d in deps):
+                    n["status"] = "ready"
+                else:
+                    n["status"] = "blocked"
+            node_status_map[tid] = n["status"]
+
+    edges: list[dict[str, Any]] = []
+    for n in nodes:
+        for dep in n["depends_on"]:
+            edges.append({
+                "from": dep,
+                "to": n["id"],
+                "active": n["status"] in ("running", "ready") and node_status_map.get(dep) in done_states,
+                "done": n["status"] in done_states and node_status_map.get(dep) in done_states,
+            })
+
+    pipeline = inspect_pipeline_config(project_dir, list(active_meta.values()))
+
+    # Post-implementation review milestones (adapted dynamically to project capabilities)
+    if nodes and spec_tickets and (
+        pipeline["has_quality_gates"]
+        or pipeline["has_design_review"]
+        or pipeline["has_art_review"]
+        or pipeline["has_code_review"]
+    ):
+        all_dep_targets = {d for t in spec_tickets for d in t["depends_on"]}
+        leaf_ticket_ids = [t["id"] for t in spec_tickets if t["id"] not in all_dep_targets]
+        if not leaf_ticket_ids:
+            leaf_ticket_ids = [spec_tickets[-1]["id"]]
+        all_impl_done = all(node_status_map.get(t["id"]) in done_states for t in spec_tickets)
+
+        def build_stage_node(
+            stage_id: str,
+            title: str,
+            owner: str,
+            scope: str,
+            deps: list[str],
+            group_idx: int,
+            group_name: str,
+            parallel: bool,
+            default_branch: str,
+            prereqs_done: bool,
+        ) -> dict[str, Any]:
+            mapped_tid = stage_ticket_map.get(stage_id, stage_id)
+            runs = runs_by_ticket.get(mapped_tid, [])
+            latest = runs[-1] if runs else None
+            act = active_meta.get(mapped_tid)
+            live_stat = status_tickets.get(mapped_tid) if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None
+            br = (act or {}).get("branch") or (latest or {}).get("branch") or default_branch
+            wt = wt_by_branch.get(br)
+            wt_path = Path(wt["path"]) if wt else (Path(act["worktree"]) if act and act.get("worktree") else None)
+            git_info = (
+                get_worktree_git_info(project_dir, wt_path, br, (act or {}).get("base_sha") or impl_base_sha)
+                if (runs or act or wt)
+                else {"exists": False}
+            )
+            brief_rel, brief_bytes = find_brief_file(orch_dir, version, mapped_tid, act)
+
+            if act or live_stat:
+                st = "running"
+            elif latest and latest.get("exit_code") == 0:
+                st = "completed"
+            elif latest and (latest.get("exit_code") is None or latest.get("exit_code") != 0):
+                st = "failed"
+            elif prereqs_done:
+                st = "ready"
+            else:
+                st = "blocked"
+
+            node_status_map[stage_id] = st
+            return {
+                "id": stage_id,
+                "kind": "milestone",
+                "title": title,
+                "owner": owner,
+                "provider": (latest or {}).get("provider") or "",
+                "model": (latest or {}).get("model") or "",
+                "thinking": (latest or {}).get("thinking") or "",
+                "runtime": (latest or {}).get("runtime") or "",
+                "scope": scope,
+                "depends_on": deps,
+                "checks": [],
+                "acs_count": 0,
+                "owns": list((act or {}).get("owns") or []),
+                "shared_edits": list((act or {}).get("shared_edits") or []),
+                "hardware_flag": (act or {}).get("hardware_flag") or "",
+                "needs_hardware": False,
+                "next_wave": False,
+                "block_reason": "",
+                "mirror_dir": (act or {}).get("mirror_dir") or "",
+                "brief_rel_path": brief_rel,
+                "brief_bytes": brief_bytes,
+                "group_index": group_idx,
+                "group_name": group_name,
+                "parallel": parallel,
+                "status": st,
+                "branch": br,
+                "worktree": str(wt_path) if wt_path else "",
+                "live": live_stat,
+                "active_meta": act,
+                "runs": runs,
+                "git": git_info,
+            }
+
+        next_group_idx = len(spec_groups) + 1
+        review_nodes: list[dict[str, Any]] = []
+        stage1_ids: list[str] = []
+
+        if pipeline["has_quality_gates"]:
+            review_nodes.append(
+                build_stage_node(
+                    "STAGE1-GATES",
+                    "Deterministic Quality Gates",
+                    "Orchestrator",
+                    f"Stage 1: deterministic quality gate sweep on integrated {version}-impl commit.",
+                    leaf_ticket_ids,
+                    next_group_idx,
+                    "Stage 1: Gates & Visual Review" if (pipeline["has_design_review"] or pipeline["has_art_review"]) else "Stage 1: Quality Gates",
+                    True,
+                    f"{version}-impl",
+                    all_impl_done,
+                )
+            )
+            stage1_ids.append("STAGE1-GATES")
+
+        if pipeline["has_design_review"]:
+            review_nodes.append(
+                build_stage_node(
+                    "REVIEW-DESIGN",
+                    "Designer Visual Review",
+                    "Designer",
+                    f"Stage 1 (Parallel): visual review of {version} candidate outputs.",
+                    leaf_ticket_ids,
+                    next_group_idx,
+                    "Stage 1: Gates & Visual Review",
+                    True,
+                    f"{version}-impl",
+                    all_impl_done,
+                )
+            )
+            stage1_ids.append("REVIEW-DESIGN")
+
+        if pipeline["has_art_review"]:
+            review_nodes.append(
+                build_stage_node(
+                    "REVIEW-ART",
+                    "Cold Art Reviewer",
+                    "Art Reviewer",
+                    "Stage 1 (Parallel, Read-Only): independent likeness, framing & provenance review.",
+                    leaf_ticket_ids,
+                    next_group_idx,
+                    "Stage 1: Gates & Visual Review",
+                    True,
+                    f"{version}-impl",
+                    all_impl_done,
+                )
+            )
+            stage1_ids.append("REVIEW-ART")
+
+        prev_ids = stage1_ids or leaf_ticket_ids
+        prev_done = all(node_status_map.get(sid) in done_states for sid in prev_ids)
+        if stage1_ids:
+            next_group_idx += 1
+
+        if pipeline["has_code_review"]:
+            review_nodes.append(
+                build_stage_node(
+                    "CODE-REVIEW",
+                    f"Independent Code Reviewer ({version})",
+                    "Code Reviewer",
+                    f"Stage 2: single-pass independent code review across integrated {version}-impl diff.",
+                    prev_ids,
+                    next_group_idx,
+                    "Stage 2: Code Review",
+                    False,
+                    f"{version}-impl-code-review",
+                    prev_done,
+                )
+            )
+            prev_ids = ["CODE-REVIEW"]
+            prev_done = node_status_map.get("CODE-REVIEW") in done_states
+            next_group_idx += 1
+
+        review_nodes.append(
+            build_stage_node(
+                "RELEASE-LOCK",
+                "Final Verification & Release Gate",
+                "Orchestrator",
+                f"Final verification sweep & baseline/release lock for {version}.",
+                prev_ids,
+                next_group_idx,
+                "Release Gate",
+                False,
+                "main",
+                prev_done,
+            )
+        )
+
+        nodes.extend(review_nodes)
+        for rn in review_nodes:
+            for dep in rn["depends_on"]:
+                edges.append({
+                    "from": dep,
+                    "to": rn["id"],
+                    "active": rn["status"] in ("running", "ready") and node_status_map.get(dep) in done_states,
+                    "done": rn["status"] in done_states and node_status_map.get(dep) in done_states,
+                })
+
+    # Activity timeline
+    timeline: list[dict[str, Any]] = []
+    for r in all_runs:
+        if r.get("dispatch_utc"):
+            att = f", attempt {r['attempt']}" if r.get("attempt") else ""
+            timeline.append({
+                "time": r["dispatch_utc"],
+                "type": "dispatch",
+                "ticket": r["ticket_id"],
+                "role": r.get("role", ""),
+                "model": r.get("model", ""),
+                "message": f"Dispatched {r['ticket_id']} ({r.get('role') or 'agent'}{att})",
+            })
+        if r.get("completed_utc"):
+            ok = r.get("exit_code") == 0
+            dur = f" in {r['duration_sec']}s" if r.get("duration_sec") is not None else ""
+            timeline.append({
+                "time": r["completed_utc"],
+                "type": "complete" if ok else "fail",
+                "ticket": r["ticket_id"],
+                "role": r.get("role", ""),
+                "model": r.get("model", ""),
+                "message": f"{r['ticket_id']} exited with code {r.get('exit_code')}{dur}",
+            })
+    timeline.sort(key=lambda e: e["time"], reverse=True)
+
+    health_lines = [l for l in safe_read_tail(orch_dir / "health.log", max_lines=40).splitlines() if l.strip()]
+    alert_lines = [l for l in safe_read_tail(orch_dir / "alerts.log", max_lines=40).splitlines() if l.strip()]
+
+    ticks: list[dict[str, Any]] = []
+    for hl in health_lines:
+        m = TICK_LOG_RE.match(hl)
+        if m:
+            ticks.append({
+                "time": m.group(1),
+                "seq": int(m.group(2)),
+                "active": int(m.group(3)),
+                "win": int(m.group(4)),
+                "crash": int(m.group(5)) if m.group(5) is not None else 0,
+                "tick_ms": int(m.group(6)),
+                "win_probe_ok": (m.group(7) != "False") if m.group(7) is not None else True,
+            })
+
+    previews: list[str] = []
+    preview_dir = ver_log_dir / "previews"
+    if preview_dir.is_dir():
+        previews = [str(p.relative_to(orch_dir)) for p in sorted(preview_dir.glob("*.png"))]
+
+    ticket_nodes = [n for n in nodes if n["kind"] == "ticket"]
+    summary = {
+        "total": len(ticket_nodes),
+        "running": sum(1 for n in ticket_nodes if n["status"] == "running"),
+        "completed": sum(1 for n in ticket_nodes if n["status"] in ("completed", "merged")),
+        "ready": sum(1 for n in ticket_nodes if n["status"] == "ready"),
+        "blocked": sum(1 for n in ticket_nodes if n["status"] == "blocked"),
+        "failed": sum(1 for n in ticket_nodes if n["status"] == "failed"),
+        "next_wave": len(dag_plan.get("next_wave", [])),
+    }
+
+    payload = {
+        "server_time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "projects": projects_list,
+        "project": {
+            "id": project_id,
+            "name": project_dir.name,
+            "path": str(project_dir),
+            "orch_dir": str(orch_dir),
+            "version": version,
+            "versions": versions or [version],
+            "spec_path": str(spec_path) if spec_path else None,
+        },
+        "summary": summary,
+        "watchdog": status_json,
+        "watchdog_health": watchdog_health,
+        "pipeline": pipeline,
+        "dag_plan": {
+            "next_wave": [w.get("ticket_id") for w in dag_plan.get("next_wave", [])],
+            "spec_same_group_overlaps": dag_plan.get("spec_same_group_overlaps", []),
+            "active_hardware_busy": dag_plan.get("active_hardware_busy", False),
+        },
+        "ticks": ticks,
+        "alerts": alert_lines[-20:][::-1],
+        "processes": get_live_processes(project_dir.name),
+        "worktrees": worktrees,
+        "groups": spec_groups,
+        "nodes": nodes,
+        "edges": edges,
+        "timeline": timeline[:40],
+        "previews": previews,
+    }
+
+    with _CACHE_LOCK:
+        _CACHE[cache_key] = (now, payload)
+    return payload
+
+
+class MonitorConfig:
+    def __init__(
+        self,
+        explicit_projects: list[Path],
+        scan_roots: list[Path],
+        explicit_orch_rel: str | None = None,
+    ) -> None:
+        self.explicit_projects = explicit_projects
+        self.scan_roots = scan_roots
+        self.explicit_orch_rel = explicit_orch_rel
+
+    def get_projects(self) -> list[dict[str, Any]]:
+        return discover_projects(self.explicit_projects, self.scan_roots, self.explicit_orch_rel)
+
+    def resolve_project(self, requested_id: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        projects = self.get_projects()
+        if requested_id:
+            for item in projects:
+                if item["id"] == requested_id:
+                    return item, projects
+        return projects[0], projects
+
+
+class WorkflowHandler(BaseHTTPRequestHandler):
+    config: MonitorConfig = MonitorConfig([], [])
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def send_file(self, path: Path) -> None:
+        if not path.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+            return
+        mime, _ = mimetypes.guess_type(str(path))
+        raw = path.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header(
+            "Content-Type",
+            f"{mime or 'application/octet-stream'}; charset=utf-8"
+            if (mime or "").startswith("text/") or mime == "application/javascript"
+            else (mime or "application/octet-stream"),
+        )
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _resolve_orch_file(self, project_id: str | None, rel: str) -> Path | None:
+        if not rel:
+            return None
+        proj, _ = self.config.resolve_project(project_id)
+        orch_dir = Path(proj["orch_dir"]).resolve()
+        target = (orch_dir / rel).resolve()
+        if not str(target).startswith(str(orch_dir) + os.sep) or not target.is_file():
+            return None
+        return target
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+        project_id = qs.get("project", [None])[0]
+
+        if path == "/api/projects":
+            self.send_json({"projects": self.config.get_projects()})
+            return
+
+        if path == "/api/state":
+            version = qs.get("version", [None])[0]
+            proj, projects = self.config.resolve_project(project_id)
+            data = collect_state(
+                Path(proj["path"]),
+                project_id=proj["id"],
+                projects_list=projects,
+                requested_version=version,
+                explicit_orch_rel=self.config.explicit_orch_rel,
+            )
+            self.send_json(data)
+            return
+
+        if path == "/api/log":
+            rel = qs.get("file", [""])[0]
+            tail = min(int(qs.get("tail", ["200"])[0] or 200), 1000)
+            target = self._resolve_orch_file(project_id, rel)
+            if target is None:
+                self.send_json({"error": "Log file not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            content = safe_read_tail(target, max_lines=tail)
+            self.send_json({
+                "file": rel,
+                "size_bytes": target.stat().st_size,
+                "content": content,
+            })
+            return
+
+        if path == "/api/brief":
+            rel = qs.get("file", [""])[0]
+            target = self._resolve_orch_file(project_id, rel)
+            if target is None:
+                self.send_json({"error": "Brief file not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            content, truncated = safe_read_head(target, max_bytes=131072)
+            self.send_json({
+                "file": rel,
+                "size_bytes": target.stat().st_size,
+                "truncated": truncated,
+                "content": content,
+            })
+            return
+
+        if path == "/" or path == "/index.html":
+            self.send_file(APP_DIR / "index.html")
+            return
+
+        if path in ("/styles.css", "/app.js"):
+            self.send_file(APP_DIR / path.lstrip("/"))
+            return
+
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Project-Agnostic Agent Workflow Monitor")
+    parser.add_argument(
+        "--project",
+        action="append",
+        default=[],
+        help="Explicit project repository directory to monitor (repeatable). Falls back to PROJECT_DIR env var.",
+    )
+    parser.add_argument(
+        "--scan-root",
+        action="append",
+        default=[],
+        help="Directory to scan for Git repositories with orchestrator sessions (repeatable). Falls back to WORKFLOW_SCAN_ROOTS (colon-separated) or ~/projects.",
+    )
+    parser.add_argument(
+        "--orch-dir",
+        default=os.environ.get("WORKFLOW_ORCH_DIR") or None,
+        help="Optional relative or absolute path override for the orchestrator runtime directory.",
+    )
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8765)
+    return parser
+
+
+def resolve_cli_paths(args: argparse.Namespace) -> tuple[list[Path], list[Path]]:
+    explicit_projects = [Path(p).expanduser().resolve() for p in args.project if p]
+    env_project = os.environ.get("WORKFLOW_PROJECT_DIR") or os.environ.get("PROJECT_DIR")
+    if env_project and not explicit_projects:
+        explicit_projects.append(Path(env_project).expanduser().resolve())
+
+    scan_roots = [Path(r).expanduser().resolve() for r in args.scan_root if r]
+    env_roots = os.environ.get("WORKFLOW_SCAN_ROOTS", "")
+    if env_roots and not scan_roots:
+        for tok in env_roots.split(os.pathsep):
+            if tok.strip():
+                scan_roots.append(Path(tok.strip()).expanduser().resolve())
+
+    if not explicit_projects and not scan_roots:
+        default_projects_dir = Path.home() / "projects"
+        if default_projects_dir.is_dir():
+            scan_roots.append(default_projects_dir.resolve())
+        else:
+            scan_roots.append(Path.cwd().resolve())
+
+    return explicit_projects, scan_roots
+
+
+def main() -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    explicit_projects, scan_roots = resolve_cli_paths(args)
+
+    WorkflowHandler.config = MonitorConfig(
+        explicit_projects=explicit_projects,
+        scan_roots=scan_roots,
+        explicit_orch_rel=args.orch_dir,
+    )
+    projects = WorkflowHandler.config.get_projects()
+    watched_summary = ", ".join(f"{p['name']} ({p['path']})" for p in projects)
+
+    server = ThreadingHTTPServer((args.host, args.port), WorkflowHandler)
+    print(
+        f"Agent Workflow Monitor listening on http://localhost:{args.port} (projects: {watched_summary})",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

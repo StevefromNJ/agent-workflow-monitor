@@ -1,0 +1,847 @@
+(() => {
+  const state = {
+    data: null,
+    projectId: null,
+    version: null,
+    selectedId: null,
+    selectedLogFile: null,
+    selectedBriefFile: null,
+    inspDocMode: "log",
+    logContent: "",
+    briefContent: "",
+    autoRefresh: true,
+    timer: null,
+    lastUpdatedAt: null,
+    bottomCollapsed: false,
+  };
+
+  const els = {
+    projectName: document.getElementById("project-name"),
+    projectSubtitle: document.getElementById("project-subtitle"),
+    watchdogDot: document.getElementById("watchdog-dot"),
+    projectSelect: document.getElementById("project-select"),
+    versionSelect: document.getElementById("version-select"),
+    summaryPills: document.getElementById("summary-pills"),
+    updatedLabel: document.getElementById("updated-label"),
+    autoRefresh: document.getElementById("auto-refresh"),
+    btnRefresh: document.getElementById("btn-refresh"),
+    hubWatchdog: document.getElementById("hub-watchdog"),
+    hubActive: document.getElementById("hub-active"),
+    hubWin: document.getElementById("hub-win"),
+    hubPipeline: document.getElementById("hub-pipeline"),
+    hubDisk: document.getElementById("hub-disk"),
+    dagStage: document.getElementById("dag-stage"),
+    dagEdges: document.getElementById("dag-edges"),
+    dagColumns: document.getElementById("dag-columns"),
+    inspector: document.getElementById("inspector"),
+    inspId: document.getElementById("insp-id"),
+    inspTitle: document.getElementById("insp-title"),
+    inspBody: document.getElementById("insp-body"),
+    btnCloseInspector: document.getElementById("btn-close-inspector"),
+    tabsBody: document.getElementById("tabs-body"),
+    btnToggleBottom: document.getElementById("btn-toggle-bottom"),
+    tabTimeline: document.getElementById("tab-timeline"),
+    tabWatchdog: document.getElementById("tab-watchdog"),
+    tabProcesses: document.getElementById("tab-processes"),
+  };
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtDuration(sec) {
+    if (sec == null || Number.isNaN(sec)) return "--";
+    sec = Math.max(0, Math.floor(sec));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return `${h}h ${m}m ${s}s`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+
+  function fmtBytes(b) {
+    if (b == null) return "--";
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function roleClass(role) {
+    const r = (role || "").toLowerCase();
+    if (r.includes("implementer") || r.includes("engineer") || r.includes("dev")) return "role-implementer";
+    if (r.includes("designer")) return "role-designer";
+    if (r.includes("character")) return "role-character-artist";
+    if (r.includes("technical")) return "role-technical-artist";
+    if (r.includes("code") && r.includes("review")) return "role-code-reviewer";
+    if (r.includes("reviewer") || r.includes("auditor") || r.includes("qa")) return "role-art-reviewer";
+    if (r.includes("orchestrator")) return "role-orchestrator";
+    return "";
+  }
+
+  function formatModelLabel(model, thinking, provider) {
+    if (!model) return "";
+    const base = provider ? `${provider}/${model}` : model;
+    return thinking ? `${base} (${thinking})` : base;
+  }
+
+  function buildQuery(params) {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v != null && v !== "") qs.set(k, String(v));
+    }
+    const str = qs.toString();
+    return str ? `?${str}` : "";
+  }
+
+  async function fetchState() {
+    const url = `/api/state${buildQuery({ project: state.projectId, version: state.version })}`;
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      state.data = data;
+      state.projectId = data.project.id;
+      state.version = data.project.version;
+      state.lastUpdatedAt = Date.now();
+
+      if (!state.selectedId && data.nodes && data.nodes.length) {
+        const running = data.nodes.find((n) => n.status === "running");
+        if (running) {
+          state.selectedId = running.id;
+        }
+      }
+
+      renderAll();
+
+      if (state.selectedId) {
+        const node = data.nodes.find((n) => n.id === state.selectedId);
+        if (node) {
+          if (state.inspDocMode === "brief" && node.brief_rel_path) {
+            await fetchBrief(node.brief_rel_path);
+          } else if (node.runs && node.runs.length) {
+            const targetLog = state.selectedLogFile || node.runs[node.runs.length - 1].rel_path;
+            await fetchLog(targetLog);
+          }
+        }
+      }
+    } catch (err) {
+      els.projectSubtitle.textContent = `Error connecting: ${err.message}`;
+    }
+  }
+
+  async function fetchLog(relPath) {
+    if (!relPath) return;
+    state.selectedLogFile = relPath;
+    try {
+      const url = `/api/log${buildQuery({ project: state.projectId, file: relPath, tail: 220 })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.logContent = data.content || "(empty log)";
+      if (state.inspDocMode === "log") {
+        const logEl = document.getElementById("insp-log-box");
+        if (logEl) {
+          const wasAtBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < 40;
+          logEl.textContent = state.logContent;
+          if (wasAtBottom) logEl.scrollTop = logEl.scrollHeight;
+        }
+      }
+    } catch {
+      // ignore transient log fetch errors
+    }
+  }
+
+  async function fetchBrief(relPath) {
+    if (!relPath) return;
+    state.selectedBriefFile = relPath;
+    try {
+      const url = `/api/brief${buildQuery({ project: state.projectId, file: relPath })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.briefContent = data.content || "(empty brief)";
+      if (state.inspDocMode === "brief") {
+        const boxEl = document.getElementById("insp-log-box");
+        if (boxEl) {
+          boxEl.textContent = state.briefContent;
+        }
+      }
+    } catch {
+      // ignore transient brief fetch errors
+    }
+  }
+
+  function renderAll() {
+    const d = state.data;
+    if (!d) return;
+
+    // Header
+    els.projectName.textContent = d.project.name;
+    const pipe = d.pipeline || {};
+    const toolkitTag = pipe.orchestrator_toolkit ? "  •  DAG Toolkit" : "";
+    els.projectSubtitle.textContent = `${d.project.path}  •  ${d.project.version}${toolkitTag}`;
+
+    const wd = d.watchdog || {};
+    const wdh = d.watchdog_health || {};
+    const wdAlive = Boolean(wdh.healthy);
+    els.watchdogDot.classList.toggle("alive", wdAlive);
+
+    // Project dropdown (visible when > 1 project discovered)
+    const projects = d.projects || [];
+    if (projects.length > 1) {
+      els.projectSelect.style.display = "";
+      const projKey = projects.map((p) => `${p.id}:${p.active_count}:${p.watchdog_healthy}`).join("|");
+      if (els.projectSelect.dataset.key !== projKey) {
+        els.projectSelect.dataset.key = projKey;
+        els.projectSelect.innerHTML = projects
+          .map((p) => {
+            const indicator = p.active_count > 0 ? ` (${p.active_count} active)` : p.watchdog_healthy ? " (live)" : "";
+            return `<option value="${esc(p.id)}" ${p.id === d.project.id ? "selected" : ""}>${esc(p.name)}${esc(indicator)}</option>`;
+          })
+          .join("");
+      } else {
+        els.projectSelect.value = d.project.id;
+      }
+    } else {
+      els.projectSelect.style.display = "none";
+    }
+
+    // Version dropdown
+    const versions = d.project.versions || [];
+    const verKey = versions.join("|");
+    if (els.versionSelect.dataset.key !== verKey) {
+      els.versionSelect.dataset.key = verKey;
+      els.versionSelect.innerHTML = versions
+        .map((v) => `<option value="${esc(v)}" ${v === d.project.version ? "selected" : ""}>${esc(v)}</option>`)
+        .join("");
+    } else {
+      els.versionSelect.value = d.project.version;
+    }
+
+    // Summary pills
+    const s = d.summary || {};
+    els.summaryPills.innerHTML = `
+      <span class="stat-pill running">${s.running || 0} Running</span>
+      <span class="stat-pill completed">${s.completed || 0} / ${s.total || 0} Done</span>
+      <span class="stat-pill">${s.ready || 0} Ready${s.next_wave ? ` (${s.next_wave} Wave)` : ""}</span>
+      ${s.failed ? `<span class="stat-pill failed">${s.failed} Failed</span>` : ""}
+    `;
+
+    // Hub strip: Watchdog
+    const verLabel = wdh.version ? `v${wdh.version} ` : "";
+    if (wd.state) {
+      const staleNote = wdh.stale ? " [STALE]" : wdh.state === "RUNNING" && !wdh.pid_alive ? " [DEAD PID]" : "";
+      els.hubWatchdog.textContent = `${verLabel}${wd.state}${staleNote}  •  hb #${wd.heartbeat_seq ?? "--"} (${wd.tick_ms ?? "--"} ms)`;
+    } else {
+      els.hubWatchdog.textContent = "IDLE / Offline";
+    }
+
+    // Hub strip: Active Agents
+    const runningNodes = (d.nodes || []).filter((n) => n.status === "running");
+    const nextWave = (d.dag_plan && d.dag_plan.next_wave) || [];
+    if (runningNodes.length) {
+      els.hubActive.textContent = runningNodes
+        .map((n) => `${n.id}${n.hardware_flag === "GRANTED" ? " [HW]" : ""} (${n.owner})`)
+        .join(", ");
+    } else if (nextWave.length) {
+      els.hubActive.textContent = `Idle  •  Next wave: ${nextWave.join(", ")}`;
+    } else {
+      els.hubActive.textContent = "None active";
+    }
+
+    // Hub strip: External / Windows Workers
+    const crashCount = (wdh.crash_dialogs || []).length;
+    const probeWarn = wdh.win_probe_ok === false ? "  •  probe ERR" : "";
+    const crashNote = crashCount ? `  •  ${crashCount} crash dialog${crashCount === 1 ? "" : "s"}` : "";
+    els.hubWin.textContent = `${wd.win_workers ?? 0} active${wd.win_names && wd.win_names.length ? ` (${wd.win_names.join(", ")})` : ""}${crashNote}${probeWarn}`;
+
+    // Hub strip: Pipeline & Environment
+    if (els.hubPipeline) {
+      if (pipe.mirror_configured || pipe.has_uproject || pipe.ue_step_chaining) {
+        let mirrorLabel = "Direct (no mirror)";
+        if (pipe.mirror_configured) {
+          const warmParts = [
+            pipe.warm_intermediate ? "Int" : null,
+            pipe.warm_cooked ? "Cook" : null,
+            pipe.warm_ddc ? "DDC" : null,
+          ].filter(Boolean);
+          if (pipe.mirror_exists && warmParts.length) {
+            mirrorLabel = `Mirror Warm (${warmParts.join("/")})`;
+          } else if (pipe.mirror_exists) {
+            mirrorLabel = "Mirror Cold";
+          } else {
+            mirrorLabel = "Mirror Pending";
+          }
+        }
+        const extras = [
+          pipe.playtest_config || null,
+          pipe.batch_playtest ? "Batch PT" : null,
+          pipe.ue_step_chaining ? "UE-Chain" : null,
+        ].filter(Boolean);
+        els.hubPipeline.textContent = extras.length ? `${mirrorLabel}  •  ${extras.join(" · ")}` : mirrorLabel;
+      } else {
+        const wtCount = (d.worktrees || []).length;
+        const modeLabel = pipe.orchestrator_toolkit ? "DAG Toolkit" : "Log Monitor";
+        els.hubPipeline.textContent = `${modeLabel}  •  ${wtCount} worktree${wtCount === 1 ? "" : "s"}`;
+      }
+    }
+
+    // Hub strip: Disk
+    const disk = wd.disk_free_gb || {};
+    const repoGb = disk.repo != null ? `${disk.repo} GB repo` : "";
+    const buildKey = Object.keys(disk).find((k) => k !== "repo");
+    const buildGb = buildKey ? `${disk[buildKey]} GB build` : "";
+    els.hubDisk.textContent = [repoGb, buildGb].filter(Boolean).join("  •  ") || "--";
+
+    renderDAG(d);
+    renderInspector(d);
+    renderBottomTabs(d);
+    updateClock();
+  }
+
+  function renderDAG(d) {
+    const colMap = new Map();
+    for (const n of d.nodes || []) {
+      const idx = n.group_index ?? 99;
+      if (!colMap.has(idx)) {
+        colMap.set(idx, {
+          index: idx,
+          name: n.group_name || `Stage ${idx}`,
+          parallel: Boolean(n.parallel),
+          nodes: [],
+        });
+      }
+      colMap.get(idx).nodes.push(n);
+    }
+
+    const cols = Array.from(colMap.values()).sort((a, b) => a.index - b.index);
+
+    if (!cols.length) {
+      els.dagColumns.innerHTML = `<div class="empty-state" style="padding:32px;">No tasks or technical spec detected for <strong>${esc(d.project.name)}</strong> (${esc(d.project.version)}).</div>`;
+      els.dagEdges.innerHTML = "";
+      return;
+    }
+
+    els.dagColumns.innerHTML = cols
+      .map((col) => {
+        const cardsHtml = col.nodes.map((n) => renderNodeCard(n)).join("");
+        return `
+          <div class="dag-col">
+            <div class="col-header">
+              <span class="col-title">${esc(col.name)}</span>
+              ${col.parallel ? `<span class="badge-parallel">PARALLEL</span>` : ""}
+            </div>
+            <div class="col-cards ${col.parallel && col.nodes.length > 1 ? "parallel-box" : ""}">
+              ${cardsHtml}
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    els.dagColumns.querySelectorAll(".node-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const id = card.dataset.id;
+        state.selectedId = id;
+        state.selectedLogFile = null;
+        state.selectedBriefFile = null;
+        state.inspDocMode = "log";
+        state.logContent = "Loading log...";
+        state.briefContent = "Loading context packet...";
+        els.inspector.classList.remove("collapsed");
+        const node = (state.data.nodes || []).find((n) => n.id === id);
+        if (node && !(node.runs && node.runs.length) && node.brief_rel_path) {
+          state.inspDocMode = "brief";
+        }
+        renderDAG(state.data);
+        renderInspector(state.data);
+        if (node) {
+          if (state.inspDocMode === "brief" && node.brief_rel_path) {
+            fetchBrief(node.brief_rel_path);
+          } else if (node.runs && node.runs.length) {
+            fetchLog(node.runs[node.runs.length - 1].rel_path);
+          }
+        }
+      });
+    });
+
+    requestAnimationFrame(() => drawEdges(d));
+  }
+
+  function renderNodeCard(n) {
+    const selected = n.id === state.selectedId ? "selected" : "";
+    const statusLabel = n.status === "merged" ? "MERGED" : n.status.toUpperCase();
+    const lastRun = n.runs && n.runs.length ? n.runs[n.runs.length - 1] : null;
+    const live = n.live;
+    const act = n.active_meta;
+
+    const modelText = formatModelLabel(n.model, n.thinking, "");
+    const waveBadge = n.next_wave && n.status === "ready" ? `<span class="badge-wave">NEXT WAVE</span>` : "";
+    const hwBadge =
+      n.hardware_flag === "GRANTED"
+        ? `<span class="badge-hw badge-hw-granted">HW: GRANTED</span>`
+        : n.needs_hardware && n.status === "ready"
+          ? `<span class="badge-hw badge-hw-deferred">HW: DEFERRED</span>`
+          : "";
+    const alertBadge =
+      live && live.pattern_alerts && live.pattern_alerts.length
+        ? `<span class="badge-alert">${live.pattern_alerts.length} ALERT</span>`
+        : "";
+
+    let footerHtml = "";
+    if (n.status === "running" && live) {
+      const maxWall = (act && act.max_wall_sec) || 7200;
+      const pct = Math.min(100, Math.round(((live.elapsed_sec || 0) / maxWall) * 100));
+      const dirty = n.git && n.git.dirty_count ? `<span class="dirty-tag">${n.git.dirty_count} edited</span>` : `<span>clean</span>`;
+      const attemptNum = live.attempt ?? (act && act.attempt) ?? 1;
+      const rescues = live.bridge_rescues ? ` • ${live.bridge_rescues}r` : "";
+      footerHtml = `
+        <div class="live-bar-wrap"><div class="live-bar" style="width:${pct}%"></div></div>
+        <div class="footer-row">
+          <span>⏱ ${fmtDuration(live.elapsed_sec)}</span>
+          ${dirty}
+        </div>
+        <div class="footer-row">
+          <span>idle ${live.idle_sec ?? 0}s • fs ${live.fs_idle_sec ?? 0}s${rescues}</span>
+          <span>try ${attemptNum}</span>
+        </div>
+      `;
+    } else if (n.status === "completed" || n.status === "merged") {
+      const dur = lastRun && lastRun.duration_sec != null ? fmtDuration(lastRun.duration_sec) : "--";
+      const commit = n.git && n.git.commits && n.git.commits[0];
+      footerHtml = `
+        <div class="footer-row">
+          <span>✓ ${dur}</span>
+          <span>${n.runs.length} run${n.runs.length === 1 ? "" : "s"}</span>
+        </div>
+        ${commit ? `<div class="commit-tag" title="${esc(commit.subject)}">${esc(commit.sha)} ${esc(commit.subject)}</div>` : ""}
+      `;
+    } else if (n.status === "failed") {
+      footerHtml = `
+        <div class="footer-row">
+          <span style="color:var(--failed)">Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"}</span>
+          <span>${n.runs.length} attempt${n.runs.length === 1 ? "" : "s"}</span>
+        </div>
+      `;
+    } else if (n.block_reason) {
+      footerHtml = `<div class="footer-row"><span style="color:var(--ready)">⚠ ${esc(n.block_reason)}</span></div>`;
+    } else {
+      const deps = n.depends_on && n.depends_on.length ? `← ${n.depends_on.join(", ")}` : "No dependencies";
+      footerHtml = `<div class="footer-row"><span>${esc(deps)}</span></div>`;
+    }
+
+    return `
+      <div class="node-card status-${esc(n.status)} kind-${esc(n.kind)} ${selected}" data-id="${esc(n.id)}">
+        <div class="node-top">
+          <span class="node-id">
+            <span class="status-dot ${esc(n.status)}"></span>
+            ${esc(n.id)}
+          </span>
+          <span class="status-pill ${esc(n.status)}">${esc(statusLabel)}</span>
+        </div>
+        <div class="node-meta-row">
+          <span class="role-badge ${roleClass(n.owner)}">${esc(n.owner)}</span>
+          ${modelText ? `<span class="model-badge">${esc(modelText)}</span>` : ""}
+          ${waveBadge}
+          ${hwBadge}
+          ${alertBadge}
+        </div>
+        <div class="node-title" title="${esc(n.title)}">${esc(n.title)}</div>
+        <div class="node-footer">${footerHtml}</div>
+      </div>
+    `;
+  }
+
+  function drawEdges(d) {
+    const stageRect = els.dagStage.getBoundingClientRect();
+    const svg = els.dagEdges;
+    svg.setAttribute("width", String(els.dagStage.scrollWidth));
+    svg.setAttribute("height", String(els.dagStage.scrollHeight));
+
+    const posMap = new Map();
+    els.dagColumns.querySelectorAll(".node-card").forEach((el) => {
+      const r = el.getBoundingClientRect();
+      posMap.set(el.dataset.id, {
+        left: r.left - stageRect.left,
+        right: r.right - stageRect.left,
+        cy: r.top - stageRect.top + r.height / 2,
+      });
+    });
+
+    const selected = state.selectedId;
+    const paths = [];
+
+    for (const e of d.edges || []) {
+      const a = posMap.get(e.from);
+      const b = posMap.get(e.to);
+      if (!a || !b) continue;
+
+      const x1 = a.right;
+      const y1 = a.cy;
+      const x2 = b.left;
+      const y2 = b.cy;
+      const dx = Math.max(36, (x2 - x1) * 0.48);
+
+      const classes = ["dag-edge"];
+      if (e.active) classes.push("active");
+      else if (e.done) classes.push("done");
+
+      if (selected) {
+        if (e.from === selected || e.to === selected) classes.push("highlight");
+        else classes.push("dim");
+      }
+
+      const dAttr = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      paths.push(`<path class="${classes.join(" ")}" d="${dAttr}" />`);
+    }
+
+    svg.innerHTML = paths.join("");
+  }
+
+  function renderInspector(d) {
+    if (!state.selectedId) return;
+    const n = (d.nodes || []).find((x) => x.id === state.selectedId);
+    if (!n) return;
+
+    els.inspId.innerHTML = `
+      <span class="status-dot ${esc(n.status)}"></span>
+      <span>${esc(n.id)}</span>
+      <span class="status-pill ${esc(n.status)}">${esc(n.status.toUpperCase())}</span>
+    `;
+    els.inspTitle.textContent = n.title;
+
+    const live = n.live;
+    const act = n.active_meta;
+    const git = n.git || {};
+    const modelText = formatModelLabel(n.model, n.thinking, n.provider) || "Pending";
+
+    let sections = "";
+
+    sections += `
+      <div class="insp-section">
+        <h3>Agent Assignment</h3>
+        <div class="kv-grid">
+          <div class="kv-item"><div class="kv-k">Role</div><div class="kv-v">${esc(n.owner)}</div></div>
+          <div class="kv-item"><div class="kv-k">Model</div><div class="kv-v">${esc(modelText)}</div></div>
+          <div class="kv-item"><div class="kv-k">Stage</div><div class="kv-v">${esc(n.group_name)}</div></div>
+          <div class="kv-item"><div class="kv-k">Branch</div><div class="kv-v">${esc(n.branch || "--")}</div></div>
+          <div class="kv-item"><div class="kv-k">Runtime / HW</div><div class="kv-v">${esc(n.runtime || "default")} • ${esc(n.hardware_flag || (n.needs_hardware ? "HW" : "CPU"))}</div></div>
+          <div class="kv-item"><div class="kv-k">Context Packet</div><div class="kv-v">${n.brief_rel_path ? fmtBytes(n.brief_bytes) : "Not built yet"}</div></div>
+        </div>
+        ${n.mirror_dir ? `<div style="margin-top:6px; font-size:11px; color:var(--text-dim);">Mirror: <code>${esc(n.mirror_dir)}</code></div>` : ""}
+      </div>
+    `;
+
+    if (live) {
+      const procSummary =
+        live.harness_count != null || live.desc_count != null
+          ? `${live.harness_count ?? 0} harness / ${live.desc_count ?? 0} desc`
+          : "--";
+      const winRescues = `${live.win_scope_workers ?? 0} ext • ${live.bridge_rescues ?? 0} rescue${(live.bridge_rescues ?? 0) === 1 ? "" : "s"}`;
+      const patAlerts =
+        live.pattern_alerts && live.pattern_alerts.length
+          ? `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Alerts: ${esc(live.pattern_alerts.join(", "))}</div>`
+          : "";
+      sections += `
+        <div class="insp-section">
+          <h3>Live Watchdog Telemetry</h3>
+          <div class="kv-grid">
+            <div class="kv-item"><div class="kv-k">Elapsed</div><div class="kv-v">${fmtDuration(live.elapsed_sec)} / ${fmtDuration(act?.max_wall_sec)}</div></div>
+            <div class="kv-item"><div class="kv-k">Idle / FS Idle</div><div class="kv-v">${live.idle_sec ?? 0}s / ${live.fs_idle_sec ?? 0}s</div></div>
+            <div class="kv-item"><div class="kv-k">Profile</div><div class="kv-v">${esc(live.profile || act?.profile || "--")}</div></div>
+            <div class="kv-item"><div class="kv-k">PID / Log</div><div class="kv-v">${live.pid ?? "--"} • ${fmtBytes(live.log_bytes)}</div></div>
+            <div class="kv-item"><div class="kv-k">Process Tree</div><div class="kv-v">${esc(procSummary)}</div></div>
+            <div class="kv-item"><div class="kv-k">Workers / Rescues</div><div class="kv-v">${esc(winRescues)}</div></div>
+          </div>
+          ${patAlerts}
+        </div>
+      `;
+    }
+
+    if ((n.owns && n.owns.length) || (n.shared_edits && n.shared_edits.length)) {
+      const ownsChips = (n.owns || []).map((p) => `<span class="chip chip-owns" title="Owns">${esc(p)}</span>`).join("");
+      const sharedChips = (n.shared_edits || [])
+        .map((p) => `<span class="chip chip-shared" title="Shared edits">shared: ${esc(p)}</span>`)
+        .join("");
+      sections += `
+        <div class="insp-section">
+          <h3>File Boundaries (Owns / Shared) <span>${(n.owns || []).length + (n.shared_edits || []).length}</span></h3>
+          <div class="chip-row">${ownsChips}${sharedChips}</div>
+        </div>
+      `;
+    }
+
+    if (git.exists && git.changes && git.changes.length) {
+      const rows = git.changes
+        .map((c) => {
+          const code = c.status;
+          const cls = code.includes("D") ? "git-D" : code.includes("A") || code.includes("?") ? "git-A" : "git-M";
+          return `<div class="file-row"><span class="git-code ${cls}">${esc(code)}</span><span>${esc(c.path)}</span></div>`;
+        })
+        .join("");
+      sections += `
+        <div class="insp-section">
+          <h3>Working Tree Changes <span>${git.dirty_count} files</span></h3>
+          <div class="file-list">${rows}</div>
+        </div>
+      `;
+    }
+
+    if (git.exists && git.commits && git.commits.length) {
+      const rows = git.commits
+        .slice(0, 4)
+        .map((c) => `<div class="file-row"><span class="commit-tag">${esc(c.sha)}</span><span>${esc(c.subject)}</span></div>`)
+        .join("");
+      sections += `
+        <div class="insp-section">
+          <h3>Recent Worktree Commits <span>${git.ahead_count || 0} ahead</span></h3>
+          <div class="file-list">${rows}</div>
+        </div>
+      `;
+    }
+
+    const hasRuns = Boolean(n.runs && n.runs.length);
+    const hasBrief = Boolean(n.brief_rel_path);
+    if (hasRuns) {
+      const activeRel = state.selectedLogFile || n.runs[n.runs.length - 1].rel_path;
+      const runItems = n.runs
+        .slice()
+        .reverse()
+        .map((r) => {
+          const isSel = r.rel_path === activeRel ? "active" : "";
+          const badge = r.exit_code === 0 ? "✓ 0" : r.exit_code == null ? "● LIVE" : `✗ ${r.exit_code}`;
+          return `
+            <div class="run-item ${isSel}" data-log="${esc(r.rel_path)}">
+              <span>${esc(r.dispatch_utc || r.run_id)}</span>
+              <span>${fmtDuration(r.duration_sec)} • ${badge}</span>
+            </div>
+          `;
+        })
+        .join("");
+
+      sections += `
+        <div class="insp-section">
+          <h3>Dispatch Runs (${n.runs.length})</h3>
+          <div class="run-list">${runItems}</div>
+        </div>
+      `;
+    }
+
+    if (hasRuns || hasBrief) {
+      const showBrief = state.inspDocMode === "brief" && hasBrief;
+      const activeFileLabel = showBrief
+        ? n.brief_rel_path.split("/").pop()
+        : (state.selectedLogFile || (hasRuns ? n.runs[n.runs.length - 1].rel_path : "")).split("/").pop();
+      const boxContent = showBrief ? state.briefContent || "Loading context packet..." : state.logContent || "Loading log...";
+      sections += `
+        <div class="insp-section">
+          <h3>
+            <span class="insp-subtabs">
+              ${hasRuns ? `<button class="insp-subtab ${!showBrief ? "active" : ""}" data-doc="log">Live Log Tail</button>` : ""}
+              ${hasBrief ? `<button class="insp-subtab ${showBrief ? "active" : ""}" data-doc="brief">Context Packet</button>` : ""}
+            </span>
+            <span>${esc(activeFileLabel)}</span>
+          </h3>
+          <pre class="log-box" id="insp-log-box">${esc(boxContent)}</pre>
+        </div>
+      `;
+    }
+
+    if (n.scope) {
+      sections += `
+        <div class="insp-section">
+          <h3>Scope Summary</h3>
+          <div style="color:var(--text-muted); font-size:12px;">${esc(n.scope)}</div>
+        </div>
+      `;
+    }
+
+    if (n.checks && n.checks.length) {
+      sections += `
+        <div class="insp-section">
+          <h3>Verification Checks</h3>
+          <div class="chip-row">${n.checks.map((c) => `<span class="chip">${esc(c)}</span>`).join("")}</div>
+        </div>
+      `;
+    }
+
+    els.inspBody.innerHTML = sections;
+
+    els.inspBody.querySelectorAll(".run-item").forEach((el) => {
+      el.addEventListener("click", () => {
+        state.inspDocMode = "log";
+        fetchLog(el.dataset.log);
+        renderInspector(state.data);
+      });
+    });
+
+    els.inspBody.querySelectorAll(".insp-subtab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.doc;
+        state.inspDocMode = mode;
+        renderInspector(state.data);
+        if (mode === "brief" && n.brief_rel_path) {
+          fetchBrief(n.brief_rel_path);
+        } else if (mode === "log" && n.runs && n.runs.length) {
+          fetchLog(state.selectedLogFile || n.runs[n.runs.length - 1].rel_path);
+        }
+      });
+    });
+  }
+
+  function renderBottomTabs(d) {
+    const tl = d.timeline || [];
+    els.tabTimeline.innerHTML = tl.length
+      ? `<div class="timeline-list">${tl
+          .map(
+            (e) => `
+          <div class="timeline-item">
+            <span class="tl-time">${esc(e.time)}</span>
+            <span class="tl-badge tl-${esc(e.type)}">${esc(e.type)}</span>
+            <span>${esc(e.message)}</span>
+            ${e.model ? `<span class="model-badge" style="margin-left:auto">${esc(e.model)}</span>` : ""}
+          </div>`
+          )
+          .join("")}</div>`
+      : `<div class="empty-state">No dispatch events recorded for ${esc(d.project.version)} yet.</div>`;
+
+    const ticks = d.ticks || [];
+    const maxTick = Math.max(1000, ...ticks.map((t) => t.tick_ms));
+    const sparkPoints = ticks
+      .map((t, i) => {
+        const x = ticks.length > 1 ? (i / (ticks.length - 1)) * 250 : 0;
+        const y = 65 - (t.tick_ms / maxTick) * 58;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(" ");
+
+    const alerts = d.alerts || [];
+    const wdh = d.watchdog_health || {};
+    const overlaps = (d.dag_plan && d.dag_plan.spec_same_group_overlaps) || [];
+    const pipe = d.pipeline || {};
+    const overlapHtml = overlaps.length
+      ? `<div style="margin-top:6px; color:var(--failed); font-size:11px;">Spec same-group overlaps: ${overlaps
+          .map((o) => `${esc(o.group)}: ${esc((o.tickets || []).join(" vs "))}`)
+          .join("; ")}</div>`
+      : "";
+
+    els.tabWatchdog.innerHTML = `
+      <div class="watchdog-grid">
+        <div>
+          <div class="hub-label" style="margin-bottom:6px">Watchdog Tick Latency (last ${ticks.length} heartbeats)</div>
+          <svg width="260" height="72" style="background:var(--bg); border:1px solid var(--border); border-radius:6px; padding:4px;">
+            <polyline fill="none" stroke="#22d3ee" stroke-width="2" points="${sparkPoints}" />
+          </svg>
+          <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">
+            Latest: ${ticks.length ? `${ticks[ticks.length - 1].tick_ms} ms (seq #${ticks[ticks.length - 1].seq})` : "--"}
+            ${wdh.version ? ` • v${esc(wdh.version)}` : ""} • ${esc(wdh.reason || "offline")}
+          </div>
+          <div style="font-size:11px; color:var(--text-dim); margin-top:3px;">
+            Runtime dir: ${esc(d.project.orch_dir || "--")}${pipe.mirror_dir ? ` • Mirror: ${esc(pipe.mirror_dir)}` : ""}
+          </div>
+          ${overlapHtml}
+        </div>
+        <div>
+          <div class="hub-label" style="margin-bottom:6px">Recent Watchdog Alerts (${alerts.length})</div>
+          <div class="alert-list">
+            ${alerts.length ? alerts.slice(0, 8).map((a) => `<div>${esc(a)}</div>`).join("") : `<span style="color:var(--completed)">No alerts logged.</span>`}
+          </div>
+        </div>
+      </div>
+    `;
+
+    const procs = d.processes || [];
+    els.tabProcesses.innerHTML = procs.length
+      ? `
+        <table class="proc-table">
+          <thead><tr><th>PID</th><th>Kind</th><th>CPU%</th><th>MEM%</th><th>Uptime</th><th>Command</th></tr></thead>
+          <tbody>
+            ${procs
+              .map(
+                (p) => `
+              <tr>
+                <td>${p.pid}</td>
+                <td><span class="chip">${esc(p.kind)}</span></td>
+                <td>${p.cpu.toFixed(1)}%</td>
+                <td>${p.mem.toFixed(1)}%</td>
+                <td>${esc(p.etime)}</td>
+                <td>${esc(p.cmd)}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>`
+      : `<div class="empty-state">No agent processes detected.</div>`;
+  }
+
+  function updateClock() {
+    if (!state.lastUpdatedAt) return;
+    const sec = Math.floor((Date.now() - state.lastUpdatedAt) / 1000);
+    els.updatedLabel.textContent = sec <= 1 ? "Updated just now" : `Updated ${sec}s ago`;
+  }
+
+  els.projectSelect.addEventListener("change", () => {
+    state.projectId = els.projectSelect.value;
+    state.version = null;
+    state.selectedId = null;
+    state.selectedLogFile = null;
+    state.selectedBriefFile = null;
+    fetchState();
+  });
+
+  els.versionSelect.addEventListener("change", () => {
+    state.version = els.versionSelect.value;
+    state.selectedId = null;
+    state.selectedLogFile = null;
+    state.selectedBriefFile = null;
+    fetchState();
+  });
+
+  els.btnRefresh.addEventListener("click", () => fetchState());
+
+  els.autoRefresh.addEventListener("change", () => {
+    state.autoRefresh = els.autoRefresh.checked;
+  });
+
+  els.btnCloseInspector.addEventListener("click", () => {
+    els.inspector.classList.add("collapsed");
+    state.selectedId = null;
+    if (state.data) renderDAG(state.data);
+  });
+
+  els.btnToggleBottom.addEventListener("click", () => {
+    state.bottomCollapsed = !state.bottomCollapsed;
+    els.tabsBody.classList.toggle("collapsed", state.bottomCollapsed);
+    els.btnToggleBottom.textContent = state.bottomCollapsed ? "▴" : "▾";
+  });
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
+      if (state.bottomCollapsed) {
+        state.bottomCollapsed = false;
+        els.tabsBody.classList.remove("collapsed");
+        els.btnToggleBottom.textContent = "▾";
+      }
+    });
+  });
+
+  window.addEventListener("resize", () => {
+    if (state.data) drawEdges(state.data);
+  });
+
+  fetchState();
+  setInterval(() => {
+    updateClock();
+    if (state.autoRefresh) fetchState();
+  }, 3000);
+  setInterval(updateClock, 1000);
+})();
