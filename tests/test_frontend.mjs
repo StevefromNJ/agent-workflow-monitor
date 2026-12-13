@@ -426,11 +426,33 @@ function createMockRuntime(customStateOverrides = {}) {
         role_key: "product-manager",
         group_index: 0,
         group_name: "Product Manager",
-        status: "completed",
+        status: "ready",
         branch: "v0.2.0-spec",
         depends_on: [],
         runs: [],
         git: { exists: false },
+        stage_details: {
+          title: "Product Manager Verification Breakdown",
+          substeps: [
+            { id: "pr-detect", label: "Detect & Grab PR", status: "completed", detail: "PR #19 (v0.2.0-spec)" },
+            { id: "cold-review", label: "Cold Review", status: "pending", detail: "Read-only review + resolve" },
+            { id: "gates", label: "Quality Gates", status: "pending", detail: "Product Spec & Art Inventory" },
+            { id: "handoff", label: "Architect Handoff", status: "pending", detail: "Handoff to Software Architect" },
+          ],
+          gates: [],
+          metrics: [],
+        },
+        cold_review_stage: {
+          id: "PM-COLD-REVIEW",
+          role_key: "pm-cold-review",
+          label: "Independent Cold Review (PM)",
+          status: "ready",
+          provider: savedOverrides.roles["pm-cold-review"]?.provider || "antigravity",
+          model: savedOverrides.roles["pm-cold-review"]?.model || "gemini-4-neon",
+          thinking: savedOverrides.roles["pm-cold-review"]?.thinking || "high",
+          model_source: savedOverrides.sources["pm-cold-review"] || "default",
+          runs: [],
+        },
       },
       {
         id: "SOFTWARE-ARCHITECT",
@@ -1112,4 +1134,43 @@ test("3D office navigation: every POI/desk seat is clear and all 552 A* routes a
       `resolveStaticCollisions failed to clear (${badPt.x}, ${badPt.z}) -> (${fixed.x.toFixed(2)}, ${fixed.z.toFixed(2)})`
     );
   }
+});
+
+test("Product Manager independent cold review keeps model picker without Start/Stop/Resume buttons", async () => {
+  const { doc, apiCalls, flush } = createMockRuntime();
+  await flush();
+
+  // Switch to Classic DAG and inspect PRODUCT-MANAGER card
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  const pmCard = doc.getElementById("dag-columns").querySelector('.node-card[data-id="PRODUCT-MANAGER"]');
+  assert.ok(pmCard, "Expected PRODUCT-MANAGER card in DAG view");
+
+  // PRODUCT-MANAGER itself still has Start/Stop/Resume buttons
+  const pmStartBtn = pmCard.querySelector('.btn-stage-start[data-stage-id="PRODUCT-MANAGER"]');
+  assert.ok(pmStartBtn, "Expected Start button on PRODUCT-MANAGER card");
+
+  // PM-COLD-REVIEW subpanel renders its model picker, but NO Start/Stop/Resume buttons
+  const pmColdPanel = pmCard.querySelector('.cold-review-subpanel[data-stage-sub="PM-COLD-REVIEW"]');
+  assert.ok(pmColdPanel, "Expected PM-COLD-REVIEW subpanel inside PRODUCT-MANAGER card");
+  assert.ok(pmColdPanel.querySelector('.node-model-picker[data-role="pm-cold-review"]'), "Expected pm-cold-review model picker");
+  assert.equal(
+    pmColdPanel.querySelectorAll(".btn-stage").length,
+    0,
+    "Expected zero Start/Stop/Resume buttons on PM-COLD-REVIEW subpanel"
+  );
+
+  // Also verify Inspector panel for PRODUCT-MANAGER omits Start/Stop/Resume on PM-COLD-REVIEW
+  pmCard.click();
+  await flush();
+  const inspPmCold = doc.getElementById("insp-body").querySelector('.cold-review-subpanel[data-stage-sub="PM-COLD-REVIEW"]');
+  assert.ok(inspPmCold, "Expected PM-COLD-REVIEW subpanel inside PRODUCT-MANAGER inspector");
+  assert.equal(inspPmCold.querySelectorAll(".btn-stage").length, 0);
+
+  // Clicking PRODUCT-MANAGER Start triggers POST /api/stage/action for PRODUCT-MANAGER
+  pmStartBtn.click();
+  await flush();
+  const pmStartPost = apiCalls.find((c) => c.url === "/api/stage/action" && c.body?.stage_id === "PRODUCT-MANAGER");
+  assert.ok(pmStartPost, "Expected POST /api/stage/action for PRODUCT-MANAGER");
+  assert.equal(pmStartPost.body.action, "start");
+  assert.equal(pmStartPost.body.role, "product-manager");
 });

@@ -3200,7 +3200,7 @@ def parse_pm_substeps(
     """Extract live PR Detection, Cold Review, Quality Gates, and Architect Handoff telemetry for Product Manager."""
     log_text = _read_latest_run_log(orch_dir, pm_runs)
     cold_log_text = _read_latest_run_log(orch_dir, cold_runs or [])
-    combined_cold_log = f"{log_text}\n{cold_log_text}" if cold_log_text else log_text
+    combined_cold_log = f"{cold_log_text}\n{log_text}" if cold_log_text else log_text
 
     # 1. Detect & Grab Latest Spec PR
     if matching_pr:
@@ -3237,7 +3237,7 @@ def parse_pm_substeps(
         cold_detail = "Cold sub-agent review running..."
         cold_passes = max(cold_passes, 1)
     elif cold_verdict:
-        if cold_verdict in ("PASS", "RESOLVED", "APPROVED", "CLEAN"):
+        if cold_verdict in ("PASS", "RESOLVED", "APPROVED", "CLEAN") or pm_status == "completed":
             cold_status = "completed"
         elif pm_status == "running":
             cold_status = "running"
@@ -3610,7 +3610,10 @@ def collect_state(
     all_runs: list[dict[str, Any]] = []
     if ver_log_dir.is_dir():
         for log_file in sorted(ver_log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime):
-            if log_file.name in ("health.log", "alerts.log", "pipeline-runner.log", "monitor.log"):
+            if (
+                log_file.name in ("health.log", "alerts.log", "pipeline-runner.log", "monitor.log")
+                or log_file.name.startswith("stage-action-")
+            ):
                 continue
             meta = parse_log_metadata(log_file, orch_dir, exit_markers=exit_markers)
             runs_by_ticket.setdefault(meta["ticket_id"], []).append(meta)
@@ -3649,7 +3652,13 @@ def collect_state(
                 impl_merged_branches.add(b)
 
     spec_ids = {t["id"] for t in spec_tickets}
-    pre_exec_ids = {"SOFTWARE-ARCHITECT", "ORCHESTRATOR"}
+    pre_exec_ids = {
+        "PRODUCT-MANAGER",
+        "PM-COLD-REVIEW",
+        "SOFTWARE-ARCHITECT",
+        "ARCHITECT-COLD-REVIEW",
+        "ORCHESTRATOR",
+    }
     stage_ticket_map: dict[str, str] = {}
     extra_tickets: list[dict[str, Any]] = []
     seen_extra: set[str] = set()
@@ -3894,8 +3903,21 @@ def collect_state(
 
         stages_state = pipeline_state.get("stages") or {}
         pm_state = stages_state.get("PRODUCT-MANAGER") or {}
+        pm_cold_state = stages_state.get("PM-COLD-REVIEW") or {}
         arch_state = stages_state.get("SOFTWARE-ARCHITECT") or {}
         orch_state = stages_state.get("ORCHESTRATOR") or {}
+        runner_pid = pipeline_state.get("runner_pid")
+        runner_alive = bool(isinstance(runner_pid, int) and pid_alive(runner_pid))
+
+        pm_cold_runs = runs_by_ticket.get("PM-COLD-REVIEW", [])
+        pm_cold_active = active_meta.get("PM-COLD-REVIEW")
+        pm_cold_live = status_tickets.get("PM-COLD-REVIEW") if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None
+        pm_cold_pid = pm_cold_state.get("pid")
+        pm_cold_running = bool(
+            pm_cold_active
+            or pm_cold_live
+            or (str(pm_cold_state.get("status") or "") == "running" and isinstance(pm_cold_pid, int) and pid_alive(pm_cold_pid))
+        )
 
         has_prod_spec_file = bool(
             (has_local and (effective_dir / "docs" / "specs" / f"{version}.md").is_file())
@@ -3916,14 +3938,27 @@ def collect_state(
             default_branch: str,
             fallback_completed: bool,
             prereq_done: bool,
+            extra_running: bool = False,
+            extra_live: dict[str, Any] | None = None,
         ) -> dict[str, Any]:
             runs = runs_by_ticket.get(sid, [])
             latest = runs[-1] if runs else None
             act = active_meta.get(sid)
-            live_stat = status_tickets.get(sid) if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None
+            live_stat = (status_tickets.get(sid) if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None) or extra_live
             st_meta = str(stage_meta.get("status") or "")
             stage_pid = stage_meta.get("pid")
-            stage_running = bool(act or live_stat or (st_meta == "running" and isinstance(stage_pid, int) and pid_alive(stage_pid)))
+            stage_running = bool(
+                act
+                or live_stat
+                or extra_running
+                or (
+                    st_meta == "running"
+                    and (
+                        (isinstance(stage_pid, int) and pid_alive(stage_pid))
+                        or (stage_pid is None and runner_alive)
+                    )
+                )
+            )
 
             if stage_running:
                 st = "running"
@@ -3992,9 +4027,9 @@ def collect_state(
             else (f"Product Spec, Cold Review & Gates ({version})" if has_prod_spec_file else f"Awaiting {version}-spec PR")
         )
         pm_scope = (
-            f"Detects latest PR #{matching_pr['number']} ({matching_pr['branch']} — {matching_pr['url']}), grabs the PR, runs sub-agent cold review & resolves findings, runs product-spec & art-inventory quality gates & resolves findings, then hands off to Software Architect."
+            f"Detects latest PR #{matching_pr['number']} ({matching_pr['branch']} — {matching_pr['url']}), runs read-only independent cold review, passes findings back to Product Manager to implement, runs product-spec & art-inventory quality gates, then hands off to Software Architect."
             if matching_pr
-            else f"Detects latest {version}-spec PR, grabs the PR, runs sub-agent cold review & resolves findings, runs quality gates & resolves findings, then hands off to Software Architect."
+            else f"Detects latest {version}-spec PR, runs read-only independent cold review, passes findings back to Product Manager to implement, runs quality gates, then hands off to Software Architect."
         )
         pm_node = build_pre_stage(
             "PRODUCT-MANAGER",
@@ -4009,14 +4044,8 @@ def collect_state(
             (matching_pr or {}).get("branch") or pipeline_state.get("branch") or f"{version}-spec",
             fallback_completed=bool((spec_tickets or arch_state.get("status") in ("running", "completed")) and not pm_state),
             prereq_done=bool(matching_pr or has_prod_spec_file),
-        )
-        pm_cold_state = stages_state.get("PM-COLD-REVIEW") or {}
-        pm_cold_runs = runs_by_ticket.get("PM-COLD-REVIEW", [])
-        pm_cold_active = active_meta.get("PM-COLD-REVIEW")
-        pm_cold_pid = pm_cold_state.get("pid")
-        pm_cold_running = bool(
-            pm_cold_active
-            or (str(pm_cold_state.get("status") or "") == "running" and isinstance(pm_cold_pid, int) and pid_alive(pm_cold_pid))
+            extra_running=pm_cold_running,
+            extra_live=pm_cold_live if pm_cold_running else None,
         )
         pm_telemetry = parse_pm_substeps(
             orch_dir=orch_dir,

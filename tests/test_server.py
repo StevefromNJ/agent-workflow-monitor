@@ -1190,6 +1190,67 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(cr["findings"], 0)
             self.assertIn("Spec verified clean", cr["summary"])
 
+    def test_pm_stage_logs_do_not_spawn_remediation_nodes_and_track_cold_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "pm-no-remediation"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.8.0"
+            active = orch / "active"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            ver.mkdir(parents=True)
+            active.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "docs" / "specs" / "v0.8.0.md").write_text("# Product Spec v0.8.0\n", encoding="utf-8")
+
+            # Runner log written by /api/stage/action plus stage logs must NOT spawn remediation tickets
+            (ver / "stage-action-PRODUCT-MANAGER.log").write_text("", encoding="utf-8")
+            (ver / "PM-COLD-REVIEW-20261213-010000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    PM-COLD-REVIEW\n"
+                "Run ID:       PM-COLD-REVIEW-1\n"
+                "Role Profile: agents/product-manager.md (product-manager)\n"
+                "Runtime:      pi-profile (provider=antigravity, model=gemini-4-neon, thinking=high)\n"
+                "Dispatch UTC: 2026-12-13T01:00:00Z\n"
+                "===================================\n"
+                "[PM-STEP] COLD-REVIEW: pass=1 status=FINDINGS findings=2 summary=Missing AC edge case\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T01:01:00Z ===\n",
+                encoding="utf-8",
+            )
+            (ver / "PRODUCT-MANAGER-20261213-010200.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    PRODUCT-MANAGER\n"
+                "Run ID:       PRODUCT-MANAGER-1\n"
+                "Role Profile: agents/product-manager.md (product-manager)\n"
+                "Runtime:      pi-profile (provider=antigravity, model=gemini-4-neon, thinking=high)\n"
+                "Dispatch UTC: 2026-12-13T01:02:00Z\n"
+                "===================================\n"
+                "[PM-STEP] COLD-REVIEW: pass=1 status=RESOLVED findings=2 summary=Resolved both findings\n"
+                "[PM-STEP] GATES: PS=PASS AI=PASS findings=0\n"
+                "[PM-STEP] PUSHED: pushed=yes\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T01:05:00Z ===\n",
+                encoding="utf-8",
+            )
+
+            st = server.collect_state(repo, orch, "v0.8.0")
+            ids = [n["id"] for n in st["nodes"]]
+            self.assertEqual(ids, ["PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"])
+            pm = next(n for n in st["nodes"] if n["id"] == "PRODUCT-MANAGER")
+            self.assertEqual(pm["status"], "completed")
+            self.assertEqual(pm["stage_details"]["cold_review"]["status"], "completed")
+            self.assertEqual(pm["stage_details"]["cold_review"]["verdict"], "RESOLVED")
+
+            # While PM-COLD-REVIEW is actively running, PRODUCT-MANAGER must report running (not ready)
+            (active / "PM-COLD-REVIEW.json").write_text(
+                json.dumps({"ticket_id": "PM-COLD-REVIEW", "pid": server.os.getpid(), "role": "pm-cold-review"}),
+                encoding="utf-8",
+            )
+            server._CACHE.clear()
+            st_running = server.collect_state(repo, orch, "v0.8.0")
+            self.assertEqual([n["id"] for n in st_running["nodes"]], ["PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"])
+            pm_running = next(n for n in st_running["nodes"] if n["id"] == "PRODUCT-MANAGER")
+            self.assertEqual(pm_running["status"], "running")
+            self.assertEqual(pm_running["cold_review_stage"]["status"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()
