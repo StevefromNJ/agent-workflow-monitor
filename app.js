@@ -2264,6 +2264,7 @@
           pipe.playtest_config || null,
           pipe.batch_playtest ? "Batch PT" : null,
           pipe.ue_step_chaining ? "UE-Chain" : null,
+          (pipe.has_perf_auditor || pipe.has_perf_harness) ? "Perf-Audit" : null,
         ].filter(Boolean);
         els.hubPipeline.textContent = extras.length ? `${mirrorLabel}  •  ${extras.join(" · ")}` : mirrorLabel;
       } else {
@@ -3042,11 +3043,23 @@
             <tbody>
               ${gatesList
                 .map((g) => {
-                  const cls = g.decision === "PASS" ? "gate-pass" : g.decision === "BLOCKED" ? "gate-blocked" : "gate-fail";
+                  const med = g.findings ? Number(g.findings.medium || 0) : 0;
+                  const isWarn = g.decision === "PASS" && (g.has_warnings || med > 0);
+                  const cls = isWarn
+                    ? "gate-warn"
+                    : g.decision === "PASS"
+                      ? "gate-pass"
+                      : g.decision === "BLOCKED"
+                        ? "gate-blocked"
+                        : "gate-fail";
+                  const decLabel = isWarn ? `PASS (${med} MED)` : g.decision;
+                  const titleAttr = isWarn
+                    ? ` title="Non-blocking MEDIUM advisory findings (routed to Optimization & Audit pipeline, PROC-006)"`
+                    : "";
                   const fStr = g.findings
                     ? `${g.findings.critical}/${g.findings.high}/${g.findings.medium}/${g.findings.low}`
                     : "—";
-                  return `<tr><td>${esc(g.name)}</td><td class="${cls}">${esc(g.decision)}</td><td>${esc(fStr)}</td></tr>`;
+                  return `<tr><td>${esc(g.name)}</td><td class="${cls}"${titleAttr}>${esc(decLabel)}</td><td>${esc(fStr)}</td></tr>`;
                 })
                 .join("")}
             </tbody>
@@ -3107,11 +3120,23 @@
             <tbody>
               ${gatesList
                 .map((g) => {
-                  const cls = g.decision === "PASS" ? "gate-pass" : g.decision === "BLOCKED" ? "gate-blocked" : "gate-fail";
+                  const med = g.findings ? Number(g.findings.medium || 0) : 0;
+                  const isWarn = g.decision === "PASS" && (g.has_warnings || med > 0);
+                  const cls = isWarn
+                    ? "gate-warn"
+                    : g.decision === "PASS"
+                      ? "gate-pass"
+                      : g.decision === "BLOCKED"
+                        ? "gate-blocked"
+                        : "gate-fail";
+                  const decLabel = isWarn ? `PASS (${med} MED)` : g.decision;
+                  const titleAttr = isWarn
+                    ? ` title="Non-blocking MEDIUM advisory findings (routed to Optimization & Audit pipeline, PROC-006)"`
+                    : "";
                   const fStr = g.findings
                     ? `${g.findings.critical}/${g.findings.high}/${g.findings.medium}/${g.findings.low}`
                     : "—";
-                  return `<tr><td>${esc(g.name)}</td><td class="${cls}">${esc(g.decision)}</td><td>${esc(fStr)}</td></tr>`;
+                  return `<tr><td>${esc(g.name)}</td><td class="${cls}"${titleAttr}>${esc(decLabel)}</td><td>${esc(fStr)}</td></tr>`;
                 })
                 .join("")}
             </tbody>

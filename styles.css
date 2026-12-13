@@ -2300,6 +2300,7 @@ html, body {
 }
 
 .gate-pass { color: var(--completed); font-weight: 700; }
+.gate-warn { color: #f59e0b; font-weight: 700; }
 .gate-fail { color: var(--failed); font-weight: 700; }
 .gate-blocked { color: var(--ready); font-weight: 700; }
 

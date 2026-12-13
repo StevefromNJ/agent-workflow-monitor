@@ -262,6 +262,12 @@ PIPELINE_ROLE_ALIASES: dict[str, str] = {
     "designer": "designer",
     "art reviewer": "art-reviewer",
     "art-reviewer": "art-reviewer",
+    "art auditor": "art-auditor",
+    "art-auditor": "art-auditor",
+    "performance auditor": "performance-auditor",
+    "performance-auditor": "performance-auditor",
+    "perf auditor": "performance-auditor",
+    "perf-auditor": "performance-auditor",
     "code reviewer": "code-reviewer",
     "code-reviewer": "code-reviewer",
 }
@@ -276,6 +282,8 @@ FALLBACK_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
     "character-artist": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "designer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
     "art-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "art-auditor": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "performance-auditor": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "code-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
 }
 
@@ -755,6 +763,15 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
     has_art_review = (project_dir / "agents" / "art-reviewer.md").is_file()
     has_design_review = (project_dir / "agents" / "designer.md").is_file()
     has_code_review = (project_dir / "agents" / "code-reviewer.md").is_file()
+    has_art_auditor = (project_dir / "agents" / "art-auditor.md").is_file()
+    has_perf_auditor = (project_dir / "agents" / "performance-auditor.md").is_file()
+    has_perf_harness = (project_dir / "tools" / "perf" / "run_perf_profile.py").is_file()
+    docs_dir = project_dir / "docs"
+    audit_reports: list[str] = []
+    if docs_dir.is_dir():
+        for pat in ("perf_audit_findings_*.md", "art_audit_findings_*.md"):
+            for fp in sorted(docs_dir.glob(pat), reverse=True)[:4]:
+                audit_reports.append(fp.name)
 
     return {
         "orchestrator_toolkit": (project_dir / "tools" / "orchestrator" / "watchdog.py").is_file(),
@@ -764,6 +781,10 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
         "has_art_review": has_art_review,
         "has_design_review": has_design_review,
         "has_code_review": has_code_review,
+        "has_art_auditor": has_art_auditor,
+        "has_perf_auditor": has_perf_auditor,
+        "has_perf_harness": has_perf_harness,
+        "audit_reports": audit_reports,
         "ue_step_chaining": (project_dir / "tools" / "ue_import" / "run_ue_steps.py").is_file(),
         "mirror_script": (project_dir / "tools" / "orchestrator" / "sync_win_mirror.sh").is_file(),
         "mirror_configured": bool(mirror_raw),
@@ -4802,7 +4823,14 @@ def _extract_gate_results(log_text: str) -> tuple[dict[str, dict[str, Any]], int
             key = "PS"
         else:
             key = gname[:12]
-        gates_map[key] = {"key": key, "name": gname, "decision": decision, "findings": findings}
+        has_warnings = bool(decision == "PASS" and findings and findings.get("medium", 0) > 0)
+        gates_map[key] = {
+            "key": key,
+            "name": gname,
+            "decision": decision,
+            "findings": findings,
+            "has_warnings": has_warnings,
+        }
         gate_runs += 1
     return gates_map, gate_runs
 
@@ -4877,7 +4905,14 @@ def parse_ticket_substeps(
         all_pass = all(g["decision"] == "PASS" for g in gates_map.values())
         any_fail = any(g["decision"] in ("FAIL", "BLOCKED") for g in gates_map.values())
         g_st = "completed" if all_pass else ("running" if (st == "running" and any_fail) else "failed")
-        g_det = " · ".join(f"{k}: {g['decision']}" for k, g in gates_map.items())
+        parts: list[str] = []
+        for k, g in gates_map.items():
+            med = int((g.get("findings") or {}).get("medium", 0) or 0)
+            if g["decision"] == "PASS" and med > 0:
+                parts.append(f"{k}: PASS ({med} MED)")
+            else:
+                parts.append(f"{k}: {g['decision']}")
+        g_det = " · ".join(parts)
     elif "run_gates.py" in log_text and st == "running":
         g_st = "running"
         g_det = "Running CQ/RC/SP..."
