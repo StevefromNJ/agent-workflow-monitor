@@ -34,6 +34,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+import urllib.error
+import urllib.request
 
 APP_DIR = Path(__file__).resolve().parent
 CSRF_TOKEN = secrets.token_hex(24)
@@ -45,6 +47,11 @@ CACHE_TTL_SEC = 1.5
 _PR_CACHE_LOCK = threading.Lock()
 _PR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 PR_CACHE_TTL_SEC = 25.0
+
+_USAGE_CACHE_LOCK = threading.Lock()
+_USAGE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+USAGE_CACHE_TTL_SEC = 60.0
+_PREV_CPU_SAMPLE: tuple[int, int] | None = None
 
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: tuple[float, dict[str, Any]] | None = None
@@ -600,6 +607,330 @@ def get_role_defaults(project_dir: Path) -> dict[str, dict[str, str]]:
                 if data.get("defaultThinkingLevel"):
                     defaults[rk]["thinking"] = str(data["defaultThinkingLevel"])
     return defaults
+
+
+def _format_window_label(seconds: int | None) -> str:
+    if not seconds or seconds <= 0:
+        return ""
+    if seconds % 86400 == 0:
+        return f"{seconds // 86400}d"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    return f"{max(1, seconds // 60)}m"
+
+
+def _fetch_codex_quota_bars() -> list[dict[str, Any]]:
+    """Fetch live OpenAI Codex quota usage via local OAuth token (never exposes secrets)."""
+    auth_path = Path.home() / ".pi" / "agent" / "auth.json"
+    if not auth_path.is_file():
+        return []
+    auth = safe_read_json(auth_path)
+    if not isinstance(auth, dict):
+        return []
+    codex = auth.get("openai-codex")
+    if not isinstance(codex, dict) or not codex.get("access"):
+        return []
+
+    req = urllib.request.Request(
+        "https://chatgpt.com/backend-api/wham/usage",
+        headers={
+            "Authorization": f"Bearer {codex['access']}",
+            "ChatGPT-Account-Id": str(codex.get("accountId") or ""),
+            "Accept": "application/json",
+            "User-Agent": "agent-workflow-monitor/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return [{
+            "id": "codex-primary",
+            "provider": "openai-codex",
+            "label": "OpenAI Codex",
+            "status": "error",
+            "error": "Auth expired (re-login)" if exc.code in (401, 403) else f"HTTP {exc.code}",
+        }]
+    except Exception:
+        return [{
+            "id": "codex-primary",
+            "provider": "openai-codex",
+            "label": "OpenAI Codex",
+            "status": "error",
+            "error": "Unreachable",
+        }]
+
+    plan = str(data.get("plan_type") or "").strip()
+    rl = data.get("rate_limit") or {}
+    bars: list[dict[str, Any]] = []
+    now = time.time()
+
+    for idx, win_key in enumerate(("primary_window", "secondary_window")):
+        win = rl.get(win_key)
+        if not isinstance(win, dict):
+            continue
+        used_pct = float(win.get("used_percent") or 0.0)
+        used_pct = max(0.0, min(100.0, used_pct))
+        rem_pct = round(100.0 - used_pct, 1)
+        win_lbl = _format_window_label(win.get("limit_window_seconds"))
+        reset_after = win.get("reset_after_seconds")
+        reset_at = win.get("reset_at")
+        reset_utc = None
+        if isinstance(reset_at, (int, float)) and reset_at > 0:
+            reset_utc = datetime.datetime.fromtimestamp(reset_at, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if reset_after is None:
+                reset_after = max(0, int(reset_at - now))
+        suffix = f" ({win_lbl})" if win_lbl else ""
+        bars.append({
+            "id": f"codex-{win_key}",
+            "provider": "openai-codex",
+            "label": f"OpenAI Codex{suffix}",
+            "detail": plan,
+            "used_pct": round(used_pct, 1),
+            "remaining_pct": rem_pct,
+            "reset_in_sec": int(reset_after) if isinstance(reset_after, (int, float)) else None,
+            "reset_at_utc": reset_utc,
+            "status": "ok",
+        })
+    return bars
+
+
+def _fetch_antigravity_quota_bars() -> list[dict[str, Any]]:
+    """Fetch live Antigravity quota pools via local agy OAuth token (never exposes secrets)."""
+    tok_path = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    if not tok_path.is_file():
+        return []
+    raw = safe_read_json(tok_path)
+    if not isinstance(raw, dict):
+        return []
+    nested = raw.get("token") if isinstance(raw.get("token"), dict) else raw
+    access = str(nested.get("access_token") or nested.get("access") or "").strip()
+    if not access:
+        return []
+
+    proj_file = Path.home() / ".gemini" / "antigravity-cli" / "cache" / "default_project_id.txt"
+    proj_id = proj_file.read_text(encoding="utf-8", errors="replace").strip() if proj_file.is_file() else ""
+    body = json.dumps({"project": proj_id} if proj_id else {}).encode("utf-8")
+
+    req = urllib.request.Request(
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {access}",
+            "Content-Type": "application/json",
+            "User-Agent": "antigravity/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return [{
+            "id": "antigravity-error",
+            "provider": "antigravity",
+            "label": "Antigravity",
+            "status": "error",
+            "error": "Token expired (run agy login)" if exc.code in (401, 403) else f"HTTP {exc.code}",
+        }]
+    except Exception:
+        return [{
+            "id": "antigravity-error",
+            "provider": "antigravity",
+            "label": "Antigravity",
+            "status": "error",
+            "error": "Unreachable",
+        }]
+
+    models = data.get("models") or {}
+    if not isinstance(models, dict):
+        return []
+
+    # Group models into logical quota buckets (skip internal tab_* autocomplete previews)
+    buckets: dict[str, dict[str, Any]] = {}
+    now = time.time()
+    for mid, info in sorted(models.items()):
+        if not isinstance(info, dict) or mid.startswith("tab_"):
+            continue
+        qi = info.get("quotaInfo")
+        if not isinstance(qi, dict) or qi.get("remainingFraction") is None:
+            continue
+        try:
+            rem_frac = float(qi["remainingFraction"])
+        except (TypeError, ValueError):
+            continue
+        rem_frac = max(0.0, min(1.0, rem_frac))
+        reset_time = str(qi.get("resetTime") or "")
+        low = mid.lower()
+        if "claude" in low:
+            family = "claude"
+            label = "Antigravity · Claude"
+        elif "gemini" in low:
+            family = "gemini"
+            label = "Antigravity · Gemini"
+        else:
+            family = "other"
+            label = "Antigravity · Other"
+
+        # Deduplicate models sharing the same family + reset window, taking lowest remaining fraction
+        bkey = f"{family}:{reset_time}"
+        if bkey not in buckets or rem_frac < buckets[bkey]["rem_frac"]:
+            reset_ts = parse_iso_utc(reset_time)
+            reset_in = max(0, int(reset_ts - now)) if reset_ts is not None else None
+            rem_pct = round(rem_frac * 100.0, 1)
+            buckets[bkey] = {
+                "id": f"antigravity-{family}",
+                "provider": "antigravity",
+                "label": label,
+                "detail": "",
+                "rem_frac": rem_frac,
+                "used_pct": round(100.0 - rem_pct, 1),
+                "remaining_pct": rem_pct,
+                "reset_in_sec": reset_in,
+                "reset_at_utc": reset_time or None,
+                "status": "ok",
+            }
+
+    ordered: list[dict[str, Any]] = []
+    for item in sorted(buckets.values(), key=lambda x: x["label"]):
+        item.pop("rem_frac", None)
+        ordered.append(item)
+    return ordered
+
+
+def _read_cpu_percent() -> float | None:
+    global _PREV_CPU_SAMPLE
+    try:
+        def _sample() -> tuple[int, int]:
+            line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+            vals = [int(x) for x in line.split()[1:9]]
+            idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+            total = sum(vals)
+            return idle, total
+
+        if _PREV_CPU_SAMPLE is None:
+            s1 = _sample()
+            time.sleep(0.08)
+            s2 = _sample()
+            _PREV_CPU_SAMPLE = s2
+        else:
+            s1 = _PREV_CPU_SAMPLE
+            s2 = _sample()
+            _PREV_CPU_SAMPLE = s2
+        d_total = s2[1] - s1[1]
+        d_idle = s2[0] - s1[0]
+        if d_total <= 0:
+            return 0.0
+        return round(max(0.0, min(100.0, (1.0 - (d_idle / d_total)) * 100.0)), 1)
+    except Exception:
+        return None
+
+
+def _collect_system_usage_bars(project_dir: Path) -> list[dict[str, Any]]:
+    """Collect local CPU, RAM, Disk, and NVIDIA GPU/VRAM usage bars (zero third-party deps)."""
+    bars: list[dict[str, Any]] = []
+
+    cpu_pct = _read_cpu_percent()
+    if cpu_pct is not None:
+        bars.append({
+            "id": "sys-cpu",
+            "label": "CPU",
+            "used_pct": cpu_pct,
+            "detail": f"{cpu_pct:.0f}%",
+        })
+
+    try:
+        meminfo: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                meminfo[parts[0].rstrip(":")] = int(parts[1])
+        total_kb = meminfo.get("MemTotal", 0)
+        avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+        if total_kb > 0:
+            used_kb = max(0, total_kb - avail_kb)
+            ram_pct = round((used_kb / total_kb) * 100.0, 1)
+            bars.append({
+                "id": "sys-ram",
+                "label": "RAM",
+                "used_pct": ram_pct,
+                "detail": f"{used_kb / (1024 * 1024):.1f}/{total_kb / (1024 * 1024):.0f} GB",
+            })
+    except Exception:
+        pass
+
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        out = run_cmd(
+            [smi, "--query-gpu=name,utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+            timeout=2.0,
+        ).strip()
+        if out:
+            first_line = out.splitlines()[0]
+            parts = [p.strip() for p in first_line.split(",")]
+            if len(parts) >= 4:
+                gpu_name = parts[0].replace("NVIDIA GeForce ", "")
+                try:
+                    gpu_util = float(parts[1])
+                    vram_used = float(parts[2])
+                    vram_tot = float(parts[3])
+                    vram_pct = round((vram_used / vram_tot) * 100.0, 1) if vram_tot > 0 else 0.0
+                    bars.append({
+                        "id": "sys-gpu",
+                        "label": f"GPU ({gpu_name})",
+                        "used_pct": round(gpu_util, 1),
+                        "detail": f"{gpu_util:.0f}%",
+                    })
+                    bars.append({
+                        "id": "sys-vram",
+                        "label": "VRAM",
+                        "used_pct": vram_pct,
+                        "detail": f"{vram_used / 1024:.1f}/{vram_tot / 1024:.0f} GB",
+                    })
+                except ValueError:
+                    pass
+
+    try:
+        du = shutil.disk_usage(project_dir if project_dir.exists() else Path.home())
+        if du.total > 0:
+            disk_pct = round((du.used / du.total) * 100.0, 1)
+            bars.append({
+                "id": "sys-disk",
+                "label": "Disk",
+                "used_pct": disk_pct,
+                "detail": f"{du.free / (1024 ** 3):.0f} GB free",
+            })
+    except Exception:
+        pass
+
+    return bars
+
+
+def collect_usage_snapshot(project_dir: Path, force_refresh: bool = False) -> dict[str, Any]:
+    """Return cached provider quota bars + live machine resource bars."""
+    now = time.time()
+    key = str(project_dir.resolve())
+    providers_data: list[dict[str, Any]] | None = None
+    checked_utc: str | None = None
+
+    if not force_refresh:
+        with _USAGE_CACHE_LOCK:
+            cached = _USAGE_CACHE.get(key)
+            if cached and (now - cached[0]) < USAGE_CACHE_TTL_SEC:
+                providers_data = cached[1]["providers"]
+                checked_utc = cached[1]["checked_utc"]
+
+    if providers_data is None:
+        providers_data = _fetch_codex_quota_bars() + _fetch_antigravity_quota_bars()
+        checked_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with _USAGE_CACHE_LOCK:
+            _USAGE_CACHE[key] = (now, {"providers": providers_data, "checked_utc": checked_utc})
+
+    return {
+        "checked_utc": checked_utc,
+        "providers": providers_data,
+        "system": _collect_system_usage_bars(project_dir),
+    }
 
 
 def list_available_models(project_dir: Path) -> dict[str, Any]:
@@ -2585,6 +2916,12 @@ class WorkflowHandler(BaseHTTPRequestHandler):
         if path == "/api/models":
             proj, _ = self.config.resolve_project(project_id)
             self.send_json(list_available_models(Path(proj["path"])))
+            return
+
+        if path == "/api/usage":
+            proj, _ = self.config.resolve_project(project_id)
+            refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+            self.send_json(collect_usage_snapshot(Path(proj["path"]), force_refresh=refresh))
             return
 
         if path == "/api/state":

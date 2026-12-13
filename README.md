@@ -37,6 +37,7 @@ Then open **http://localhost:8765** in your browser.
 - `GET /api/state?project=<id>&version=<ver>` — Full dashboard snapshot for a project and version (including pre-execution `Spec PR → Software Architect → Orchestrator` stages when enabled).
 - `GET /api/github/prs?project=<id>&refresh=0|1` — Poll GitHub for open `vX.Y.Z-spec` PRs and parse product-spec model overrides.
 - `GET /api/models?project=<id>` — Live provider/model catalog (`pi --list-models`) and per-role defaults.
+- `GET /api/usage?project=<id>&refresh=0|1` — Live provider quota usage bars (OpenAI Codex + Antigravity Claude/Gemini pools with reset countdowns, server-side OAuth only) and local system resource bars (CPU, RAM, GPU/VRAM, Disk).
 - `POST /api/pipeline/start` *(requires `X-CSRF-Token`)* — Launch `tools/orchestrator/pipeline.py run` (`Software Architect → Orchestrator`).
 - `POST /api/pipeline/stop` *(requires `X-CSRF-Token`)* — Stop an active pipeline run cleanly.
 - `POST /api/pipeline/overrides` *(requires `X-CSRF-Token`)* — Persist per-role model overrides (`run-overrides.json`).

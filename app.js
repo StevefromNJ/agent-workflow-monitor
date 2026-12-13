@@ -34,6 +34,7 @@
     githubCheckedUtc: null,
     selectedPrNumber: null,
     modelCatalog: null,
+    usageData: null,
     uiModelEdits: {},
     launchModelsCollapsed: false,
     prFeedback: "",
@@ -52,6 +53,7 @@
     autoRefresh: document.getElementById("auto-refresh"),
     btnCheckPrs: document.getElementById("btn-check-prs"),
     btnRefresh: document.getElementById("btn-refresh"),
+    usageStrip: document.getElementById("usage-strip"),
     prLaunchBar: document.getElementById("pr-launch-bar"),
     hubWatchdog: document.getElementById("hub-watchdog"),
     hubActive: document.getElementById("hub-active"),
@@ -126,6 +128,106 @@
     }
     const str = qs.toString();
     return str ? `?${str}` : "";
+  }
+
+  function fmtResetCountdown(sec) {
+    if (sec == null || Number.isNaN(sec)) return "";
+    sec = Math.max(0, Math.floor(sec));
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (d > 0) return `resets ${d}d ${h}h`;
+    if (h > 0) return `resets ${h}h ${m}m`;
+    return `resets ${m}m`;
+  }
+
+  function usageLevelClass(pct) {
+    if (pct >= 85) return "lvl-hot";
+    if (pct >= 60) return "lvl-warn";
+    return "lvl-ok";
+  }
+
+  async function fetchUsage(forceRefresh = false) {
+    try {
+      const url = `/api/usage${buildQuery({ project: state.projectId, refresh: forceRefresh ? 1 : 0 })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      state.usageData = await res.json();
+      renderUsageStrip();
+    } catch {
+      // ignore transient usage fetch errors
+    }
+  }
+
+  function renderUsageStrip() {
+    if (!els.usageStrip) return;
+    const u = state.usageData;
+    if (!u || (!(u.providers && u.providers.length) && !(u.system && u.system.length))) {
+      els.usageStrip.style.display = "none";
+      return;
+    }
+
+    const provHtml = (u.providers || [])
+      .map((item) => {
+        if (item.status !== "ok") {
+          return `
+            <div class="usage-item">
+              <div class="usage-row">
+                <span class="usage-label">${esc(item.label)}</span>
+                <span class="usage-err">${esc(item.error || "Unavailable")}</span>
+              </div>
+            </div>
+          `;
+        }
+        const pct = Math.max(0, Math.min(100, Number(item.used_pct || 0)));
+        const rem = Math.max(0, Math.min(100, Number(item.remaining_pct ?? (100 - pct))));
+        const resetTxt = fmtResetCountdown(item.reset_in_sec);
+        const subLeft = item.detail ? `${item.detail} • ${Math.round(rem)}% left` : `${Math.round(rem)}% left`;
+        return `
+          <div class="usage-item" title="${esc(item.label)}: ${pct}% used (${rem}% left)${item.reset_at_utc ? ` • Resets ${item.reset_at_utc}` : ""}">
+            <div class="usage-row">
+              <span class="usage-label">${esc(item.label)}</span>
+              <span class="usage-val">${Math.round(pct)}% used</span>
+            </div>
+            <div class="usage-track"><div class="usage-fill ${usageLevelClass(pct)}" style="width:${pct}%"></div></div>
+            <div class="usage-sub"><span>${esc(subLeft)}</span><span>${esc(resetTxt)}</span></div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const sysHtml = (u.system || [])
+      .map((item) => {
+        const pct = Math.max(0, Math.min(100, Number(item.used_pct || 0)));
+        return `
+          <div class="usage-item sys-item" title="${esc(item.label)}: ${esc(item.detail || `${pct}%`)}">
+            <div class="usage-row">
+              <span class="usage-label">${esc(item.label)}</span>
+              <span class="usage-val">${esc(item.detail || `${Math.round(pct)}%`)}</span>
+            </div>
+            <div class="usage-track"><div class="usage-fill ${usageLevelClass(pct)}" style="width:${pct}%"></div></div>
+          </div>
+        `;
+      })
+      .join("");
+
+    els.usageStrip.style.display = "flex";
+    els.usageStrip.innerHTML = `
+      <div class="usage-group">
+        <span class="usage-group-title">Quotas</span>
+        ${provHtml || `<span class="usage-val">No provider quota tokens found</span>`}
+      </div>
+      <div class="usage-group">
+        <span class="usage-group-title">System</span>
+        ${sysHtml}
+        <button id="btn-refresh-usage" class="usage-refresh-btn" title="Refresh quota & system usage bars">↻</button>
+      </div>
+    `;
+
+    const refBtn = document.getElementById("btn-refresh-usage");
+    if (refBtn) {
+      refBtn.addEventListener("click", () => fetchUsage(true));
+    }
   }
 
   async function fetchModels() {
@@ -1359,6 +1461,7 @@
   els.btnRefresh.addEventListener("click", () => {
     fetchState();
     fetchGithubPrs(false);
+    fetchUsage(true);
   });
 
   els.autoRefresh.addEventListener("change", () => {
@@ -1398,6 +1501,7 @@
   fetchState().then(() => {
     fetchModels();
     fetchGithubPrs(true);
+    fetchUsage(true);
   });
   setInterval(() => {
     updateClock();
@@ -1406,5 +1510,8 @@
   setInterval(() => {
     if (state.autoRefresh) fetchGithubPrs(false);
   }, 30000);
+  setInterval(() => {
+    if (state.autoRefresh) fetchUsage(false);
+  }, 15000);
   setInterval(updateClock, 1000);
 })();

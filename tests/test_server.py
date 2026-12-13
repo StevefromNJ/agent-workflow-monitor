@@ -369,6 +369,21 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(state_empty["project"]["version"], "")
             self.assertEqual(state_empty["nodes"], [])
 
+    def test_collect_usage_snapshot_returns_provider_and_system_bars(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            fake_codex = [{"id": "codex-primary", "provider": "openai-codex", "label": "OpenAI Codex (7d)", "used_pct": 11.0, "remaining_pct": 89.0, "status": "ok"}]
+            fake_agy = [{"id": "antigravity-claude", "provider": "antigravity", "label": "Antigravity · Claude", "used_pct": 0.0, "remaining_pct": 100.0, "status": "ok"}]
+            server._USAGE_CACHE.clear()
+            with (
+                mock.patch.object(server, "_fetch_codex_quota_bars", return_value=fake_codex),
+                mock.patch.object(server, "_fetch_antigravity_quota_bars", return_value=fake_agy),
+            ):
+                snap = server.collect_usage_snapshot(repo, force_refresh=True)
+            self.assertEqual(len(snap["providers"]), 2)
+            self.assertTrue(any(b["id"] == "sys-disk" for b in snap["system"]))
+            self.assertEqual(snap["providers"][0]["used_pct"], 11.0)
+
 
 if __name__ == "__main__":
     unittest.main()
