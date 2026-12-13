@@ -2658,6 +2658,219 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertTrue(st_resp.get("stopped"))
             self.assertFalse((active_dir / "DESIGN-REVIEW-v0.2.0.json").exists())
 
+    def test_merged_status_safeguards_for_truncated_and_nonzero_exits(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "safeguard-repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+
+            docs_dir = repo / "docs" / "specs"
+            docs_dir.mkdir(parents=True)
+            (docs_dir / "v0.3.0-technical-spec.md").write_text(
+                "\n".join(
+                    [
+                        "# v0.3.0 Technical Spec",
+                        "## Implementation Tickets",
+                        "| ID | Title | Owner | Scope | Depends On | ACs | Checks |",
+                        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+                        "| ARCH-001 | Merged after truncation | Technical Artist | Owns: a.txt | None | AC-01 | LINT-01 |",
+                        "| ARCH-002 | Zero commit failure | Technical Artist | Owns: b.txt | None | AC-02 | LINT-02 |",
+                        "| ARCH-003 | Unmerged truncation | Technical Artist | Owns: c.txt | None | AC-03 | LINT-03 |",
+                        "| ARCH-004 | WIP commit failure | Technical Artist | Owns: d.txt | None | AC-04 | LINT-04 |",
+                        "| ARCH-005 | Failed rerun after earlier merge | Technical Artist | Owns: e.txt | None | AC-05 | LINT-05 |",
+                        "| ARCH-006 | Downstream consumer | Implementer | Owns: f.txt | ARCH-001 | AC-06 | TEST-01 |",
+                        "| ARCH-007 | Dirty worktree after merge | Technical Artist | Owns: g.txt | None | AC-07 | LINT-07 |",
+                        "",
+                        "### Execution Plan",
+                        "| Group | Tickets | Parallel | Notes |",
+                        "| :--- | :--- | :--- | :--- |",
+                        "| Group 1 | ARCH-001, ARCH-002, ARCH-003, ARCH-004, ARCH-005, ARCH-007 | Yes | Parallel |",
+                        "| Group 2 | ARCH-006 | No | Downstream |",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "v0.3.0-impl"], check=True)
+            base_sha = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # 1. ARCH-001: committed real work AND merged into v0.3.0-impl, even though log exited 1 due to output token limit
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "v0.3.0-impl-ARCH-001"], check=True)
+            (repo / "a.txt").write_text("arch-001 done\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "ARCH-001: complete assets"], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "v0.3.0-impl"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "merge",
+                    "--no-ff",
+                    "-q",
+                    "v0.3.0-impl-ARCH-001",
+                    "-m",
+                    "Merge v0.3.0-impl-ARCH-001 into v0.3.0-impl",
+                ],
+                check=True,
+            )
+
+            # 2. ARCH-002: branch exists at base_sha (0 commits -> git branch --merged includes it!) and exited 1
+            subprocess.run(["git", "-C", str(repo), "branch", "v0.3.0-impl-ARCH-002", base_sha], check=True)
+
+            # 3. ARCH-003: committed work, truncated exit 1, NOT merged into v0.3.0-impl
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "v0.3.0-impl-ARCH-003", base_sha], check=True)
+            (repo / "c.txt").write_text("arch-003 unmerged\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "c.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "ARCH-003: partial work"], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "v0.3.0-impl"], check=True)
+
+            # 4. ARCH-004: WIP commit merged (safeguard must NOT treat a WIP tip as verified merged on non-zero exit)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "v0.3.0-impl-ARCH-004", base_sha], check=True)
+            (repo / "d.txt").write_text("wip\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "d.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "WIP: ARCH-004 partial before truncation"], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "v0.3.0-impl"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "merge",
+                    "--no-ff",
+                    "-q",
+                    "v0.3.0-impl-ARCH-004",
+                    "-m",
+                    "Merge v0.3.0-impl-ARCH-004 into v0.3.0-impl",
+                ],
+                check=True,
+            )
+
+            # 5. ARCH-005: merged earlier, then re-dispatched from post-merge base_sha and failed with 0 new commits
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "v0.3.0-impl-ARCH-005", base_sha], check=True)
+            (repo / "e.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "e.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "ARCH-005: attempt 1"], check=True)
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "v0.3.0-impl"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "merge",
+                    "--no-ff",
+                    "-q",
+                    "v0.3.0-impl-ARCH-005",
+                    "-m",
+                    "Merge v0.3.0-impl-ARCH-005 into v0.3.0-impl",
+                ],
+                check=True,
+            )
+            post_merge_sha = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True
+            ).strip()
+
+            # 6. ARCH-007: merged commit, BUT worktree still exists with uncommitted dirty changes -> MUST stay failed
+            wt_arch7 = root / "wt-ARCH-007"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", "v0.3.0-impl-ARCH-007", str(wt_arch7), base_sha], check=True)
+            (wt_arch7 / "g.txt").write_text("g1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wt_arch7), "add", "g.txt"], check=True)
+            subprocess.run(["git", "-C", str(wt_arch7), "commit", "-q", "-m", "ARCH-007: committed"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "merge",
+                    "--no-ff",
+                    "-q",
+                    "v0.3.0-impl-ARCH-007",
+                    "-m",
+                    "Merge v0.3.0-impl-ARCH-007 into v0.3.0-impl",
+                ],
+                check=True,
+            )
+            (wt_arch7 / "g.txt").write_text("dirty uncommitted edit\n", encoding="utf-8")
+
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.3.0"
+            ver.mkdir(parents=True)
+
+            def write_log(tid: str, b_sha: str, truncated: bool) -> None:
+                body = (
+                    "Response was truncated: the model reached its output token limit.\n"
+                    if truncated
+                    else "Fatal error during verification.\n"
+                )
+                (ver / f"{tid}-20261213-210000.log").write_text(
+                    "\n".join(
+                        [
+                            "=== ORCHESTRATOR CHILD DISPATCH ===",
+                            f"Ticket ID:    {tid}",
+                            f"Run ID:       {tid}-20261213-210000-aaaa",
+                            "Role Profile: agents/technical-artist.md (technical-artist)",
+                            "Runtime:      pi-profile (provider=openai-codex, model=gpt-6.3-astra, thinking=high)",
+                            f"Branch:       v0.3.0-impl-{tid}",
+                            f"Base SHA:     {b_sha}",
+                            "Dispatch UTC: 2026-12-13T21:00:00Z",
+                            "===================================",
+                            body,
+                            "=== ORCHESTRATOR CHILD EXIT code=1 utc=2026-12-13T21:10:00Z ===",
+                        ]
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            write_log("ARCH-001", base_sha, truncated=True)
+            write_log("ARCH-002", base_sha, truncated=False)
+            write_log("ARCH-003", base_sha, truncated=True)
+            write_log("ARCH-004", base_sha, truncated=True)
+            write_log("ARCH-005", post_merge_sha, truncated=False)
+            write_log("ARCH-007", base_sha, truncated=True)
+
+            state = server.collect_state(repo, "safeguard-repo", [], requested_version="v0.3.0")
+            nodes = {n["id"]: n for n in state["nodes"]}
+
+            # ARCH-001 must be promoted to merged with warning + merge_commit, unblocking ARCH-006
+            self.assertEqual(nodes["ARCH-001"]["status"], "merged")
+            self.assertTrue(nodes["ARCH-001"]["merged_with_warning"])
+            self.assertTrue(nodes["ARCH-001"]["output_truncated"])
+            self.assertEqual(nodes["ARCH-001"]["exit_reason"], "output_token_limit")
+            self.assertIsNotNone(nodes["ARCH-001"]["merge_commit"])
+            self.assertEqual(nodes["ARCH-006"]["status"], "ready")
+
+            # Safeguards: ARCH-002 (0 commits), ARCH-003 (unmerged), ARCH-004 (WIP tip), ARCH-005 (failed rerun) stay failed
+            self.assertEqual(nodes["ARCH-002"]["status"], "failed")
+            self.assertFalse(nodes["ARCH-002"]["merged_with_warning"])
+
+            self.assertEqual(nodes["ARCH-003"]["status"], "failed")
+            self.assertFalse(nodes["ARCH-003"]["merged_with_warning"])
+            self.assertTrue(nodes["ARCH-003"]["output_truncated"])
+            self.assertEqual(nodes["ARCH-003"]["exit_reason"], "output_token_limit")
+
+            self.assertEqual(nodes["ARCH-004"]["status"], "failed")
+            self.assertFalse(nodes["ARCH-004"]["merged_with_warning"])
+
+            self.assertEqual(nodes["ARCH-005"]["status"], "failed")
+            self.assertFalse(nodes["ARCH-005"]["merged_with_warning"])
+
+            self.assertEqual(nodes["ARCH-007"]["status"], "failed")
+            self.assertFalse(nodes["ARCH-007"]["merged_with_warning"])
+
+            # Timeline marks ARCH-001 as verified merged + output token limit
+            arch1_events = [e for e in state["timeline"] if e["ticket"] == "ARCH-001" and e["type"] == "complete"]
+            self.assertEqual(len(arch1_events), 1)
+            self.assertIn("output token limit", arch1_events[0]["message"])
+            self.assertIn("verified merged", arch1_events[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

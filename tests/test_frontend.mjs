@@ -1774,3 +1774,110 @@ test("Execution pipeline frontend guards: stale fetchState ignored, stageBusy pr
   assert.ok(recoveredInput && !recoveredInput.disabled, "Auto-start checkbox must re-enable after network error");
   assert.equal(recoveredInput.checked, false, "Auto-start checkbox must revert to server state after network error");
 });
+
+test("Truncated output token limit warning badges and inspector banners render for merged-with-warning and failed nodes", async () => {
+  const { doc, flush } = createMockRuntime({
+    groups: [{ index: 1, name: "Group 3", parallel: true }],
+    edges: [],
+    nodes: [
+      {
+        id: "ARCH-012",
+        kind: "ticket",
+        title: "Working trades",
+        owner: "Technical Artist",
+        role_key: "technical-artist",
+        model: "gpt-6.3-astra",
+        thinking: "high",
+        group_index: 1,
+        group_name: "Group 3",
+        status: "merged",
+        merged_with_warning: true,
+        output_truncated: true,
+        exit_reason: "output_token_limit",
+        merge_commit: { sha: "ec37a346", subject: "Merge v0.2.1-impl-ARCH-012 into v0.2.1-impl" },
+        branch: "v0.2.1-impl-ARCH-012",
+        depends_on: [],
+        checks: [],
+        owns: [],
+        shared_edits: [],
+        runs: [
+          {
+            run_id: "ARCH-012-1",
+            dispatch_utc: "2026-12-13T21:36:41Z",
+            duration_sec: 2232,
+            exit_code: 1,
+            output_truncated: true,
+            exit_reason: "output_token_limit",
+            rel_path: "v0.2.1/ARCH-012.log",
+          },
+        ],
+        git: { exists: true, ahead_count: 1, dirty_count: 0, commits: [{ sha: "b064aeb2", subject: "ARCH-012: build trade meshes" }] },
+      },
+      {
+        id: "ARCH-013",
+        kind: "ticket",
+        title: "Unmerged truncated task",
+        owner: "Technical Artist",
+        role_key: "technical-artist",
+        model: "gpt-6.3-astra",
+        thinking: "high",
+        group_index: 1,
+        group_name: "Group 3",
+        status: "failed",
+        merged_with_warning: false,
+        output_truncated: true,
+        exit_reason: "output_token_limit",
+        merge_commit: null,
+        branch: "v0.2.1-impl-ARCH-013",
+        depends_on: [],
+        checks: [],
+        owns: [],
+        shared_edits: [],
+        runs: [
+          {
+            run_id: "ARCH-013-1",
+            dispatch_utc: "2026-12-13T21:40:00Z",
+            duration_sec: 900,
+            exit_code: 1,
+            output_truncated: true,
+            exit_reason: "output_token_limit",
+            rel_path: "v0.2.1/ARCH-013.log",
+          },
+        ],
+        git: { exists: true, ahead_count: 1, dirty_count: 0, commits: [{ sha: "deadbeef", subject: "WIP: partial" }] },
+      },
+    ],
+  });
+  await flush();
+
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  await flush();
+  const dag = doc.getElementById("dag-columns");
+  const arch12Card = dag.querySelector('.node-card[data-id="ARCH-012"]');
+  const arch13Card = dag.querySelector('.node-card[data-id="ARCH-013"]');
+
+  assert.ok(arch12Card && arch12Card.classList.contains("status-merged"), "ARCH-012 card must render as merged");
+  assert.ok(arch12Card.querySelector(".badge-warn"), "ARCH-012 card must render warning badge");
+  assert.match(arch12Card.innerHTML, /TRUNCATED/);
+
+  assert.ok(arch13Card && arch13Card.classList.contains("status-failed"), "ARCH-013 card must render as failed");
+  assert.ok(arch13Card.querySelector(".badge-warn"), "ARCH-013 card must render truncated warning badge");
+  assert.match(arch13Card.innerHTML, /token limit/);
+  assert.match(arch13Card.innerHTML, /1 unmerged/);
+
+  // Clicking ARCH-012 opens inspector with verified-merged warning banner + truncated run badge
+  arch12Card.click();
+  await flush();
+  const inspBody = doc.getElementById("insp-body");
+  assert.ok(inspBody.querySelector(".insp-warn-banner"), "ARCH-012 inspector must show verified-merged warning banner");
+  assert.match(inspBody.innerHTML, /Verified Merged Despite Non-Zero Exit \(Output Token Limit\)/);
+  assert.match(inspBody.innerHTML, /ec37a346/);
+  assert.match(inspBody.innerHTML, /✗ 1 • truncated/);
+
+  // Clicking ARCH-013 opens inspector with unmerged token-limit danger banner
+  arch13Card.click();
+  await flush();
+  assert.ok(inspBody.querySelector(".insp-warn-danger"), "ARCH-013 inspector must show unmerged danger banner");
+  assert.match(inspBody.innerHTML, /Output Token Limit Reached \(Not Merged\)/);
+  assert.match(inspBody.innerHTML, /1 unmerged commit/);
+});

@@ -2613,6 +2613,15 @@
       live && live.pattern_alerts && live.pattern_alerts.length
         ? `<span class="badge-alert">${live.pattern_alerts.length} ALERT</span>`
         : "";
+    const warnBadge = n.merged_with_warning
+      ? `<span class="badge-warn" title="${esc(
+          n.exit_reason === "output_token_limit"
+            ? "Verified merged in Git despite output token limit truncation — no restart required"
+            : `Verified merged in Git despite Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"} — no restart required`
+        )}">${n.exit_reason === "output_token_limit" ? "⚠ TRUNCATED" : `⚠ EXIT ${esc(String(lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"))}`}</span>`
+      : n.status === "failed" && n.exit_reason === "output_token_limit"
+        ? `<span class="badge-warn" title="Model reached its output token limit (not merged)">⚠ TRUNCATED</span>`
+        : "";
 
     let footerHtml = "";
     if (n.status === "running" && live) {
@@ -2643,10 +2652,12 @@
         ${commit ? `<div class="commit-tag" title="${esc(commit.subject)}">${esc(commit.sha)} ${esc(commit.subject)}</div>` : ""}
       `;
     } else if (n.status === "failed") {
+      const failReason = n.exit_reason === "output_token_limit" ? " • token limit" : "";
+      const unmergedCnt = n.git && n.git.ahead_count > 0 ? ` • ${n.git.ahead_count} unmerged` : "";
       footerHtml = `
         <div class="footer-row">
-          <span style="color:var(--failed)">Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"}</span>
-          <span>${n.runs.length} attempt${n.runs.length === 1 ? "" : "s"}</span>
+          <span style="color:var(--failed)">Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"}${failReason}</span>
+          <span>${n.runs.length} attempt${n.runs.length === 1 ? "" : "s"}${unmergedCnt}</span>
         </div>
       `;
     } else if (n.block_reason) {
@@ -2670,6 +2681,7 @@
           ${modelText ? `<span class="model-badge">${esc(modelText)}</span>` : ""}
           ${waveBadge}
           ${hwBadge}
+          ${warnBadge}
           ${alertBadge}
         </div>
         <div class="node-title" title="${esc(n.title)}">${esc(n.title)}</div>
@@ -3156,6 +3168,23 @@
           <div class="kv-item"><div class="kv-k">Context Packet</div><div class="kv-v">${n.brief_rel_path ? fmtBytes(n.brief_bytes) : "Not built yet"}</div></div>
         </div>
         ${n.mirror_dir ? `<div style="margin-top:6px; font-size:11px; color:var(--text-dim);">Mirror: <code>${esc(n.mirror_dir)}</code></div>` : ""}
+        ${
+          n.merged_with_warning
+            ? `<div class="insp-warn-banner">
+                <strong>Verified Merged Despite Non-Zero Exit${n.exit_reason === "output_token_limit" ? " (Output Token Limit)" : ""}</strong>
+                <div>Commits on <code>${esc(n.branch || "")}</code> were verified merged into the integration branch${
+                  n.merge_commit && n.merge_commit.sha ? ` (<code>${esc(n.merge_commit.sha)}</code>)` : ""
+                } after Exit ${esc(String((n.runs && n.runs.length ? n.runs[n.runs.length - 1].exit_code : "?") ?? "?"))}. No restart is required.</div>
+              </div>`
+            : n.status === "failed" && n.exit_reason === "output_token_limit"
+              ? `<div class="insp-warn-banner insp-warn-danger">
+                  <strong>Output Token Limit Reached (Not Merged)</strong>
+                  <div>The latest run exited non-zero after hitting the model output token limit and is not merged into the integration branch${
+                    git.ahead_count > 0 ? ` (${git.ahead_count} unmerged commit${git.ahead_count === 1 ? "" : "s"} on branch)` : ""
+                  }.</div>
+                </div>`
+              : ""
+        }
       </div>
     `;
 
@@ -3401,7 +3430,12 @@
         .reverse()
         .map((r) => {
           const isSel = r.rel_path === activeRel ? "active" : "";
-          const badge = r.exit_code === 0 ? "✓ 0" : r.exit_code == null ? "● LIVE" : `✗ ${r.exit_code}`;
+          const badge =
+            r.exit_code === 0
+              ? "✓ 0"
+              : r.exit_code == null
+                ? "● LIVE"
+                : `✗ ${r.exit_code}${r.output_truncated ? " • truncated" : ""}`;
           return `
             <div class="run-item ${isSel}" data-log="${esc(r.rel_path)}">
               <span>${esc(r.dispatch_utc || r.run_id)}</span>

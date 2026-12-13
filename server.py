@@ -308,6 +308,15 @@ EXIT_FOOTER_RE = re.compile(
     r"^===\s*ORCHESTRATOR CHILD EXIT\s+code=(-?\d+)\s+utc=([^\s=]+)\s*===\s*$",
     re.M,
 )
+OUTPUT_TRUNCATED_RE = re.compile(
+    r"Response was truncated:.*output token limit|reached its output token limit",
+    re.I,
+)
+WIP_COMMIT_RE = re.compile(r"^WIP(?:\s*[:\-(\[]|\b)", re.I)
+MERGE_BRANCH_SUBJECT_RE = re.compile(
+    r"^Merge\s+(?:branch\s+['\"]?)?([^\s'\"]+)(?:['\"]?)?\s+into\s+",
+    re.I,
+)
 RUNTIME_LINE_RE = re.compile(
     r"^(?P<runtime>[^\s(]+)(?:\s*\((?P<meta>[^)]*)\))?"
 )
@@ -4539,10 +4548,10 @@ def parse_log_metadata(
     tail_text = ""
     try:
         with log_path.open("rb") as f:
-            head_text = f.read(4096).decode("utf-8", errors="replace")
-            if size > 4096:
-                f.seek(max(0, size - 4096))
-                tail_text = f.read(4096).decode("utf-8", errors="replace")
+            head_text = f.read(8192).decode("utf-8", errors="replace")
+            if size > 8192:
+                f.seek(max(0, size - 8192))
+                tail_text = f.read(8192).decode("utf-8", errors="replace")
             else:
                 tail_text = head_text
     except Exception:
@@ -4634,6 +4643,10 @@ def parse_log_metadata(
     start_ts = parse_iso_utc(dispatch_utc)
     end_ts = parse_iso_utc(completed_utc)
     duration_sec = int(end_ts - start_ts) if (start_ts and end_ts and end_ts >= start_ts) else None
+    output_truncated = bool(
+        OUTPUT_TRUNCATED_RE.search(head_text) or OUTPUT_TRUNCATED_RE.search(tail_text)
+    )
+    exit_reason = "output_token_limit" if (output_truncated and exit_code != 0) else ""
 
     try:
         rel_log = str(log_path.relative_to(orch_dir))
@@ -4656,6 +4669,8 @@ def parse_log_metadata(
         "completed_utc": completed_utc,
         "duration_sec": duration_sec,
         "exit_code": exit_code,
+        "output_truncated": output_truncated,
+        "exit_reason": exit_reason,
         "size_bytes": size,
         "mtime": stat.st_mtime,
         "rel_path": rel_log,
@@ -5854,6 +5869,8 @@ def collect_state(
     # Find impl branch HEAD to check merged tickets (reusing single git for-each-ref snapshot)
     impl_wt = next((w for w in worktrees if w.get("branch") == f"{version}-impl"), None)
     impl_merged_branches: set[str] = set()
+    impl_merge_by_parent: dict[str, dict[str, Any]] = {}
+    impl_merge_by_branch: dict[str, dict[str, Any]] = {}
     impl_base_sha: str | None = (impl_wt.get("head") if impl_wt else None) or local_branches.get(f"{version}-impl")
     if impl_base_sha and has_local and is_git_repo(effective_dir):
         merged_out = run_cmd(["git", "-C", str(effective_dir), "branch", "--merged", f"{version}-impl"], timeout=3.0)
@@ -5861,6 +5878,38 @@ def collect_state(
             b = line.strip().lstrip("*+ ").strip()
             if b:
                 impl_merged_branches.add(b)
+        merges_out = run_cmd(
+            [
+                "git",
+                "-C",
+                str(effective_dir),
+                "log",
+                "--merges",
+                "--first-parent",
+                "--format=%h|%P|%ct|%s",
+                "-n",
+                "200",
+                f"{version}-impl",
+            ],
+            timeout=3.0,
+        )
+        for line in merges_out.splitlines():
+            parts = line.split("|", 3)
+            if len(parts) != 4:
+                continue
+            m_sha, parents_str, epoch_str, subj = parts
+            parents = [p.strip() for p in parents_str.split() if p.strip()]
+            try:
+                m_epoch = int(epoch_str.strip())
+            except ValueError:
+                m_epoch = 0
+            mc_info = {"sha": m_sha.strip(), "subject": subj.strip(), "epoch": m_epoch}
+            for p_sha in parents[1:]:
+                impl_merge_by_parent.setdefault(p_sha, mc_info)
+                impl_merge_by_parent.setdefault(p_sha[:8], mc_info)
+            bm = MERGE_BRANCH_SUBJECT_RE.match(subj.strip())
+            if bm:
+                impl_merge_by_branch.setdefault(bm.group(1), mc_info)
 
     spec_ids = {t["id"] for t in spec_tickets}
     pre_exec_ids = {
@@ -6002,9 +6051,22 @@ def collect_state(
         )
         wt = wt_by_branch.get(branch_name)
         wt_path = Path(wt["path"]) if wt else (Path(act["worktree"]) if act and act.get("worktree") else None)
-        base_sha = (act or {}).get("base_sha") or (latest_run or {}).get("base_sha") or impl_base_sha
+        run_base_sha = (act or {}).get("base_sha") or (latest_run or {}).get("base_sha") or ""
+        base_sha = run_base_sha or impl_base_sha
 
         git_info = _cached_git_info(wt_path, branch_name, base_sha)
+        branch_tip_sha = local_branches.get(branch_name) or ""
+        merge_commit = (
+            impl_merge_by_parent.get(branch_tip_sha)
+            or (impl_merge_by_parent.get(branch_tip_sha[:8]) if branch_tip_sha else None)
+            or impl_merge_by_branch.get(branch_name)
+        )
+        latest_commit_subject = (
+            str(git_info["commits"][0].get("subject") or "")
+            if git_info.get("commits")
+            else ""
+        )
+        is_wip_tip = bool(WIP_COMMIT_RE.match(latest_commit_subject))
 
         is_running = bool(act or live_stat or _has_live_stage_process(tid))
         has_clean_exit = bool(latest_run and latest_run.get("exit_code") == 0)
@@ -6013,11 +6075,45 @@ def collect_state(
             and not is_running
             and (latest_run.get("exit_code") is None or latest_run.get("exit_code") != 0)
         )
-        is_merged = bool(
+        clean_merged = bool(
             branch_name in impl_merged_branches
             and has_clean_exit
             and git_info.get("dirty_count", 0) == 0
         )
+        # Safeguard: only promote a non-zero-exit ticket to merged when Git proves non-WIP work
+        # from this run landed on <version>-impl with a clean working tree (blocks 0-commit
+        # branches sitting at base_sha, unmerged truncated runs, WIP commits, and failed re-runs).
+        has_verified_commits = bool(
+            not is_wip_tip
+            and (
+                (bool(run_base_sha) and git_info.get("ahead_count", 0) > 0)
+                or (
+                    not run_base_sha
+                    and bool(branch_tip_sha)
+                    and (
+                        branch_tip_sha in impl_merge_by_parent
+                        or branch_tip_sha[:8] in impl_merge_by_parent
+                    )
+                )
+            )
+        )
+        run_dispatch_ts = parse_iso_utc((latest_run or {}).get("dispatch_utc")) if latest_run else None
+        deleted_branch_merged = bool(
+            not git_info.get("exists")
+            and branch_name not in local_branches
+            and merge_commit is not None
+            and run_dispatch_ts is not None
+            and int(merge_commit.get("epoch") or 0) >= int(run_dispatch_ts) - 5
+        )
+        merged_after_nonzero_exit = bool(
+            has_failed_exit
+            and git_info.get("dirty_count", 0) == 0
+            and (
+                (branch_name in impl_merged_branches and has_verified_commits)
+                or deleted_branch_merged
+            )
+        )
+        is_merged = clean_merged or merged_after_nonzero_exit
 
         if is_running:
             status = "running"
@@ -6074,6 +6170,14 @@ def collect_state(
             "group_name": grp["name"],
             "parallel": grp["parallel"],
             "status": status,
+            "merged_with_warning": bool(merged_after_nonzero_exit),
+            "output_truncated": bool(latest_run and latest_run.get("output_truncated")),
+            "exit_reason": str((latest_run or {}).get("exit_reason") or ""),
+            "merge_commit": (
+                {"sha": merge_commit["sha"], "subject": merge_commit["subject"]}
+                if (is_merged and merge_commit)
+                else None
+            ),
             "branch": branch_name,
             "worktree": str(wt_path) if wt_path else "",
             "live": live_stat,
@@ -6749,13 +6853,20 @@ def collect_state(
         if r.get("completed_utc"):
             ok = r.get("exit_code") == 0
             dur = f" in {r['duration_sec']}s" if r.get("duration_sec") is not None else ""
+            reason_note = " (output token limit)" if (not ok and r.get("output_truncated")) else ""
+            latest_for_tid = (runs_by_ticket.get(r["ticket_id"]) or [None])[-1]
+            merged_note = (
+                " — verified merged"
+                if (not ok and latest_for_tid is r and node_status_map.get(r["ticket_id"]) == "merged")
+                else ""
+            )
             timeline.append({
                 "time": r["completed_utc"],
-                "type": "complete" if ok else "fail",
+                "type": "complete" if (ok or bool(merged_note)) else "fail",
                 "ticket": r["ticket_id"],
                 "role": r.get("role", ""),
                 "model": r.get("model", ""),
-                "message": f"{r['ticket_id']} exited with code {r.get('exit_code')}{dur}",
+                "message": f"{r['ticket_id']} exited with code {r.get('exit_code')}{dur}{reason_note}{merged_note}",
             })
     timeline.sort(key=lambda e: e["time"], reverse=True)
 
