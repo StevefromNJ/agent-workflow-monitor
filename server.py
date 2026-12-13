@@ -88,7 +88,23 @@ _GH_REPOS_LOCK = threading.Lock()
 _GH_REPOS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 GH_REPOS_CACHE_TTL_SEC = 60.0
 
-PRIMARY_AUTO_START_STAGES: tuple[str, ...] = ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR")
+PRIMARY_AUTO_START_STAGES: tuple[str, ...] = (
+    "PRODUCT-MANAGER",
+    "SOFTWARE-ARCHITECT",
+    "ORCHESTRATOR",
+    "STAGE1-GATES",
+    "REVIEW-DESIGN",
+    "REVIEW-ART",
+    "CODE-REVIEW",
+    "RELEASE-LOCK",
+)
+POST_EXEC_AUTO_START_STAGES: tuple[str, ...] = (
+    "STAGE1-GATES",
+    "REVIEW-DESIGN",
+    "REVIEW-ART",
+    "CODE-REVIEW",
+    "RELEASE-LOCK",
+)
 _AUTO_START_STAGE_ALIASES: dict[str, str] = {
     "pm": "PRODUCT-MANAGER",
     "product-manager": "PRODUCT-MANAGER",
@@ -99,6 +115,24 @@ _AUTO_START_STAGE_ALIASES: dict[str, str] = {
     "software_architect": "SOFTWARE-ARCHITECT",
     "orch": "ORCHESTRATOR",
     "orchestrator": "ORCHESTRATOR",
+    "stage1-gates": "STAGE1-GATES",
+    "stage1_gates": "STAGE1-GATES",
+    "quality-gates": "STAGE1-GATES",
+    "quality_gates": "STAGE1-GATES",
+    "review-design": "REVIEW-DESIGN",
+    "review_design": "REVIEW-DESIGN",
+    "design-review": "REVIEW-DESIGN",
+    "design_review": "REVIEW-DESIGN",
+    "review-art": "REVIEW-ART",
+    "review_art": "REVIEW-ART",
+    "art-review": "REVIEW-ART",
+    "art_review": "REVIEW-ART",
+    "code-review": "CODE-REVIEW",
+    "code_review": "CODE-REVIEW",
+    "release-lock": "RELEASE-LOCK",
+    "release_lock": "RELEASE-LOCK",
+    "release-gate": "RELEASE-LOCK",
+    "release_gate": "RELEASE-LOCK",
 }
 
 
@@ -124,8 +158,8 @@ def _load_persisted_auto_start_stages() -> dict[str, bool]:
     raw = data.get("stages") if isinstance(data, dict) else None
     if isinstance(raw, dict):
         # Keep PRODUCT-MANAGER PR auto-start off on fresh server boot (safety default); restore handoff stages.
-        for sid in ("SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
-            if sid in raw:
+        for sid in PRIMARY_AUTO_START_STAGES:
+            if sid != "PRODUCT-MANAGER" and sid in raw:
                 stages[sid] = bool(raw[sid])
     return stages
 
@@ -3168,10 +3202,11 @@ def normalize_auto_start_stage(raw_stage: str) -> str | None:
 
 
 def set_stage_auto_start(config: MonitorConfig, stage_id: str, enabled: bool) -> tuple[int, dict[str, Any]]:
-    """Enable or disable Auto-Start for one primary pipeline stage (PRODUCT-MANAGER, SOFTWARE-ARCHITECT, ORCHESTRATOR)."""
+    """Enable or disable Auto-Start for a supported pipeline, review, or release stage."""
     norm = normalize_auto_start_stage(stage_id)
     if not norm:
-        return HTTPStatus.BAD_REQUEST, {"error": f"Unsupported auto-start stage '{stage_id}'. Expected PRODUCT-MANAGER, SOFTWARE-ARCHITECT, or ORCHESTRATOR."}
+        supported = ", ".join(PRIMARY_AUTO_START_STAGES)
+        return HTTPStatus.BAD_REQUEST, {"error": f"Unsupported auto-start stage '{stage_id}'. Expected one of: {supported}."}
     if norm == "PRODUCT-MANAGER":
         return HTTPStatus.OK, set_automation_enabled(config, enabled)
 
@@ -3194,12 +3229,13 @@ def set_stage_auto_start(config: MonitorConfig, stage_id: str, enabled: bool) ->
 
 
 def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]:
-    """Auto-start SOFTWARE-ARCHITECT or ORCHESTRATOR when their upstream stage has completed handoff."""
+    """Auto-start enabled pipeline, review, or release stages when their upstream handoff is complete."""
     with _AUTO_START_LOCK:
         stages_cfg = dict(_AUTO_START_STATE.get("stages") or {})
         sa_auto = bool(stages_cfg.get("SOFTWARE-ARCHITECT"))
         orch_auto = bool(stages_cfg.get("ORCHESTRATOR"))
-    if not (sa_auto or orch_auto):
+        post_auto = [sid for sid in POST_EXEC_AUTO_START_STAGES if stages_cfg.get(sid)]
+    if not (sa_auto or orch_auto or post_auto):
         return []
 
     started_events: list[dict[str, Any]] = []
@@ -3216,28 +3252,58 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
             if not ver_dir.is_dir() or ver_dir.name == "active":
                 continue
             pstate = safe_read_json(ver_dir / "pipeline-state.json")
-            if not isinstance(pstate, dict):
+            pstate_dict = pstate if isinstance(pstate, dict) else {}
+            rpid = pstate_dict.get("runner_pid")
+            if pstate_dict.get("status") == "running" and isinstance(rpid, int) and pid_alive(rpid):
                 continue
-            rpid = pstate.get("runner_pid")
-            if pstate.get("status") == "running" and isinstance(rpid, int) and pid_alive(rpid):
-                continue
-            stages = pstate.get("stages") or {}
-            version = str(pstate.get("version") or ver_dir.name)
-            branch = str(pstate.get("branch") or f"{version}-spec")
-            pr_num = pstate.get("pr_number")
+            stages = pstate_dict.get("stages") or {}
+            version = str(pstate_dict.get("version") or ver_dir.name)
+            branch = str(pstate_dict.get("branch") or f"{version}-spec")
+            pr_num = pstate_dict.get("pr_number")
             pr_int = int(pr_num) if pr_num not in (None, "") else None
 
-            candidates: list[tuple[str, str, str]] = []
-            pm_st = stages.get("PRODUCT-MANAGER") or {}
-            sa_st = stages.get("SOFTWARE-ARCHITECT") or {}
-            orch_st = stages.get("ORCHESTRATOR") or {}
+            candidates: list[tuple[str, str, str, str]] = []
+            if pstate_dict:
+                pm_st = stages.get("PRODUCT-MANAGER") or {}
+                sa_st = stages.get("SOFTWARE-ARCHITECT") or {}
+                orch_st = stages.get("ORCHESTRATOR") or {}
 
-            if sa_auto and pm_st.get("status") == "completed" and str(sa_st.get("status") or "pending") in ("pending", ""):
-                candidates.append(("SOFTWARE-ARCHITECT", "software-architect", str(pm_st.get("run_id") or pstate.get("updated_utc") or "")))
-            elif orch_auto and sa_st.get("status") == "completed" and str(orch_st.get("status") or "pending") in ("pending", ""):
-                candidates.append(("ORCHESTRATOR", "orchestrator", str(sa_st.get("run_id") or pstate.get("updated_utc") or "")))
+                if sa_auto and pm_st.get("status") == "completed" and str(sa_st.get("status") or "pending") in ("pending", ""):
+                    candidates.append(
+                        ("SOFTWARE-ARCHITECT", "software-architect", branch, str(pm_st.get("run_id") or pstate_dict.get("updated_utc") or ""))
+                    )
+                elif orch_auto and sa_st.get("status") == "completed" and str(orch_st.get("status") or "pending") in ("pending", ""):
+                    candidates.append(
+                        ("ORCHESTRATOR", "orchestrator", branch, str(sa_st.get("run_id") or pstate_dict.get("updated_utc") or ""))
+                    )
 
-            for target_stage, role_key, upstream_token in candidates:
+            if post_auto and VERSION_DIR_RE.match(version):
+                try:
+                    st = collect_state(p_dir, o_dir, version)
+                    by_id = {n["id"]: n for n in (st.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
+                    for sid in post_auto:
+                        node = by_id.get(sid)
+                        if not node or node.get("status") != "ready" or node.get("runs"):
+                            continue
+                        if _find_live_stage_pid(o_dir, version, sid) is not None:
+                            continue
+                        deps = sorted(str(d) for d in (node.get("depends_on") or []))
+                        dep_sig = ",".join(
+                            f"{d}:{(by_id.get(d) or {}).get('status', '')}:{len((by_id.get(d) or {}).get('runs') or [])}"
+                            for d in deps
+                        )
+                        candidates.append(
+                            (
+                                sid,
+                                str(node.get("role_key") or ""),
+                                str(node.get("branch") or f"{version}-impl"),
+                                dep_sig or version,
+                            )
+                        )
+                except Exception:
+                    pass
+
+            for target_stage, role_key, target_branch, upstream_token in candidates:
                 hkey = f"{proj['id']}:{version}:{target_stage}:{upstream_token}"
                 with _AUTO_START_LOCK:
                     seen_h = _AUTO_START_STATE.setdefault("handoff_seen_keys", set())
@@ -3250,7 +3316,7 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                     version=version,
                     stage_id=target_stage,
                     action="start",
-                    branch=branch,
+                    branch=target_branch,
                     pr_number=pr_int,
                     role=role_key,
                 )

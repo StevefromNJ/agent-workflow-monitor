@@ -1221,15 +1221,43 @@
   const STAGE_AUTO_START_INFO = {
     "PRODUCT-MANAGER": {
       label: "Auto-start",
+      displayName: "Product Manager",
       hint: "Auto-start Product Manager (cold review → implement → quality gates → handoff) when an open PR is detected",
     },
     "SOFTWARE-ARCHITECT": {
       label: "Auto-start",
+      displayName: "Software Architect",
       hint: "Auto-start Software Architect (draft → cold review → triage → gates → handoff) when Architect handoff is received",
     },
     ORCHESTRATOR: {
       label: "Auto-start",
+      displayName: "Orchestrator",
       hint: "Auto-start Orchestrator automatically once Software Architect completes and enables handoff",
+    },
+    "STAGE1-GATES": {
+      label: "Auto-start",
+      displayName: "Stage 1: Quality Gates",
+      hint: "Auto-start Deterministic Quality Gates once all implementation tickets are merged",
+    },
+    "REVIEW-DESIGN": {
+      label: "Auto-start",
+      displayName: "Designer Visual Review",
+      hint: "Auto-start Designer Visual Review once all implementation tickets are merged",
+    },
+    "REVIEW-ART": {
+      label: "Auto-start",
+      displayName: "Cold Art Reviewer",
+      hint: "Auto-start Independent Cold Art Reviewer once all implementation tickets are merged",
+    },
+    "CODE-REVIEW": {
+      label: "Auto-start",
+      displayName: "Stage 2: Code Review",
+      hint: "Auto-start Independent Code Reviewer once Stage 1 gates & visual reviews pass",
+    },
+    "RELEASE-LOCK": {
+      label: "Auto-start",
+      displayName: "Release Gate",
+      hint: "Auto-start Final Verification & Release Gate once Code Review passes",
     },
   };
 
@@ -1279,12 +1307,8 @@
         if (state.data) {
           state.data.automation = snap;
         }
-        const label =
-          stageId === "PRODUCT-MANAGER"
-            ? "Product Manager"
-            : stageId === "SOFTWARE-ARCHITECT"
-              ? "Software Architect"
-              : "Orchestrator";
+        const info = STAGE_AUTO_START_INFO[stageId];
+        const label = (info && info.displayName) || stageId;
         state.prFeedback = `${label} Auto-start ${wantEnabled ? "enabled" : "disabled"}.`;
         state.prFeedbackType = "ok";
       }

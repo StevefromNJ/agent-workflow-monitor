@@ -1970,6 +1970,116 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertFalse((ver / "run-overrides.json").exists())
 
+    def test_post_execution_stage_auto_start_toggles_and_handoffs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "post-auto-repo"
+            orch = repo / ".orchestrator"
+            ver = orch / "v0.7.0"
+            ver.mkdir(parents=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# stub\n", encoding="utf-8")
+            (repo / "quality-gates").mkdir(parents=True)
+            (repo / "quality-gates" / "run_gates.py").write_text("# stub\n", encoding="utf-8")
+            (repo / "agents").mkdir(parents=True)
+            (repo / "agents" / "designer.md").write_text("# designer\n", encoding="utf-8")
+            (repo / "agents" / "art-reviewer.md").write_text("# art reviewer\n", encoding="utf-8")
+            (repo / "agents" / "code-reviewer.md").write_text("# code reviewer\n", encoding="utf-8")
+            spec_dir = repo / "docs" / "specs"
+            spec_dir.mkdir(parents=True)
+            (spec_dir / "v0.7.0-technical-spec.md").write_text(
+                "\n".join(
+                    [
+                        "## Implementation Tickets",
+                        "| ID | Title | Owner | Scope | Depends On |",
+                        "|---|---|---|---|---|",
+                        "| ARCH-001 | Core | Implementer | Base | None |",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Mark ARCH-001 completed via clean exit log so Stage 1 nodes become "ready"
+            (ver / "ARCH-001-20261213-120000.log").write_text(
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T12:05:00Z ===\n",
+                encoding="utf-8",
+            )
+
+            auto_file = Path(td) / "auto-start.json"
+            cfg = server.MonitorConfig([repo], [])
+            prev_env = server.os.environ.get("WORKFLOW_AUTO_START_FILE")
+            server.os.environ["WORKFLOW_AUTO_START_FILE"] = str(auto_file)
+            post_stages = ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK")
+            try:
+                for sid in server.PRIMARY_AUTO_START_STAGES:
+                    server.set_stage_auto_start(cfg, sid, False)
+
+                launched: list[dict[str, object]] = []
+
+                def fake_stage_action(**kwargs: object) -> tuple[int, dict[str, object]]:
+                    launched.append(dict(kwargs))
+                    return 200, {"ok": True, "pid": 7171}
+
+                # Enable Stage 1: Gates & Visual Review auto-start toggles -> auto-launches ready Stage 1 stages
+                with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
+                    for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+                        code, snap = server.set_stage_auto_start(cfg, sid, True)
+                        self.assertEqual(code, 200)
+                        self.assertTrue(snap["stages"][sid])
+
+                self.assertEqual(
+                    [x["stage_id"] for x in launched],
+                    ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"],
+                )
+
+                # Enable CODE-REVIEW and RELEASE-LOCK while still pending -> persisted but NOT launched yet
+                with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
+                    for sid in ("CODE-REVIEW", "RELEASE-LOCK"):
+                        code, snap = server.set_stage_auto_start(cfg, sid, True)
+                        self.assertEqual(code, 200)
+                        self.assertTrue(snap["stages"][sid])
+                self.assertEqual(len(launched), 3)
+
+                # Verify persistence across fresh reload
+                reloaded = server._load_persisted_auto_start_stages()
+                for sid in post_stages:
+                    self.assertTrue(reloaded[sid], f"Expected {sid} to persist in auto-start.json")
+
+                # Complete Stage 1 stages -> CODE-REVIEW becomes ready and auto-launches
+                for tid, fname in (
+                    ("QUALITY-GATES-v0.7.0", "QUALITY-GATES-v0.7.0-20261213-121000.log"),
+                    ("DESIGN-REVIEW-v0.7.0", "DESIGN-REVIEW-v0.7.0-20261213-121000.log"),
+                    ("ART-REVIEW-v0.7.0", "ART-REVIEW-v0.7.0-20261213-121000.log"),
+                ):
+                    (ver / fname).write_text(
+                        f"Ticket ID: {tid}\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T12:15:00Z ===\n",
+                        encoding="utf-8",
+                    )
+                server._CACHE.clear()
+                with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
+                    server.check_and_auto_start_handoffs(cfg)
+                self.assertEqual([x["stage_id"] for x in launched], ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW"])
+
+                # Complete CODE-REVIEW -> RELEASE-LOCK becomes ready and auto-launches
+                (ver / "CODE-REVIEW-v0.7.0-20261213-122000.log").write_text(
+                    "Ticket ID: CODE-REVIEW-v0.7.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T12:25:00Z ===\n",
+                    encoding="utf-8",
+                )
+                server._CACHE.clear()
+                with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
+                    server.check_and_auto_start_handoffs(cfg)
+                self.assertEqual(
+                    [x["stage_id"] for x in launched],
+                    ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK"],
+                )
+
+                for sid in server.PRIMARY_AUTO_START_STAGES:
+                    server.set_stage_auto_start(cfg, sid, False)
+            finally:
+                if prev_env is None:
+                    server.os.environ.pop("WORKFLOW_AUTO_START_FILE", None)
+                else:
+                    server.os.environ["WORKFLOW_AUTO_START_FILE"] = prev_env
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -401,6 +401,11 @@ function createMockRuntime(customStateOverrides = {}) {
     "PRODUCT-MANAGER": false,
     "SOFTWARE-ARCHITECT": false,
     ORCHESTRATOR: false,
+    "STAGE1-GATES": false,
+    "REVIEW-DESIGN": false,
+    "REVIEW-ART": false,
+    "CODE-REVIEW": false,
+    "RELEASE-LOCK": false,
   };
   let pmMessages = [
     {
@@ -1590,4 +1595,50 @@ test("Fresh monitor adheres to Default models and Reset clears stage and nested 
   assert.equal(resetCrPicker.querySelector(".pr-sel-provider").value, "antigravity");
   assert.equal(resetCrPicker.querySelector(".pr-sel-model").value, "gemini-4-neon");
   assert.match(resetCrPicker.innerHTML, /Default/);
+});
+
+test("Stage 1 Gates & Visual Review, Stage 2 Code Review, and Release Gate render Auto-start toggles", async () => {
+  const mkStage = (id, col, grp, roleKey, owner) => ({
+    id,
+    kind: "milestone",
+    title: id,
+    owner,
+    role_key: roleKey,
+    group_index: col,
+    group_name: grp,
+    parallel: col === 5,
+    status: "pending",
+    depends_on: [],
+    runs: [],
+    git: { exists: false, dirty_count: 0, commits: [] },
+  });
+
+  const extraNodes = [
+    mkStage("STAGE1-GATES", 5, "Stage 1: Gates & Visual Review", "orchestrator", "Orchestrator"),
+    mkStage("REVIEW-DESIGN", 5, "Stage 1: Gates & Visual Review", "designer", "Designer"),
+    mkStage("REVIEW-ART", 5, "Stage 1: Gates & Visual Review", "art-reviewer", "Art Reviewer"),
+    mkStage("CODE-REVIEW", 6, "Stage 2: Code Review", "code-reviewer", "Code Reviewer"),
+    mkStage("RELEASE-LOCK", 7, "Release Gate", "orchestrator", "Orchestrator"),
+  ];
+
+  const { doc, apiCalls, flush } = createMockRuntime({ nodes: extraNodes, edges: [] });
+  await flush();
+
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  const dag = doc.getElementById("dag-columns");
+
+  for (const sid of ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK"]) {
+    const input = dag.querySelector(`.stage-auto-start-input[data-stage-id="${sid}"]`);
+    assert.ok(input, `Expected Auto-start toggle on ${sid}`);
+    input.checked = true;
+    input.dispatchEvent({ type: "change" });
+    await flush();
+
+    const call = apiCalls.find((c) => c.url === "/api/automation" && c.body?.stage === sid);
+    assert.ok(call && call.body.enabled === true, `Expected POST /api/automation enabled=true for ${sid}`);
+    assert.ok(
+      dag.querySelector(`.stage-auto-start-row[data-auto-stage="${sid}"]`).classList.contains("armed"),
+      `Expected ${sid} Auto-start row to show armed state`
+    );
+  }
 });
