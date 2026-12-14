@@ -392,6 +392,10 @@ VERSION_DIR_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
 
 def run_cmd(cmd: list[str], timeout: float = 4.0) -> str:
     try:
+        env: dict[str, str] | None = None
+        if cmd and os.path.basename(str(cmd[0])).lower() in ("git", "git.exe"):
+            env = dict(os.environ)
+            env["GIT_OPTIONAL_LOCKS"] = "0"
         proc = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -399,6 +403,7 @@ def run_cmd(cmd: list[str], timeout: float = 4.0) -> str:
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
         return proc.stdout or ""
     except Exception:
@@ -3283,28 +3288,32 @@ def run_stage_action(
         with _LAUNCH_LOCK:
             _RESETTING_STAGES.add(reset_key)
         try:
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(pipeline_script),
-                    "stage-reset",
-                    "--repo-root",
-                    str(project_dir),
-                    "--version",
-                    version,
-                    "--stage",
-                    stage_id,
-                ],
-                cwd=str(project_dir),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=30,
-                check=False,
-            )
+            proc: subprocess.CompletedProcess[str] | None = None
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(pipeline_script),
+                        "stage-reset",
+                        "--repo-root",
+                        str(project_dir),
+                        "--version",
+                        version,
+                        "--stage",
+                        stage_id,
+                    ],
+                    cwd=str(project_dir),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=90,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                proc = None
             data: dict[str, Any] = {}
-            if proc.returncode == 0:
+            if proc is not None and proc.returncode == 0:
                 try:
                     parsed = json.loads(proc.stdout)
                     if isinstance(parsed, dict):
@@ -3334,26 +3343,30 @@ def run_stage_action(
                 _RESETTING_STAGES.discard(reset_key)
 
     if action == "stop":
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(pipeline_script),
-                "stage-stop",
-                "--repo-root",
-                str(project_dir),
-                "--version",
-                version,
-                "--stage",
-                stage_id,
-            ],
-            cwd=str(project_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=20,
-            check=False,
-        )
+        proc = None
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(pipeline_script),
+                    "stage-stop",
+                    "--repo-root",
+                    str(project_dir),
+                    "--version",
+                    version,
+                    "--stage",
+                    stage_id,
+                ],
+                cwd=str(project_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            proc = None
         # Safety net runs even if pipeline.py stage-stop failed (older branch / startup window / STAGE1-GATES)
         cleanup_ids = set(_stage_reset_id_set(stage_id, version))
         if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "RELEASE-LOCK"):
@@ -3367,10 +3380,17 @@ def run_stage_action(
             launched_stopped.append(stage_id)
         with _CACHE_LOCK:
             _CACHE.clear()
-        if proc.returncode != 0 and not extra_stopped and not launched_stopped:
-            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": proc.stderr.strip() or proc.stdout.strip() or "Stage stop failed"}
+        if (proc is None or proc.returncode != 0) and not extra_stopped and not launched_stopped:
+            err_msg = (
+                "Stage stop timed out"
+                if proc is None
+                else (proc.stderr.strip() or proc.stdout.strip() or "Stage stop failed")
+            )
+            return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": err_msg}
         try:
-            data = json.loads(proc.stdout)
+            data = json.loads(proc.stdout) if proc is not None else {}
+            if not isinstance(data, dict) or not data:
+                data = {"stopped": True, "version": version, "stage": stage_id}
         except json.JSONDecodeError:
             data = {"stopped": True, "version": version, "stage": stage_id}
         if extra_stopped or launched_stopped:
@@ -5120,7 +5140,7 @@ def get_worktree_git_info(
         if wt_status_cache is not None and wt_key in wt_status_cache:
             changes = list(wt_status_cache[wt_key])
         else:
-            status_out = run_cmd(["git", "-C", wt_key, "status", "--short"], timeout=3.0)
+            status_out = run_cmd(["git", "--no-optional-locks", "-C", wt_key, "status", "--short"], timeout=3.0)
             for line in status_out.splitlines():
                 if len(line) >= 4:
                     code = line[:2].strip() or "?"

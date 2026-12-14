@@ -3637,6 +3637,55 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertIsNotNone(m, f"Expected match for: {subject}")
             self.assertEqual(m.group(1), expected_branch)
 
+    def test_git_status_poll_disables_optional_locks(self) -> None:
+        captured: list[tuple[list[str], dict[str, str] | None]] = []
+
+        def fake_subprocess_run(cmd, *args, **kwargs):
+            captured.append((list(cmd), kwargs.get("env")))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "wt"
+            wt.mkdir()
+            with mock.patch.object(server.subprocess, "run", side_effect=fake_subprocess_run):
+                server.get_worktree_git_info(
+                    project_dir=Path(tmp),
+                    wt_path=wt,
+                    branch_name="v0.2.2-impl-ARCH-009",
+                )
+        status_calls = [item for item in captured if "status" in item[0]]
+        self.assertTrue(status_calls, f"Expected git status call, got: {captured}")
+        cmd, env = status_calls[0]
+        self.assertIn("--no-optional-locks", cmd)
+        self.assertIsNotNone(env)
+        assert env is not None
+        self.assertEqual(env.get("GIT_OPTIONAL_LOCKS"), "0")
+
+    def test_stage_reset_falls_back_cleanly_on_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.2.2"
+            ver.mkdir(parents=True)
+            pipe = repo / "tools" / "orchestrator" / "pipeline.py"
+            pipe.parent.mkdir(parents=True)
+            pipe.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+            def raise_timeout(*args, **kwargs):
+                raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout", 90))
+
+            with mock.patch.object(server.subprocess, "run", side_effect=raise_timeout):
+                status, resp = server.run_stage_action(
+                    repo,
+                    orch,
+                    "v0.2.2",
+                    "REM0-IMP-LAYOUT",
+                    "reset",
+                )
+        self.assertEqual(status, server.HTTPStatus.OK)
+        self.assertTrue(resp.get("reset"))
+        self.assertEqual(resp.get("action"), "reset")
+
 
 if __name__ == "__main__":
     unittest.main()
