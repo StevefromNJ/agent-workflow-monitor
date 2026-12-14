@@ -1302,6 +1302,145 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(pm_running["status"], "running")
             self.assertEqual(pm_running["cold_review_stage"]["status"], "running")
 
+    def test_pm_stage_triage_telemetry_tracks_accepted_and_rejected_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "pm-triage"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.8.1"
+            active = orch / "active"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            ver.mkdir(parents=True)
+            active.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "docs" / "specs" / "v0.8.1.md").write_text("# Product Spec v0.8.1\n", encoding="utf-8")
+
+            # 1. Read-only PM-COLD-REVIEW completes with 4 findings; parent PM is now running to triage
+            (ver / "PM-COLD-REVIEW-20261214-010000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    PM-COLD-REVIEW\n"
+                "Run ID:       PM-COLD-REVIEW-1\n"
+                "Role Profile: agents/product-manager.md (product-manager)\n"
+                "Runtime:      pi-profile (provider=antigravity, model=gemini-4-neon, thinking=high)\n"
+                "Dispatch UTC: 2026-12-14T01:00:00Z\n"
+                "===================================\n"
+                "[PM-STEP] COLD-REVIEW: pass=1 status=FINDINGS findings=4 summary=2 valid, 2 questionable\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:01:00Z ===\n",
+                encoding="utf-8",
+            )
+            (active / "PRODUCT-MANAGER.json").write_text(
+                json.dumps({"ticket_id": "PRODUCT-MANAGER", "pid": server.os.getpid(), "role": "product-manager"}),
+                encoding="utf-8",
+            )
+            server._CACHE.clear()
+            st_triaging = server.collect_state(repo, orch, "v0.8.1")
+            pm_triaging = next(n for n in st_triaging["nodes"] if n["id"] == "PRODUCT-MANAGER")
+            self.assertEqual(pm_triaging["status"], "running")
+            cr_sub_triaging = next(s for s in pm_triaging["substeps"] if s["id"] == "cold-review")
+            self.assertEqual(cr_sub_triaging["status"], "running")
+            self.assertIn("PM triaging 4 findings", cr_sub_triaging["detail"])
+            self.assertIn("never writes", pm_triaging["scope"].lower())
+            self.assertIn("triage", pm_triaging["scope"].lower())
+
+            # 2. Parent PM finishes triaging: accepts 2 valid findings, rejects 2 invalid findings
+            (active / "PRODUCT-MANAGER.json").unlink()
+            (ver / "PRODUCT-MANAGER-20261214-010200.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    PRODUCT-MANAGER\n"
+                "Run ID:       PRODUCT-MANAGER-1\n"
+                "Role Profile: agents/product-manager.md (product-manager)\n"
+                "Runtime:      pi-profile (provider=antigravity, model=gemini-4-neon, thinking=high)\n"
+                "Dispatch UTC: 2026-12-14T01:02:00Z\n"
+                "===================================\n"
+                "[PM-STEP] COLD-REVIEW: pass=1 status=TRIAGED findings=4 accepted=2 rejected=2 summary=Implemented 2 valid fixes; rejected 2 out-of-scope suggestions\n"
+                "[PM-STEP] GATES: PS=PASS AI=PASS findings=0\n"
+                "[PM-STEP] PUSHED: pushed=yes\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:05:00Z ===\n",
+                encoding="utf-8",
+            )
+            server._CACHE.clear()
+            st_done = server.collect_state(repo, orch, "v0.8.1")
+            pm_done = next(n for n in st_done["nodes"] if n["id"] == "PRODUCT-MANAGER")
+            self.assertEqual(pm_done["status"], "completed")
+            cr = pm_done["stage_details"]["cold_review"]
+            self.assertEqual(cr["status"], "completed")
+            self.assertEqual(cr["verdict"], "TRIAGED")
+            self.assertEqual(cr["findings"], 4)
+            self.assertEqual(cr["accepted"], 2)
+            self.assertEqual(cr["rejected"], 2)
+            cr_sub_done = next(s for s in pm_done["substeps"] if s["id"] == "cold-review")
+            self.assertIn("2/4 valid, 2 rejected", cr_sub_done["detail"])
+
+    def test_architect_stage_triage_telemetry_tracks_accepted_and_rejected_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "arch-triage"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.8.2"
+            active = orch / "active"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            ver.mkdir(parents=True)
+            active.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "docs" / "specs" / "v0.8.2.md").write_text("# Product Spec v0.8.2\n", encoding="utf-8")
+            (repo / "docs" / "specs" / "v0.8.2-technical-spec.md").write_text(
+                "# Technical Spec v0.8.2\n\n## Implementation Tickets\n", encoding="utf-8"
+            )
+
+            # 1. Read-only ARCHITECT-COLD-REVIEW completes with 5 findings; parent SOFTWARE-ARCHITECT is now triaging
+            (ver / "ARCHITECT-COLD-REVIEW-20261214-020000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    ARCHITECT-COLD-REVIEW\n"
+                "Run ID:       ARCHITECT-COLD-REVIEW-1\n"
+                "Role Profile: agents/software-architect.md (software-architect)\n"
+                "Runtime:      pi-profile (provider=antigravity, model=gemini-4-neon, thinking=high)\n"
+                "Dispatch UTC: 2026-12-14T02:00:00Z\n"
+                "===================================\n"
+                "[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=FINDINGS findings=5 summary=3 valid, 2 nitpicks\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T02:01:00Z ===\n",
+                encoding="utf-8",
+            )
+            (active / "SOFTWARE-ARCHITECT.json").write_text(
+                json.dumps({"ticket_id": "SOFTWARE-ARCHITECT", "pid": server.os.getpid(), "role": "software-architect"}),
+                encoding="utf-8",
+            )
+            server._CACHE.clear()
+            st_triaging = server.collect_state(repo, orch, "v0.8.2")
+            arch_triaging = next(n for n in st_triaging["nodes"] if n["id"] == "SOFTWARE-ARCHITECT")
+            self.assertEqual(arch_triaging["status"], "running")
+            cr_sub_triaging = next(s for s in arch_triaging["substeps"] if s["id"] == "cold-review")
+            self.assertEqual(cr_sub_triaging["status"], "running")
+            self.assertIn("Architect triaging 5 findings", cr_sub_triaging["detail"])
+            self.assertIn("never writes", arch_triaging["scope"].lower())
+            self.assertIn("only valid findings", arch_triaging["scope"].lower())
+
+            # 2. Parent SOFTWARE-ARCHITECT finishes triaging: accepts 3 valid findings, rejects 2 invalid findings
+            (active / "SOFTWARE-ARCHITECT.json").unlink()
+            (ver / "SOFTWARE-ARCHITECT-20261214-020200.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    SOFTWARE-ARCHITECT\n"
+                "Run ID:       SOFTWARE-ARCHITECT-2\n"
+                "Role Profile: agents/software-architect.md (software-architect)\n"
+                "Runtime:      pi-profile (provider=antigravity, model=gemini-4-neon, thinking=high)\n"
+                "Dispatch UTC: 2026-12-14T02:02:00Z\n"
+                "===================================\n"
+                "[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=TRIAGED findings=5 accepted=3 rejected=2 summary=Fixed 3 valid DAG/contract issues; rejected 2 nitpicks\n"
+                "[ARCHITECT-STEP] GATES: RA=PASS SP=PASS findings=0\n"
+                "[ARCHITECT-STEP] PUSHED: pushed=yes delegated_decisions=0\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T02:05:00Z ===\n",
+                encoding="utf-8",
+            )
+            server._CACHE.clear()
+            st_done = server.collect_state(repo, orch, "v0.8.2")
+            arch_done = next(n for n in st_done["nodes"] if n["id"] == "SOFTWARE-ARCHITECT")
+            self.assertEqual(arch_done["status"], "completed")
+            cr = arch_done["architect_details"]["cold_review"]
+            self.assertEqual(cr["status"], "completed")
+            self.assertEqual(cr["verdict"], "TRIAGED")
+            self.assertEqual(cr["findings"], 5)
+            self.assertEqual(cr["accepted"], 3)
+            self.assertEqual(cr["rejected"], 2)
+            cr_sub_done = next(s for s in arch_done["substeps"] if s["id"] == "cold-review")
+            self.assertIn("3/5 valid, 2 rejected", cr_sub_done["detail"])
+
     def test_default_models_persist_and_reset_via_http_api(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "defaults-repo"

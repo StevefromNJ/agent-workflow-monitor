@@ -1307,12 +1307,12 @@
     "PRODUCT-MANAGER": {
       label: "Auto-start",
       displayName: "Product Manager",
-      hint: "Auto-start Product Manager (cold review → implement → quality gates → handoff) when an open PR is detected",
+      hint: "Auto-start Product Manager (read-only cold review → PM triage & valid fixes → quality gates → handoff) when an open PR is detected",
     },
     "SOFTWARE-ARCHITECT": {
       label: "Auto-start",
       displayName: "Software Architect",
-      hint: "Auto-start Software Architect (draft → cold review → triage → gates → handoff) when Architect handoff is received",
+      hint: "Auto-start Software Architect (draft → read-only cold review → Architect triage & valid fixes → gates → handoff) when Architect handoff is received",
     },
     ORCHESTRATOR: {
       label: "Auto-start",
@@ -2765,7 +2765,7 @@
     return `
       <div class="cold-review-subpanel" data-stage-sub="${esc(crNodeLike.id)}">
         <div class="cold-review-subpanel-head">
-          <span class="cold-review-subpanel-title">🔍 Independent Cold Review</span>
+          <span class="cold-review-subpanel-title" title="Strict read-only independent cold reviewer — analyzes spec, gathers findings, and sends them back to the parent stage for triage (never writes)">🔍 Independent Cold Review (Read-Only)</span>
           <span class="status-pill ${esc(crNodeLike.status)}">${esc(crNodeLike.status.toUpperCase())}</span>
         </div>
         <div class="cold-review-subpanel-controls">

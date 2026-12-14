@@ -480,7 +480,7 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
           title: "Product Manager Verification Breakdown",
           substeps: [
             { id: "pr-detect", label: "Detect & Grab PR", status: "completed", detail: "PR #19 (v0.2.0-spec)" },
-            { id: "cold-review", label: "Cold Review", status: "pending", detail: "Read-only review + resolve" },
+            { id: "cold-review", label: "Cold Review", status: "pending", detail: "Read-only review → PM triage" },
             { id: "gates", label: "Quality Gates", status: "pending", detail: "Product Spec & Art Inventory" },
             { id: "handoff", label: "Architect Handoff", status: "pending", detail: "Handoff to Software Architect" },
           ],

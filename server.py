@@ -5324,7 +5324,7 @@ ARCH_STEP_GATES_RE = re.compile(
     re.IGNORECASE,
 )
 ARCH_STEP_COLD_RE = re.compile(
-    r"\[ARCHITECT-STEP\]\s*COLD-REVIEW:\s*pass=(\d+)\s+status=([A-Z_-]+)(?:\s+findings=(\d+))?(?:\s+summary=(.+))?",
+    r"\[ARCHITECT-STEP\]\s*COLD-REVIEW:\s*pass=(\d+)\s+status=([A-Z_-]+)(?:\s+findings=(\d+))?(?:\s+accepted=(\d+))?(?:\s+rejected=(\d+))?(?:\s+summary=(.+))?",
     re.IGNORECASE,
 )
 ARCH_STEP_APPROVED_RE = re.compile(
@@ -5336,7 +5336,7 @@ PM_STEP_GATES_RE = re.compile(
     re.IGNORECASE,
 )
 PM_STEP_COLD_RE = re.compile(
-    r"\[PM-STEP\]\s*COLD-REVIEW:\s*pass=(\d+)\s+status=([A-Z_-]+)(?:\s+findings=(\d+))?(?:\s+summary=(.+))?",
+    r"\[PM-STEP\]\s*COLD-REVIEW:\s*pass=(\d+)\s+status=([A-Z_-]+)(?:\s+findings=(\d+))?(?:\s+accepted=(\d+))?(?:\s+rejected=(\d+))?(?:\s+summary=(.+))?",
     re.IGNORECASE,
 )
 PM_STEP_HANDOFF_RE = re.compile(
@@ -5869,9 +5869,11 @@ def parse_pm_substeps(
         pr_det_status = "pending"
         pr_det_detail = "Awaiting vX.Y.Z-spec PR"
 
-    # 2. Cold Independent Sub-Agent Review + Resolve Findings
+    # 2. Cold Independent Sub-Agent Review (Read-Only) -> Parent PM Triage & Valid-Only Implementation
     cold_passes = 0
     cold_findings: int | None = None
+    cold_accepted: int | None = None
+    cold_rejected: int | None = None
     cold_summary = ""
     cold_verdict = ""
     for cm in PM_STEP_COLD_RE.finditer(combined_cold_log):
@@ -5879,35 +5881,49 @@ def parse_pm_substeps(
         cold_verdict = cm.group(2).upper()
         if cm.group(3) is not None:
             cold_findings = int(cm.group(3))
-        if cm.group(4):
-            cold_summary = cm.group(4).strip()[:220]
+        if cm.group(4) is not None:
+            cold_accepted = int(cm.group(4))
+        if cm.group(5) is not None:
+            cold_rejected = int(cm.group(5))
+        if cm.group(6):
+            cold_summary = cm.group(6).strip()[:220]
 
     raw_cold_mentions = bool(
         re.search(r"(?:readOnly\s*[:=]\s*true|cold\s+(?:sub-?agent|independent)\s+review|PM-COLD-REVIEW|subagent)", combined_cold_log, re.I)
     )
     if cold_stage_running:
         cold_status = "running"
-        cold_detail = "Cold sub-agent review running..."
+        cold_detail = "Read-only cold reviewer analyzing spec..."
         cold_passes = max(cold_passes, 1)
     elif cold_verdict:
-        if cold_verdict in ("PASS", "RESOLVED", "APPROVED", "CLEAN") or pm_status == "completed":
+        if cold_verdict in ("PASS", "RESOLVED", "TRIAGED", "APPROVED", "CLEAN") or pm_status == "completed":
             cold_status = "completed"
         elif pm_status == "running":
             cold_status = "running"
         else:
             cold_status = "failed"
-        f_txt = f" ({cold_findings} findings)" if cold_findings is not None else ""
-        cold_detail = f"Pass {cold_passes} · {cold_verdict}{f_txt}"
+        if cold_verdict == "FINDINGS" and pm_status == "running":
+            cold_detail = (
+                f"Pass {cold_passes} · PM triaging {cold_findings} findings..."
+                if cold_findings is not None
+                else f"Pass {cold_passes} · PM triaging findings..."
+            )
+        elif cold_accepted is not None and cold_rejected is not None:
+            tot = cold_findings if cold_findings is not None else (cold_accepted + cold_rejected)
+            cold_detail = f"Pass {cold_passes} · {cold_verdict} ({cold_accepted}/{tot} valid, {cold_rejected} rejected)"
+        else:
+            f_txt = f" ({cold_findings} findings)" if cold_findings is not None else ""
+            cold_detail = f"Pass {cold_passes} · {cold_verdict}{f_txt}"
     elif raw_cold_mentions:
         cold_status = "running" if pm_status == "running" else ("completed" if pm_status == "completed" else "failed")
         cold_detail = "Cold review active..." if pm_status == "running" else ("Completed" if pm_status == "completed" else "Interrupted")
         cold_passes = max(cold_passes, 1)
     elif pm_status == "completed":
         cold_status = "completed"
-        cold_detail = "Resolved"
+        cold_detail = "Triaged"
     else:
         cold_status = "pending"
-        cold_detail = "Read-only review + resolve"
+        cold_detail = "Read-only review → PM triage"
 
     # 3. Deterministic Quality Gates (product-spec + art-inventory) + Resolve Findings
     gates_map, gate_runs = _extract_gate_results(log_text)
@@ -5962,10 +5978,13 @@ def parse_pm_substeps(
         {"id": "handoff", "label": "Architect Handoff", "status": handoff_status, "detail": handoff_detail},
     ]
     cr_label = cold_verdict or ("COMPLETED" if cold_status == "completed" else cold_status.upper())
+    triage_suffix = ""
+    if cold_accepted is not None and cold_rejected is not None:
+        triage_suffix = f" ({cold_accepted} accepted, {cold_rejected} rejected)"
     metrics = [
         {
             "label": "Cold Independent Review",
-            "value": f"{cr_label}{f' (Pass {cold_passes})' if cold_passes else ''}{f' · {cold_findings} findings' if cold_findings is not None else ''}",
+            "value": f"{cr_label}{f' (Pass {cold_passes})' if cold_passes else ''}{f' · {cold_findings} findings' if cold_findings is not None else ''}{triage_suffix}",
         },
         {
             "label": "Spec PR",
@@ -5983,6 +6002,8 @@ def parse_pm_substeps(
             "passes": cold_passes,
             "verdict": cold_verdict or ("COMPLETED" if cold_status == "completed" else ""),
             "findings": cold_findings,
+            "accepted": cold_accepted,
+            "rejected": cold_rejected,
             "summary": cold_summary,
         },
         "handoff_note": handoff_note,
@@ -6051,9 +6072,11 @@ def parse_architect_substeps(
         gates_status = "pending"
         gates_detail = "RA & SP gates"
 
-    # 3. Cold Independent Sub-Agent Review (readOnly: true)
+    # 3. Cold Independent Sub-Agent Review (Read-Only) -> Parent Software Architect Triage & Valid-Only Implementation
     cold_passes = 0
     cold_findings: int | None = None
+    cold_accepted: int | None = None
+    cold_rejected: int | None = None
     cold_summary = ""
     cold_verdict = ""
     for cm in ARCH_STEP_COLD_RE.finditer(combined_cold_log):
@@ -6061,25 +6084,39 @@ def parse_architect_substeps(
         cold_verdict = cm.group(2).upper()
         if cm.group(3) is not None:
             cold_findings = int(cm.group(3))
-        if cm.group(4):
-            cold_summary = cm.group(4).strip()[:220]
+        if cm.group(4) is not None:
+            cold_accepted = int(cm.group(4))
+        if cm.group(5) is not None:
+            cold_rejected = int(cm.group(5))
+        if cm.group(6):
+            cold_summary = cm.group(6).strip()[:220]
 
     raw_cold_mentions = bool(
-        re.search(r"(?:readOnly\s*[:=]\s*true|cold\s+(?:sub-?agent|independent)\s+review|subagent)", combined_cold_log, re.I)
+        re.search(r"(?:readOnly\s*[:=]\s*true|cold\s+(?:sub-?agent|independent)\s+review|ARCHITECT-COLD-REVIEW|subagent)", combined_cold_log, re.I)
     )
     if cold_stage_running:
         cold_status = "running"
-        cold_detail = "Independent cold review running..."
+        cold_detail = "Read-only cold reviewer analyzing tech spec..."
         cold_passes = max(cold_passes, 1)
     elif cold_verdict:
-        if cold_verdict in ("PASS", "RESOLVED", "APPROVED", "CLEAN") or arch_status == "completed":
+        if cold_verdict in ("PASS", "RESOLVED", "TRIAGED", "APPROVED", "CLEAN") or arch_status == "completed":
             cold_status = "completed"
         elif arch_status == "running":
             cold_status = "running"
         else:
             cold_status = "failed"
-        f_txt = f" ({cold_findings} findings)" if cold_findings is not None else ""
-        cold_detail = f"Pass {cold_passes} · {cold_verdict}{f_txt}"
+        if cold_verdict == "FINDINGS" and arch_status == "running":
+            cold_detail = (
+                f"Pass {cold_passes} · Architect triaging {cold_findings} findings..."
+                if cold_findings is not None
+                else f"Pass {cold_passes} · Architect triaging findings..."
+            )
+        elif cold_accepted is not None and cold_rejected is not None:
+            tot = cold_findings if cold_findings is not None else (cold_accepted + cold_rejected)
+            cold_detail = f"Pass {cold_passes} · {cold_verdict} ({cold_accepted}/{tot} valid, {cold_rejected} rejected)"
+        else:
+            f_txt = f" ({cold_findings} findings)" if cold_findings is not None else ""
+            cold_detail = f"Pass {cold_passes} · {cold_verdict}{f_txt}"
     elif raw_cold_mentions:
         if arch_status == "running":
             cold_status = "running"
@@ -6093,10 +6130,10 @@ def parse_architect_substeps(
         cold_passes = max(cold_passes, 1)
     elif arch_status == "completed" and has_spec:
         cold_status = "completed"
-        cold_detail = "Completed"
+        cold_detail = "Triaged"
     else:
         cold_status = "pending"
-        cold_detail = "Read-only review"
+        cold_detail = "Read-only review → Architect triage"
 
     # 4. Push & Direct Handoff (no separate technical-spec approval step required)
     app_m = list(ARCH_STEP_APPROVED_RE.finditer(log_text))
@@ -6138,6 +6175,8 @@ def parse_architect_substeps(
             "passes": cold_passes,
             "verdict": cold_verdict or ("COMPLETED" if cold_status == "completed" else ""),
             "findings": cold_findings,
+            "accepted": cold_accepted,
+            "rejected": cold_rejected,
             "summary": cold_summary,
         },
         "approval": {
@@ -7134,9 +7173,9 @@ def collect_state(
             else (f"Product Spec, Cold Review & Gates ({version})" if has_prod_spec_file else f"Awaiting {version}-spec PR")
         )
         pm_scope = (
-            f"Detects latest PR #{matching_pr['number']} ({matching_pr['branch']} — {matching_pr['url']}), runs read-only independent cold review, passes findings back to Product Manager to implement, runs product-spec & art-inventory quality gates, then hands off to Software Architect."
+            f"Detects latest PR #{matching_pr['number']} ({matching_pr['branch']} — {matching_pr['url']}), spawns read-only independent cold reviewer (never writes) to analyze the product spec, returns findings to parent Product Manager to triage, review & implement only valid findings, runs product-spec & art-inventory quality gates, then hands off to Software Architect."
             if matching_pr
-            else f"Detects latest {version}-spec PR, runs read-only independent cold review, passes findings back to Product Manager to implement, runs quality gates, then hands off to Software Architect."
+            else f"Detects latest {version}-spec PR, spawns read-only independent cold reviewer (never writes) to analyze the product spec, returns findings to parent Product Manager to triage, review & implement only valid findings, runs quality gates, then hands off to Software Architect."
         )
         pm_node = build_pre_stage(
             "PRODUCT-MANAGER",
@@ -7214,7 +7253,7 @@ def collect_state(
             f"Technical Spec, Gates & Cold Review ({version})",
             "Software Architect",
             "software-architect",
-            f"Drafts docs/specs/{version}-technical-spec.md from {version}-spec PR, runs read-only independent cold review, passes findings back to Software Architect to triage & implement, runs requirements-architecture & security-privacy gates, then hands off directly to Orchestrator.",
+            f"Drafts docs/specs/{version}-technical-spec.md from {version}-spec PR, spawns read-only independent cold reviewer (never writes) to analyze the technical spec, returns findings to parent Software Architect to triage, review & implement only valid findings, runs requirements-architecture & security-privacy gates, then hands off directly to Orchestrator.",
             ["PRODUCT-MANAGER"],
             1,
             "Software Architect",
