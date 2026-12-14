@@ -12,8 +12,10 @@ LOG_FILE="${STATE_DIR}/server.log"
 # Optional persisted machine config written by scripts/install-pi.sh
 CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workflow-monitor/env"
 if [[ -f "${CONFIG_FILE}" ]]; then
+  set -a
   # shellcheck disable=SC1090
   source "${CONFIG_FILE}"
+  set +a
 fi
 
 ACTION="start"
