@@ -3625,6 +3625,18 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 with server._LAUNCH_LOCK:
                     server._ACTIVE_LAUNCHES.pop(launch_key, None)
 
+    def test_merge_branch_subject_regex_matches_orchestrator_format(self) -> None:
+        cases = [
+            ("Merge branch 'v0.2.2-impl-ARCH-006' into v0.2.2-impl", "v0.2.2-impl-ARCH-006"),
+            ("Merge v0.2.2-impl-ARCH-006 into v0.2.2-impl", "v0.2.2-impl-ARCH-006"),
+            ("Merge ARCH-006 (v0.2.2-impl-ARCH-006) into v0.2.2-impl", "v0.2.2-impl-ARCH-006"),
+            ("Merge 'v0.2.2-impl-ARCH-006' into v0.2.2-impl", "v0.2.2-impl-ARCH-006"),
+        ]
+        for subject, expected_branch in cases:
+            m = server.MERGE_BRANCH_SUBJECT_RE.match(subject)
+            self.assertIsNotNone(m, f"Expected match for: {subject}")
+            self.assertEqual(m.group(1), expected_branch)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -376,7 +376,7 @@ OUTPUT_TRUNCATED_RE = re.compile(
 )
 WIP_COMMIT_RE = re.compile(r"^WIP(?:\s*[:\-(\[]|\b)", re.I)
 MERGE_BRANCH_SUBJECT_RE = re.compile(
-    r"^Merge\s+(?:branch\s+['\"]?)?([^\s'\"]+)(?:['\"]?)?\s+into\s+",
+    r"^Merge\s+(?:branch\s+|[^\s'\"]+\s+\()?['\"]?([^\s'\"()]+)['\"]?\)?\s+into\s+",
     re.I,
 )
 RUNTIME_LINE_RE = re.compile(
