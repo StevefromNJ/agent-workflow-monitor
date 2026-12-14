@@ -4561,13 +4561,13 @@ def parse_log_metadata(
         m = re.search(rf"^{re.escape(key)}:\s*(.+)$", text, re.M)
         return m.group(1).strip() if m else None
 
-    ticket_id = find_field(head_text, "Ticket ID")
-    if not ticket_id:
-        m = re.match(r"^([A-Z0-9][A-Z0-9._-]+?)-\d{8}-\d{6}\.log$", log_path.name)
-        ticket_id = m.group(1) if m else log_path.stem
+    raw_ticket_id = find_field(head_text, "Ticket ID")
+    ts_name_match = re.match(r"^([A-Z0-9][A-Z0-9._-]+?)-\d{8}-\d{6}\.log$", log_path.name)
+    ticket_id = raw_ticket_id or (ts_name_match.group(1) if ts_name_match else log_path.stem)
 
     dispatch_utc = find_field(head_text, "Dispatch UTC")
-    run_id = find_field(head_text, "Run ID") or log_path.stem
+    raw_run_id = find_field(head_text, "Run ID")
+    run_id = raw_run_id or log_path.stem
     attempt_str = find_field(head_text, "Attempt")
     role_raw = find_field(head_text, "Role Profile") or ""
     runtime_raw = find_field(head_text, "Runtime") or ""
@@ -4647,6 +4647,16 @@ def parse_log_metadata(
         OUTPUT_TRUNCATED_RE.search(head_text) or OUTPUT_TRUNCATED_RE.search(tail_text)
     )
     exit_reason = "output_token_limit" if (output_truncated and exit_code != 0) else ""
+    is_dispatch_log = bool(
+        "=== ORCHESTRATOR CHILD DISPATCH ===" in head_text
+        or raw_ticket_id is not None
+        or raw_run_id is not None
+        or dispatch_utc is not None
+        or bool(role_raw)
+        or bool(footer_matches)
+        or exit_code is not None
+        or ts_name_match is not None
+    )
 
     try:
         rel_log = str(log_path.relative_to(orch_dir))
@@ -4671,6 +4681,7 @@ def parse_log_metadata(
         "exit_code": exit_code,
         "output_truncated": output_truncated,
         "exit_reason": exit_reason,
+        "is_dispatch_log": is_dispatch_log,
         "size_bytes": size,
         "mtime": stat.st_mtime,
         "rel_path": rel_log,
@@ -5832,8 +5843,7 @@ def collect_state(
 
     # Parse version logs (or root orchestrator logs if no version folder exists)
     ver_log_dir = orch_dir / version if (orch_dir / version).is_dir() else orch_dir
-    runs_by_ticket: dict[str, list[dict[str, Any]]] = {}
-    all_runs: list[dict[str, Any]] = []
+    raw_log_metas: list[dict[str, Any]] = []
     if ver_log_dir.is_dir():
         for log_file in sorted(ver_log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime):
             if (
@@ -5841,9 +5851,7 @@ def collect_state(
                 or log_file.name.startswith("stage-action-")
             ):
                 continue
-            meta = parse_log_metadata(log_file, orch_dir, exit_markers=exit_markers)
-            runs_by_ticket.setdefault(meta["ticket_id"], []).append(meta)
-            all_runs.append(meta)
+            raw_log_metas.append(parse_log_metadata(log_file, orch_dir, exit_markers=exit_markers))
 
     # Parse technical spec & enrich with project's tools/orchestrator toolkit (cached by file mtime / git SHA)
     if has_local:
@@ -5919,6 +5927,19 @@ def collect_state(
         "ARCHITECT-COLD-REVIEW",
         "ORCHESTRATOR",
     }
+    runs_by_ticket: dict[str, list[dict[str, Any]]] = {}
+    all_runs: list[dict[str, Any]] = []
+    for meta in raw_log_metas:
+        tid = meta["ticket_id"]
+        if not meta.get("is_dispatch_log") and (
+            tid not in spec_ids
+            and tid not in pre_exec_ids
+            and tid not in active_meta
+            and not match_post_impl_stage(tid, version)
+        ):
+            continue
+        runs_by_ticket.setdefault(tid, []).append(meta)
+        all_runs.append(meta)
     stage_ticket_ids: dict[str, list[str]] = {}
     extra_tickets: list[dict[str, Any]] = []
     seen_extra: set[str] = set()

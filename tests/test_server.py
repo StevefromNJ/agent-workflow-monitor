@@ -2871,6 +2871,52 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertIn("output token limit", arch1_events[0]["message"])
             self.assertIn("verified merged", arch1_events[0]["message"])
 
+    def test_non_dispatch_logs_do_not_spawn_failed_remediation_nodes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "non-dispatch-log-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.4.0"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            ver.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "docs" / "specs" / "v0.4.0-technical-spec.md").write_text(
+                "# Technical Spec v0.4.0\n\n"
+                "| Ticket | Title | Owner | Scope | Dependencies | ACs | Checks |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| ARCH-001 | Core build | Implementer | Owns: a.txt | None | AC-01 | LINT-01 |\n",
+                encoding="utf-8",
+            )
+            # Ad-hoc verification log without dispatch header or timestamped run filename
+            (ver / "g3-art-suite.log").write_text(
+                "=== The Winds of Murim Verification ===\n"
+                "Suite:  art\n"
+                "[FAIL] LINT-ART-12: missing Placement_D1.json\n"
+                "Decision: FAIL\n"
+                "ART_SUITE_EXIT=1\n",
+                encoding="utf-8",
+            )
+            # Legitimate remediation dispatch log must still be recognized
+            (ver / "QG-FIX-IMP-G2-20261213-211621.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    QG-FIX-IMP-G2\n"
+                "Run ID:       QG-FIX-IMP-G2-1\n"
+                "Role Profile: agents/implementer.md (implementer)\n"
+                "Dispatch UTC: 2026-12-13T21:16:21Z\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T21:20:00Z ===\n",
+                encoding="utf-8",
+            )
+
+            projects = server.discover_projects([repo], [])
+            state = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.4.0")
+            nodes = {n["id"]: n for n in state["nodes"]}
+
+            self.assertNotIn("g3-art-suite", nodes)
+            self.assertIn("QG-FIX-IMP-G2", nodes)
+            self.assertEqual(nodes["QG-FIX-IMP-G2"]["status"], "completed")
+            self.assertEqual(state["summary"]["failed"], 0)
+            self.assertFalse(any(e.get("ticket") == "g3-art-suite" for e in state["timeline"]))
+
 
 if __name__ == "__main__":
     unittest.main()

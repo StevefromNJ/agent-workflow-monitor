@@ -893,11 +893,15 @@ test("HTML/CSS/JS structural integrity and removal of top-right PM Chat button a
     "insp-log-box",
     "btn-refresh-usage",
     "pr-picker-select",
+    "audit-action-status",
   ]);
   const idMatches = [...APP_JS.matchAll(/document\.getElementById\("([^"]+)"\)/g)].map((m) => m[1]);
   assert.ok(idMatches.length > 20, "Expected static element lookups in app.js");
   for (const id of new Set(idMatches)) {
-    if (dynamicIds.has(id)) continue;
+    if (dynamicIds.has(id)) {
+      assert.ok(APP_JS.includes(`id="${id}"`), `Dynamic #${id} must be rendered in app.js`);
+      continue;
+    }
     assert.ok(INDEX_HTML.includes(`id="${id}"`), `Missing #${id} in index.html (referenced by app.js)`);
   }
 
