@@ -2945,6 +2945,92 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         custom = {"HOME": "/home/test", "PI_CODING_AGENT_DIR": "/custom/pi-agent"}
         self.assertEqual(server._clean_pi_child_env(custom)["PI_CODING_AGENT_DIR"], "/custom/pi-agent")
 
+    def test_load_orchestrator_modules_reloads_on_mtime_change_and_forwards_dag_overlaps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "sample-proj"
+            (proj / "docs" / "specs").mkdir(parents=True)
+            (proj / "Saved" / "Logs" / "orchestrator" / "v0.8.0").mkdir(parents=True)
+            (proj / "docs" / "specs" / "v0.8.0-technical-spec.md").write_text(
+                "# Technical Spec\n\n"
+                "## Implementation Tickets\n\n"
+                "| ID | Title | Owner | Scope and contract | Depends on | ACs | Checks |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| ARCH-001 | Seed | Implementer | **Owns:** `quality-gates/tests/test_gates.py`. **Shared edits:** None. | None | F-01 | T-CORE-01 |\n"
+                "| ARCH-002 | Parallel | Designer | **Owns:** `ArtSource/`. **Shared edits:** `quality-gates/tests/test_gates.py`. | None | F-02 | LINT-ART-01 |\n\n"
+                "### Execution Plan\n\n"
+                "| Group | Tickets | Parallel | Notes |\n"
+                "|---|---|---|---|\n"
+                "| 1 | ARCH-001 | No | Seed |\n"
+                "| 2 | ARCH-002 | No | Independent |\n",
+                encoding="utf-8",
+            )
+
+            # Before tools/orchestrator exists -> returns None
+            self.assertIsNone(server.load_orchestrator_modules(proj))
+
+            orch_dir = proj / "tools" / "orchestrator"
+            orch_dir.mkdir(parents=True)
+            (orch_dir / "common.py").write_text("TOOLKIT_REV = 1\n", encoding="utf-8")
+            (orch_dir / "build_ticket_brief.py").write_text(
+                "from dataclasses import dataclass, field\n"
+                "@dataclass\n"
+                "class TicketSpec:\n"
+                "    ticket_id: str\n"
+                "    owns: list = field(default_factory=list)\n"
+                "    shared_edits: list = field(default_factory=list)\n"
+                "    hardware_notes: str = ''\n"
+                "    verification_cmd: str = ''\n"
+                "    role_key: str = 'implementer'\n"
+                "def parse_technical_spec_tickets(_path):\n"
+                "    return [\n"
+                "        TicketSpec('ARCH-001', ['quality-gates/tests/test_gates.py'], [], '', '', 'implementer'),\n"
+                "        TicketSpec('ARCH-002', ['ArtSource/'], ['quality-gates/tests/test_gates.py'], '', '', 'designer'),\n"
+                "    ]\n",
+                encoding="utf-8",
+            )
+            (orch_dir / "dispatch.py").write_text(
+                "DISPATCH_REV = 1\n"
+                "def compute_dag_plan(specs, merged_ids, active_ids, active_boundaries, active_hw_busy=False):\n"
+                "    return {\n"
+                "        'next_wave': [],\n"
+                "        'ready': [],\n"
+                "        'blocked': [],\n"
+                "        'active_hardware_busy': active_hw_busy,\n"
+                "        'spec_same_group_overlaps': [],\n"
+                "        'spec_dag_incomparable_overlaps': [\n"
+                "            {'groups': ['1', '2'], 'tickets': ['ARCH-001', 'ARCH-002'], 'overlaps': [('quality-gates/tests/test_gates.py', 'quality-gates/tests/test_gates.py')]}\n"
+                "        ],\n"
+                "    }\n",
+                encoding="utf-8",
+            )
+
+            # Once toolkit files appear, cache invalidates automatically and loads rev 1
+            mods1 = server.load_orchestrator_modules(proj)
+            self.assertIsNotNone(mods1)
+            self.assertEqual(mods1["dispatch"].DISPATCH_REV, 1)
+            # Identical stat -> returns exact cached dict without re-exec
+            mods1_again = server.load_orchestrator_modules(proj)
+            self.assertIs(mods1, mods1_again)
+
+            # Mutate dispatch.py on disk -> cache reloads automatically without restart
+            (orch_dir / "dispatch.py").write_text(
+                (orch_dir / "dispatch.py").read_text(encoding="utf-8").replace("DISPATCH_REV = 1", "DISPATCH_REV = 2  # updated"),
+                encoding="utf-8",
+            )
+            mods2 = server.load_orchestrator_modules(proj)
+            self.assertIsNotNone(mods2)
+            self.assertIsNot(mods1, mods2)
+            self.assertEqual(mods2["dispatch"].DISPATCH_REV, 2)
+
+            # collect_state forwards spec_dag_incomparable_overlaps in dag_plan payload
+            server._CACHE.clear()
+            state = server.collect_state(proj, proj.name, [], requested_version="v0.8.0")
+            dag_overlaps = state["dag_plan"].get("spec_dag_incomparable_overlaps", [])
+            self.assertEqual(len(dag_overlaps), 1)
+            self.assertEqual(dag_overlaps[0]["tickets"], ["ARCH-001", "ARCH-002"])
+            self.assertEqual(dag_overlaps[0]["groups"], ["1", "2"])
+
 
 if __name__ == "__main__":
     unittest.main()

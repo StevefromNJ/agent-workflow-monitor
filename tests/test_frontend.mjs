@@ -1885,3 +1885,27 @@ test("Truncated output token limit warning badges and inspector banners render f
   assert.match(inspBody.innerHTML, /Output Token Limit Reached \(Not Merged\)/);
   assert.match(inspBody.innerHTML, /1 unmerged commit/);
 });
+
+test("Watchdog drawer renders cross-group DAG-incomparable overlaps and deduplicates same-group pairs", async () => {
+  const { doc, flush } = createMockRuntime({
+    dag_plan: {
+      next_wave: ["ARCH-001"],
+      active_hardware_busy: false,
+      spec_same_group_overlaps: [
+        { group: "Group 1", tickets: ["ARCH-001", "ARCH-002"] },
+      ],
+      spec_dag_incomparable_overlaps: [
+        { groups: ["1", "1"], tickets: ["ARCH-002", "ARCH-001"] },
+        { groups: ["1", "2"], tickets: ["ARCH-001", "ARCH-003"] },
+      ],
+    },
+  });
+  await flush();
+
+  const html = doc.getElementById("tab-watchdog").innerHTML;
+  assert.match(html, /Spec same-group overlaps: Group 1: ARCH-001 vs ARCH-002/);
+  assert.match(html, /Spec DAG-incomparable overlaps: G1\/G2: ARCH-001 vs ARCH-003/);
+  // Same-group pair must not be repeated inside the DAG-incomparable line
+  const dagLine = html.split("Spec DAG-incomparable overlaps:")[1] || "";
+  assert.doesNotMatch(dagLine, /ARCH-002/);
+});
