@@ -1972,3 +1972,252 @@ test("Classic DAG stacks attached remediation tickets directly under their causi
   assert.match(attachedCard.innerHTML, /Remediation for.*ARCH-001/);
 });
 
+test("PR Auto-Start is reachable with 0 open PRs and feedback banners remain visible when PR list is empty", async () => {
+  const { doc, apiCalls, flush } = createMockRuntime(
+    {
+      project: {
+        id: "the-winds-of-murim",
+        name: "the-winds-of-murim",
+        display_name: "zunsxl/the-winds-of-murim",
+        path: "/tmp/the-winds-of-murim",
+        orch_dir: "/tmp/the-winds-of-murim/Saved/Logs/orchestrator",
+        github_slug: "zunsxl/the-winds-of-murim",
+        local_cloned: true,
+        version: "",
+        versions: [],
+        version_source: "github",
+        version_meta: {},
+      },
+      github_prs: { checked_utc: "2026-12-14T00:00:00Z", repo: "zunsxl/the-winds-of-murim", prs: [], error: "" },
+      nodes: [],
+      edges: [],
+    },
+    async ({ url }) => {
+      if (url.startsWith("/api/github/prs")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ checked_utc: "2026-12-14T00:00:00Z", repo: "zunsxl/the-winds-of-murim", prs: [], error: "" }),
+        };
+      }
+      return undefined;
+    }
+  );
+  await flush();
+
+  const prBar = doc.getElementById("pr-launch-bar");
+  assert.equal(prBar.style.display, "flex", "PR bar must remain visible on GitHub toolkit repos with 0 open PRs");
+  assert.match(prBar.innerHTML, /No Open Spec PRs/);
+  const pmToggle = prBar.querySelector('.stage-auto-start-input[data-stage-id="PRODUCT-MANAGER"]');
+  assert.ok(pmToggle, "Auto-start PRs toggle must be reachable before any PR opens");
+  pmToggle.checked = true;
+  pmToggle.dispatchEvent({ type: "change" });
+  await flush();
+
+  const autoCall = apiCalls.find((c) => c.url === "/api/automation" && c.method === "POST");
+  assert.ok(autoCall, "Toggling empty-state PR Auto-start must POST /api/automation");
+  assert.equal(autoCall.body.stage, "PRODUCT-MANAGER");
+  assert.equal(autoCall.body.enabled, true);
+  assert.match(prBar.innerHTML, /Auto-start enabled/, "Feedback banner must be visible when prs.length === 0");
+});
+
+test("Stage Action forwards node.branch, supports Resume & Stop, and 3D Glass HUD surfaces stage ID + truncation/alert badges", async () => {
+  const { doc, apiCalls, flush } = createMockRuntime({
+    nodes: [
+      {
+        id: "ARCH-001",
+        kind: "ticket",
+        title: "Core Engine",
+        owner: "Implementer",
+        role_key: "implementer",
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        thinking: "high",
+        scope: "Core",
+        depends_on: [],
+        group_index: 1,
+        group_name: "Group 1",
+        parallel: false,
+        status: "failed",
+        branch: "v0.2.0-impl-ARCH-001",
+        output_truncated: true,
+        exit_reason: "output_token_limit",
+        stopped_by_user: false,
+        runs: [{ run_id: "r1", exit_code: 1, output_truncated: true, exit_reason: "output_token_limit", rel_path: "v0.2.0/ARCH-001.log" }],
+        git: { exists: true, ahead_count: 0, dirty_count: 0, commits: [] },
+      },
+      {
+        id: "ARCH-002",
+        kind: "ticket",
+        title: "Shader Pass",
+        owner: "Technical Artist",
+        role_key: "technical-artist",
+        provider: "openai-codex",
+        model: "gpt-6.3-astra",
+        thinking: "high",
+        scope: "Art",
+        depends_on: ["ARCH-001"],
+        group_index: 2,
+        group_name: "Group 2",
+        parallel: false,
+        status: "running",
+        branch: "v0.2.0-impl-ARCH-002",
+        active_meta: { stall_sec: 600, max_wall_sec: 3600, attempt: 2 },
+        live: { elapsed_sec: 900, idle_sec: 480, fs_idle_sec: 480, bridge_rescues: 1, pattern_alerts: ["QUOTA_429"] },
+        runs: [{ run_id: "r2", exit_code: null, rel_path: "v0.2.0/ARCH-002.log" }],
+        git: { exists: true, ahead_count: 0, dirty_count: 1, commits: [] },
+      },
+      {
+        id: "ARCH-003",
+        kind: "ticket",
+        title: "Stopped Task",
+        owner: "Implementer",
+        role_key: "implementer",
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        thinking: "high",
+        scope: "Stopped",
+        depends_on: [],
+        group_index: 1,
+        group_name: "Group 1",
+        parallel: false,
+        status: "failed",
+        branch: "v0.2.0-impl-ARCH-003",
+        stopped_by_user: true,
+        exit_reason: "stopped_by_user",
+        runs: [{ run_id: "r3", exit_code: -15, stopped_by_user: true, rel_path: "v0.2.0/ARCH-003.log" }],
+        git: { exists: false },
+      },
+    ],
+    edges: [{ from: "ARCH-001", to: "ARCH-002", active: false, done: false }],
+  });
+  await flush();
+
+  // 1. Default 3D Studio Glass HUD surfaces target stage ID, ALERT badge, and TRUNCATED badge
+  const hudModelLabel = doc.getElementById("glass-hud-model-label").textContent;
+  assert.match(hudModelLabel, /Model \(ARCH-002\):/, "Glass HUD label must identify the targeted stage ID");
+  const hudBody = doc.getElementById("glass-hud-body").innerHTML;
+  assert.match(hudBody, /1 ALERT/, "Glass HUD must display live watchdog pattern_alerts badge");
+  assert.match(hudBody, /⚠ TRUNCATED/, "Glass HUD must display output token truncation warning");
+
+  // 2. Classic DAG displays stall warning (⚠ idle) & stopped_by_user indicator
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  await flush();
+  const dag = doc.getElementById("dag-columns");
+  assert.match(dag.innerHTML, /⚠ idle 480s/, "High idle ratio (>=70% stall_sec) must display stall warning prefix");
+  assert.match(dag.innerHTML, /Exit -15 • stopped/, "User-stopped card must display stopped reason");
+
+  // 3. Clicking Resume on ARCH-001 forwards exact node.branch (v0.2.0-impl-ARCH-001, NOT -spec) and action="resume"
+  const resumeBtn = dag.querySelector('.btn-stage-resume[data-stage-id="ARCH-001"]');
+  assert.ok(resumeBtn && !resumeBtn.disabled, "Failed ticket Resume button must be enabled");
+  resumeBtn.click();
+  await flush();
+  const resumeCall = apiCalls.find((c) => c.url === "/api/stage/action" && c.body?.stage_id === "ARCH-001" && c.body?.action === "resume");
+  assert.ok(resumeCall, "Resume click must POST action=resume");
+  assert.equal(resumeCall.body.branch, "v0.2.0-impl-ARCH-001", "Ticket action must send node.branch, not -spec");
+
+  // 4. Clicking Stop on running ARCH-002 forwards action="stop" and exact node.branch
+  const stopBtn = dag.querySelector('.btn-stage-stop[data-stage-id="ARCH-002"]');
+  assert.ok(stopBtn && !stopBtn.disabled, "Running ticket Stop button must be enabled");
+  stopBtn.click();
+  await flush();
+  const stopCall = apiCalls.find((c) => c.url === "/api/stage/action" && c.body?.stage_id === "ARCH-002" && c.body?.action === "stop");
+  assert.ok(stopCall, "Stop click must POST action=stop");
+  assert.equal(stopCall.body.branch, "v0.2.0-impl-ARCH-002");
+});
+
+test("Auto-start busy guard blocks duplicate POSTs while in flight and project switch clears uiModelEdits", async () => {
+  let resolveSlowAuto = null;
+  let serverSaArmed = false;
+  const { doc, apiCalls, flush } = createMockRuntime({}, async ({ url, method, baseState }) => {
+    if (url === "/api/automation" && method === "POST") {
+      return await new Promise((resolve) => {
+        resolveSlowAuto = () => {
+          serverSaArmed = true;
+          resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              enabled: false,
+              stages: {
+                "PRODUCT-MANAGER": false,
+                "SOFTWARE-ARCHITECT": true,
+                ORCHESTRATOR: false,
+                "STAGE1-GATES": false,
+                "REVIEW-DESIGN": false,
+                "REVIEW-ART": false,
+                "CODE-REVIEW": false,
+                "RELEASE-LOCK": false,
+              },
+              last_event: null,
+            }),
+          });
+        };
+      });
+    }
+    if (url.startsWith("/api/state")) {
+      const st = baseState();
+      if (url.includes("project=other-proj")) {
+        st.project = { ...st.project, id: "other-proj", name: "other-proj" };
+        st.run_overrides = {};
+      }
+      st.automation = {
+        ...st.automation,
+        stages: { ...(st.automation && st.automation.stages), "SOFTWARE-ARCHITECT": serverSaArmed },
+      };
+      return { ok: true, status: 200, json: async () => st };
+    }
+    return undefined;
+  });
+  await flush();
+
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  await flush();
+  const dag = doc.getElementById("dag-columns");
+  const saToggle = dag.querySelector('.stage-auto-start-input[data-stage-id="SOFTWARE-ARCHITECT"]');
+  assert.ok(saToggle);
+  saToggle.checked = true;
+  saToggle.dispatchEvent({ type: "change" });
+  await flush();
+
+  // Mid-flight /api/state refresh must NOT revert the optimistic toggle or re-enable it while POST is pending
+  doc.getElementById("btn-refresh").click();
+  await flush();
+  const midFlightToggle = doc.getElementById("dag-columns").querySelector('.stage-auto-start-input[data-stage-id="SOFTWARE-ARCHITECT"]');
+  assert.ok(midFlightToggle && midFlightToggle.checked && midFlightToggle.disabled, "Mid-flight poll must preserve busy optimistic checked & disabled state");
+
+  // Triggering a second change while slow POST is in flight must NOT issue a duplicate POST
+  midFlightToggle.checked = false;
+  midFlightToggle.dispatchEvent({ type: "change" });
+  await flush();
+  const autoPosts = apiCalls.filter((c) => c.url === "/api/automation" && c.method === "POST");
+  assert.equal(autoPosts.length, 1, "autoStartBusy must prevent overlapping /api/automation POSTs");
+
+  resolveSlowAuto();
+  await flush();
+  const settledToggle = doc.getElementById("dag-columns").querySelector('.stage-auto-start-input[data-stage-id="SOFTWARE-ARCHITECT"]');
+  assert.ok(settledToggle && settledToggle.checked && !settledToggle.disabled, "Toggle must re-enable cleanly after POST settles");
+
+  // Switching projects must clear uiModelEdits so Project A custom selection never leaks to Project B
+  const modelSel = doc.getElementById("dag-columns").querySelector('.pr-sel-model[data-role="implementer"]');
+  if (modelSel) {
+    modelSel.value = "gpt-6.3-astra";
+    modelSel.dispatchEvent({ type: "change" });
+    await flush();
+  }
+  const projSel = doc.getElementById("project-select");
+  projSel.innerHTML = `<option value="the-winds-of-murim">twom</option><option value="other-proj">other</option>`;
+  projSel.value = "other-proj";
+  projSel.dispatchEvent({ type: "change" });
+  await flush();
+  const otherStart = doc.getElementById("dag-columns").querySelector('.btn-stage-start[data-stage-id="ARCH-001"]');
+  if (otherStart) {
+    otherStart.click();
+    await flush();
+    const startAfterSwitch = apiCalls.filter((c) => c.url === "/api/stage/action" && c.body?.stage_id === "ARCH-001").pop();
+    assert.ok(startAfterSwitch);
+    assert.notEqual(startAfterSwitch.body.model, "gpt-6.3-astra", "Project switch must clear previous project's uiModelEdits");
+  }
+});
+
+

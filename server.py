@@ -186,6 +186,7 @@ _AUTO_START_STATE: dict[str, Any] = {
     "armed_utc": None,
     "seen_keys": set(),
     "handoff_seen_keys": set(),
+    "reset_suppressed": {},
     "last_event": None,
     "stages": _load_persisted_auto_start_stages(),
 }
@@ -309,7 +310,9 @@ EXIT_FOOTER_RE = re.compile(
     re.M,
 )
 OUTPUT_TRUNCATED_RE = re.compile(
-    r"Response was truncated:.*output token limit|reached its output token limit",
+    r"Response was truncated:.*output token limit|reached its output token limit"
+    r"|stopReason[=:\s\"']+length\b|finish_reason[=:\s\"']+length\b"
+    r"|\bMAX_TOKENS\b|\bmax_output_tokens\b",
     re.I,
 )
 WIP_COMMIT_RE = re.compile(r"^WIP(?:\s*[:\-(\[]|\b)", re.I)
@@ -1896,12 +1899,17 @@ def fetch_github_spec_prs(
     gh_versions_set: set[str] = set()
     version_meta: dict[str, dict[str, Any]] = {}
     err = ""
-    if raw.strip():
+    if not raw.strip():
+        err = "gh pr list failed or timed out"
+    else:
         try:
             items = json.loads(raw)
         except json.JSONDecodeError:
             items = []
             err = "Failed to parse gh pr list output"
+        if not isinstance(items, list):
+            items = []
+            err = "Unexpected gh pr list payload"
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -1944,6 +1952,15 @@ def fetch_github_spec_prs(
                 "has_product_spec": bool(spec_text.strip()),
                 "spec_overrides": spec_overrides,
             })
+
+    if err:
+        with _PR_CACHE_LOCK:
+            prev_cached = _PR_CACHE.get(key)
+        if prev_cached and (prev_cached[1].get("github_versions") or prev_cached[1].get("prs")):
+            fallback = dict(prev_cached[1])
+            fallback["checked_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            fallback["error"] = err
+            return _annotate_prs_with_pipeline_state(fallback, orch_dir)
 
     res = {
         "checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -3101,6 +3118,11 @@ def run_stage_action(
             data["action"] = "reset"
             with _CACHE_LOCK:
                 _CACHE.clear()
+            if stage_id in PRIMARY_AUTO_START_STAGES and stage_id != "PRODUCT-MANAGER":
+                sup_tok = _capture_handoff_upstream_token(project_dir, orch_dir, version, stage_id)
+                if sup_tok is not None:
+                    with _AUTO_START_LOCK:
+                        _AUTO_START_STATE.setdefault("reset_suppressed", {})[reset_key] = sup_tok
             return HTTPStatus.OK, data
         finally:
             with _LAUNCH_LOCK:
@@ -3990,6 +4012,9 @@ def set_stage_auto_start(config: MonitorConfig, stage_id: str, enabled: bool) ->
     with _AUTO_START_LOCK:
         _AUTO_START_STATE.setdefault("stages", {sid: False for sid in PRIMARY_AUTO_START_STAGES})
         _AUTO_START_STATE["stages"][norm] = bool(enabled)
+        reset_sup = _AUTO_START_STATE.setdefault("reset_suppressed", {})
+        for rk in [k for k in reset_sup if len(k) == 3 and k[2] == norm]:
+            reset_sup.pop(rk, None)
         if not enabled:
             _AUTO_START_STATE["handoff_seen_keys"] = {
                 k for k in _AUTO_START_STATE.get("handoff_seen_keys", set()) if f":{norm}:" not in k
@@ -4003,6 +4028,58 @@ def set_stage_auto_start(config: MonitorConfig, stage_id: str, enabled: bool) ->
         check_and_auto_start_handoffs(config)
 
     return HTTPStatus.OK, get_automation_snapshot()
+
+
+def _compute_post_exec_dep_sig(node: dict[str, Any], by_id: dict[str, dict[str, Any]], version: str) -> str:
+    deps = sorted(str(d) for d in (node.get("depends_on") or []))
+    dep_parts: list[str] = []
+    for d in deps:
+        dn = by_id.get(d) or {}
+        d_runs = dn.get("runs") or []
+        last_r = d_runs[-1] if d_runs else {}
+        last_tok = str(last_r.get("run_id") or last_r.get("completed_utc") or len(d_runs))
+        dep_parts.append(f"{d}:{dn.get('status', '')}:{len(d_runs)}:{last_tok}")
+    return ",".join(dep_parts) or version
+
+
+def _capture_handoff_upstream_token(
+    project_dir: Path,
+    orch_dir: Path,
+    version: str,
+    stage_id: str,
+) -> str | None:
+    """Capture the current upstream token for `stage_id` right after an explicit Reset so watcher doesn't immediately re-hijack."""
+    if stage_id in ("SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
+        pstate = safe_read_json(orch_dir / version / "pipeline-state.json")
+        if not isinstance(pstate, dict):
+            return None
+        stages = pstate.get("stages") or {}
+        if stage_id == "SOFTWARE-ARCHITECT":
+            pm_st = stages.get("PRODUCT-MANAGER") or {}
+            if pm_st.get("status") in ("completed", "skipped"):
+                return str(pm_st.get("run_id") or pstate.get("updated_utc") or "")
+        elif stage_id == "ORCHESTRATOR":
+            sa_st = stages.get("SOFTWARE-ARCHITECT") or {}
+            if sa_st.get("status") == "completed":
+                return str(sa_st.get("run_id") or pstate.get("updated_utc") or "")
+        return None
+    if stage_id in POST_EXEC_AUTO_START_STAGES:
+        try:
+            st = collect_state(
+                project_dir=project_dir,
+                project_id=project_dir.name,
+                projects_list=[],
+                requested_version=version,
+                explicit_orch_rel=str(orch_dir),
+                local_cloned=True,
+            )
+            by_id = {n["id"]: n for n in (st.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
+            node = by_id.get(stage_id)
+            if node and node.get("status") == "ready":
+                return _compute_post_exec_dep_sig(node, by_id, version)
+        except Exception:
+            return None
+    return None
 
 
 def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]:
@@ -4031,7 +4108,9 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
         active_gh_versions: set[str] | None = None
         if gh_slug:
             gh_snap = fetch_github_spec_prs(p_dir, o_dir, force_refresh=False, github_slug=gh_slug)
-            active_gh_versions = set(gh_snap.get("github_versions") or [])
+            # Only apply strict closed-version filtering when GitHub responded cleanly (or cached versions exist)
+            if not gh_snap.get("error") or gh_snap.get("github_versions"):
+                active_gh_versions = set(gh_snap.get("github_versions") or [])
         for ver_dir in sorted(o_dir.iterdir()):
             if not ver_dir.is_dir() or ver_dir.name == "active" or not VERSION_DIR_RE.match(ver_dir.name):
                 continue
@@ -4066,7 +4145,7 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
 
                 if (
                     sa_auto
-                    and pm_st.get("status") == "completed"
+                    and pm_st.get("status") in ("completed", "skipped")
                     and str(sa_st.get("status") or "pending") in ("pending", "")
                     and _find_live_stage_pid(o_dir, version, "SOFTWARE-ARCHITECT", project_dir=p_dir) is None
                 ):
@@ -4109,21 +4188,16 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                             continue
                         if _find_live_stage_pid(o_dir, version, sid, project_dir=p_dir) is not None:
                             continue
-                        deps = sorted(str(d) for d in (node.get("depends_on") or []))
-                        dep_parts: list[str] = []
-                        for d in deps:
-                            dn = by_id.get(d) or {}
-                            d_runs = dn.get("runs") or []
-                            last_r = d_runs[-1] if d_runs else {}
-                            last_tok = str(last_r.get("run_id") or last_r.get("completed_utc") or len(d_runs))
-                            dep_parts.append(f"{d}:{dn.get('status', '')}:{len(d_runs)}:{last_tok}")
-                        dep_sig = ",".join(dep_parts)
+                        dep_sig = _compute_post_exec_dep_sig(node, by_id, version)
+                        target_br = branch if sid == "RELEASE-LOCK" else str(node.get("branch") or f"{version}-impl")
+                        if target_br in ("main", "master"):
+                            target_br = branch or f"{version}-spec"
                         candidates.append(
                             (
                                 sid,
                                 str(node.get("role_key") or ""),
-                                str(node.get("branch") or f"{version}-impl"),
-                                dep_sig or version,
+                                target_br,
+                                dep_sig,
                             )
                         )
 
@@ -4131,8 +4205,14 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                 with _LAUNCH_LOCK:
                     if (o_dir_key, version, target_stage) in _RESETTING_STAGES:
                         continue
+                sup_key = (o_dir_key, version, target_stage)
                 hkey = f"{proj['id']}:{version}:{target_stage}:{upstream_token}"
                 with _AUTO_START_LOCK:
+                    reset_sup = _AUTO_START_STATE.setdefault("reset_suppressed", {})
+                    if sup_key in reset_sup:
+                        if reset_sup[sup_key] == upstream_token:
+                            continue
+                        reset_sup.pop(sup_key, None)
                     seen_h = _AUTO_START_STATE.setdefault("handoff_seen_keys", set())
                     if hkey in seen_h:
                         continue
@@ -4201,6 +4281,8 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
                 head_sha=str(pr.get("head_sha") or ""),
                 overrides=pr.get("spec_overrides") if isinstance(pr.get("spec_overrides"), dict) else {},
             )
+            if status_code == HTTPStatus.CONFLICT:
+                continue
             ev = {
                 "time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "project": proj["id"],
@@ -4577,7 +4659,11 @@ def parse_log_metadata(
     marker_sig = ""
     if exit_markers:
         parts = [
-            f"{em_tid}:{em_val.get('run_id')}:{em_val.get('exit_code')}:{em_val.get('completed_utc')}"
+            (
+                f"{em_tid}:{em_val.get('run_id')}:{em_val.get('exit_code')}:{em_val.get('completed_utc')}:"
+                f"{em_val.get('output_truncated')}:{em_val.get('exit_reason')}:{em_val.get('stopped_by_user')}:"
+                f"{em_val.get('termination_reason')}"
+            )
             for em_tid, em_val in exit_markers.items()
             if isinstance(em_val, dict)
         ]
@@ -4596,8 +4682,8 @@ def parse_log_metadata(
         with log_path.open("rb") as f:
             head_text = f.read(8192).decode("utf-8", errors="replace")
             if size > 8192:
-                f.seek(max(0, size - 8192))
-                tail_text = f.read(8192).decode("utf-8", errors="replace")
+                f.seek(max(0, size - 32768))
+                tail_text = f.read(32768).decode("utf-8", errors="replace")
             else:
                 tail_text = head_text
     except Exception:
@@ -4678,21 +4764,40 @@ def parse_log_metadata(
             except ValueError:
                 exit_code = None
 
-    if exit_code is None and exit_markers and ticket_id in exit_markers:
+    marker_output_truncated = False
+    marker_exit_reason = ""
+    stopped_by_user = False
+    termination_reason = ""
+    if exit_markers and ticket_id in exit_markers:
         em = exit_markers[ticket_id]
         if em.get("run_id") == run_id or str(log_path) == str(em.get("log_file", "")):
-            if isinstance(em.get("exit_code"), int):
+            if exit_code is None and isinstance(em.get("exit_code"), int):
                 exit_code = em["exit_code"]
             if not completed_utc and em.get("completed_utc"):
                 completed_utc = str(em["completed_utc"])
+            if em.get("output_truncated"):
+                marker_output_truncated = True
+            if em.get("exit_reason"):
+                marker_exit_reason = str(em["exit_reason"])
+            if em.get("stopped_by_user"):
+                stopped_by_user = True
+            if em.get("termination_reason"):
+                termination_reason = str(em["termination_reason"])
 
     start_ts = parse_iso_utc(dispatch_utc)
     end_ts = parse_iso_utc(completed_utc)
     duration_sec = int(end_ts - start_ts) if (start_ts and end_ts and end_ts >= start_ts) else None
     output_truncated = bool(
-        OUTPUT_TRUNCATED_RE.search(head_text) or OUTPUT_TRUNCATED_RE.search(tail_text)
+        marker_output_truncated
+        or OUTPUT_TRUNCATED_RE.search(head_text)
+        or OUTPUT_TRUNCATED_RE.search(tail_text)
     )
-    exit_reason = "output_token_limit" if (output_truncated and exit_code != 0) else ""
+    exit_reason = (
+        marker_exit_reason
+        or ("output_token_limit" if (output_truncated and exit_code != 0) else "")
+        or termination_reason
+        or ("stopped_by_user" if stopped_by_user else "")
+    )
     is_dispatch_log = bool(
         "=== ORCHESTRATOR CHILD DISPATCH ===" in head_text
         or raw_ticket_id is not None
@@ -4727,6 +4832,8 @@ def parse_log_metadata(
         "exit_code": exit_code,
         "output_truncated": output_truncated,
         "exit_reason": exit_reason,
+        "stopped_by_user": stopped_by_user,
+        "termination_reason": termination_reason,
         "is_dispatch_log": is_dispatch_log,
         "size_bytes": size,
         "mtime": stat.st_mtime,
@@ -5300,15 +5407,17 @@ def parse_review_stage_substeps(
         doc_text = review_doc.read_text(encoding="utf-8", errors="replace") if review_doc.is_file() else ""
         pass_cnt = len(re.findall(r"\|\s*PASS\s*\|", doc_text, re.I))
         fail_cnt = len(re.findall(r"\|\s*FAIL\s*\|", doc_text, re.I))
-        verdict_matches = re.findall(r"\b(?:Verdict|Overall)\s*[:*]+\s*(PASS|FAIL)\b", doc_text, re.I)
-        post_rem_pass = bool(verdict_matches and verdict_matches[-1].upper() == "PASS")
+        verdict_matches = re.findall(r"\b(?:Verdict|Overall)\s*[:*]+\s*(PASS|FAIL)\b", doc_text or log_text, re.I)
+        latest_verdict = verdict_matches[-1].upper() if verdict_matches else ""
+        post_rem_pass = latest_verdict == "PASS"
+        explicit_fail = latest_verdict == "FAIL"
         baselines_dir = project_dir / "tests" / "playtest" / "baselines" / version
         bl_count = len(list(baselines_dir.glob("*.png"))) if baselines_dir.is_dir() else 0
 
         s_ref = "completed" if (doc_text or st == "completed") else ("running" if st == "running" else "pending")
-        if doc_text and (fail_cnt == 0 or post_rem_pass):
+        if post_rem_pass or (doc_text and fail_cnt == 0 and not explicit_fail):
             s_doc = "completed"
-        elif fail_cnt > 0:
+        elif explicit_fail or fail_cnt > 0:
             s_doc = "failed"
         else:
             s_doc = "running" if st == "running" else "pending"
@@ -5316,6 +5425,8 @@ def parse_review_stage_substeps(
             doc_det = f"PASS (post-remediation · {pass_cnt} PASS / {fail_cnt} initial FAIL)"
         elif pass_cnt or fail_cnt:
             doc_det = f"{pass_cnt} PASS · {fail_cnt} FAIL"
+        elif explicit_fail:
+            doc_det = "FAIL"
         else:
             doc_det = "Written" if doc_text else "visual-review.md"
         s_bl = "completed" if bl_count > 0 else "pending"
@@ -5331,7 +5442,7 @@ def parse_review_stage_substeps(
             "substeps": substeps,
             "gates": [],
             "metrics": [
-                {"label": "PT-N PASS / FAIL", "value": "PASS (post-remediation)" if (post_rem_pass and fail_cnt > 0) else (f"{pass_cnt} / {fail_cnt}" if (pass_cnt or fail_cnt) else "—")},
+                {"label": "PT-N PASS / FAIL", "value": "PASS (post-remediation)" if (post_rem_pass and fail_cnt > 0) else (f"{pass_cnt} / {fail_cnt}" if (pass_cnt or fail_cnt) else (latest_verdict or "—"))},
                 {"label": "Locked Baselines", "value": str(bl_count)},
             ],
             "notes": notes,
@@ -5344,16 +5455,17 @@ def parse_review_stage_substeps(
         verdict = verdict_matches[-1].upper() if verdict_matches else ""
         pass_cnt = len(re.findall(r"\|\s*PASS\s*\|", doc_text, re.I))
         fail_cnt = len(re.findall(r"\|\s*FAIL\s*\|", doc_text, re.I))
+        art_failed = verdict == "FAIL" or (fail_cnt > 0 and verdict != "PASS")
 
         c_st = "completed" if (runs or doc_text or st == "completed") else "pending"
-        l_st = "completed" if verdict == "PASS" else ("failed" if verdict == "FAIL" else ("running" if st == "running" else "pending"))
+        l_st = "completed" if verdict == "PASS" else ("failed" if art_failed else ("running" if st == "running" else "pending"))
         if verdict == "PASS" and fail_cnt > 0:
             l_det = f"PASS (post-remediation · {pass_cnt} PASS / {fail_cnt} initial FAIL)"
         elif pass_cnt or fail_cnt:
             l_det = f"{pass_cnt} PASS · {fail_cnt} FAIL"
         else:
             l_det = verdict or "PROC-004 check"
-        p_st = "completed" if (verdict == "PASS" or st == "completed") else ("failed" if verdict == "FAIL" else "pending")
+        p_st = "completed" if (verdict == "PASS" or (st == "completed" and not art_failed)) else ("failed" if art_failed else "pending")
 
         substeps = [
             {"id": "cold", "label": "Cold Read-Only", "status": c_st, "detail": "plan mode (isolated)"},
@@ -5365,15 +5477,16 @@ def parse_review_stage_substeps(
             "substeps": substeps,
             "gates": [],
             "metrics": [
-                {"label": "Verdict", "value": verdict or st.upper()},
+                {"label": "Verdict", "value": verdict or ("FAIL" if art_failed else st.upper())},
                 {"label": "Review Reports", "value": str(len(art_docs))},
             ],
             "notes": notes,
         }
 
     if sid == "CODE-REVIEW":
-        verdict_m = re.search(r"\b(APPROVED|CHANGES\s+APPLIED|BLOCKED)\b", log_text, re.I)
-        verdict = verdict_m.group(1).upper() if verdict_m else ""
+        v_explicit = re.findall(r"(?:\bVerdict\s*[:*]+\s*|\*\*)(APPROVED|CHANGES\s+APPLIED|BLOCKED)\b", log_text, re.I)
+        v_all = v_explicit or re.findall(r"\b(APPROVED|CHANGES\s+APPLIED|BLOCKED)\b", log_text, re.I)
+        verdict = re.sub(r"\s+", " ", v_all[-1]).upper() if v_all else ""
         rem_m = re.search(r"Remaining\s+Findings[^:\n]*:\s*(\d+|None|0)", log_text, re.I)
         rem_txt = rem_m.group(1) if rem_m else "0"
 
@@ -5389,7 +5502,11 @@ def parse_review_stage_substeps(
         else:
             g_st, g_det = "pending", "CQ · RC · SP"
 
-        v_st = "completed" if (verdict in ("APPROVED", "CHANGES APPLIED") or st == "completed") else ("failed" if verdict == "BLOCKED" or st == "failed" else "pending")
+        v_st = (
+            "failed"
+            if (verdict == "BLOCKED" or st == "failed")
+            else ("completed" if (verdict in ("APPROVED", "CHANGES APPLIED") or st == "completed") else "pending")
+        )
         substeps = [
             {"id": "diff", "label": "Single-Pass Diff", "status": d_st, "detail": "Source/tools/tests"},
             {"id": "gates", "label": "Scoped Gates", "status": g_st, "detail": g_det},
@@ -6071,6 +6188,7 @@ def collect_state(
     watchdog_health = evaluate_watchdog_health(orch_dir, status_json, now)
 
     active_meta: dict[str, dict[str, Any]] = {}
+    other_version_active_tids: set[str] = set()
     exit_markers: dict[str, dict[str, Any]] = {}
     active_dir = orch_dir / "active"
     if active_dir.is_dir():
@@ -6084,6 +6202,7 @@ def collect_state(
                     exit_markers[tid] = data
             elif data.get("ticket_id"):
                 if not _meta_matches_version(data, version):
+                    other_version_active_tids.add(str(data["ticket_id"]))
                     continue
                 raw_pid = data.get("pid")
                 if isinstance(raw_pid, int) and raw_pid > 0 and not pid_alive(raw_pid):
@@ -6336,8 +6455,15 @@ def collect_state(
         for st_tid, st_val in raw_status_tickets.items():
             if not isinstance(st_val, dict):
                 continue
+            # Never bleed an active ticket from another version into the requested version
+            if st_tid in other_version_active_tids:
+                continue
+            if not _meta_matches_version(st_val, version):
+                continue
             # Ignore stale watchdog snapshots for tickets that were already stopped/exited
             if st_tid not in active_meta:
+                if not watchdog_health["healthy"]:
+                    continue
                 st_pid = st_val.get("pid")
                 if not (isinstance(st_pid, int) and st_pid > 0 and pid_alive(st_pid)):
                     continue
@@ -6371,7 +6497,7 @@ def collect_state(
         runs = runs_by_ticket.get(tid, [])
         latest_run = runs[-1] if runs else None
         act = active_meta.get(tid)
-        live_stat = status_tickets.get(tid) if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None
+        live_stat = status_tickets.get(tid) if (watchdog_health["healthy"] or act is not None) else None
 
         branch_name = (
             (act or {}).get("branch")
@@ -6404,14 +6530,16 @@ def collect_state(
             and not is_running
             and (latest_run.get("exit_code") is None or latest_run.get("exit_code") != 0)
         )
-        clean_merged = bool(
-            branch_name in impl_merged_branches
-            and has_clean_exit
-            and git_info.get("dirty_count", 0) == 0
-        )
-        # Safeguard: only promote a non-zero-exit ticket to merged when Git proves non-WIP work
+        # Safeguard: only promote a ticket to merged when Git proves non-WIP work
         # from this run landed on <version>-impl with a clean working tree (blocks 0-commit
         # branches sitting at base_sha, unmerged truncated runs, WIP commits, and failed re-runs).
+        has_zero_commit_branch = bool(
+            run_base_sha
+            and git_info.get("exists")
+            and git_info.get("ahead_count", 0) == 0
+            and branch_tip_sha not in impl_merge_by_parent
+            and (not branch_tip_sha or branch_tip_sha[:8] not in impl_merge_by_parent)
+        )
         has_verified_commits = bool(
             not is_wip_tip
             and (
@@ -6434,6 +6562,15 @@ def collect_state(
             and run_dispatch_ts is not None
             and int(merge_commit.get("epoch") or 0) >= int(run_dispatch_ts) - 5
         )
+        clean_merged = bool(
+            has_clean_exit
+            and not is_wip_tip
+            and git_info.get("dirty_count", 0) == 0
+            and (
+                (branch_name in impl_merged_branches and not has_zero_commit_branch)
+                or deleted_branch_merged
+            )
+        )
         merged_after_nonzero_exit = bool(
             has_failed_exit
             and git_info.get("dirty_count", 0) == 0
@@ -6448,11 +6585,11 @@ def collect_state(
             status = "running"
         elif is_merged:
             status = "merged"
-        elif has_clean_exit:
+        elif has_clean_exit and not is_wip_tip:
             status = "completed"
-        elif has_failed_exit:
+        elif has_failed_exit or is_wip_tip:
             status = "failed"
-        elif git_info.get("ahead_count", 0) > 0:
+        elif git_info.get("ahead_count", 0) > 0 and not is_wip_tip:
             status = "completed"
         else:
             status = "pending"
@@ -6503,6 +6640,7 @@ def collect_state(
             "merged_with_warning": bool(merged_after_nonzero_exit),
             "output_truncated": bool(latest_run and latest_run.get("output_truncated")),
             "exit_reason": str((latest_run or {}).get("exit_reason") or ""),
+            "stopped_by_user": bool(latest_run and latest_run.get("stopped_by_user")),
             "merge_commit": (
                 {"sha": merge_commit["sha"], "subject": merge_commit["subject"]}
                 if (is_merged and merge_commit)
@@ -6647,7 +6785,7 @@ def collect_state(
             runs = runs_by_ticket.get(sid, [])
             latest = runs[-1] if runs else None
             act = active_meta.get(sid)
-            live_stat = (status_tickets.get(sid) if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None) or extra_live
+            live_stat = (status_tickets.get(sid) if (watchdog_health["healthy"] or act is not None) else None) or extra_live
             st_meta = str(stage_meta.get("status") or "")
             stage_pid = stage_meta.get("pid")
             stage_running = bool(
@@ -6716,6 +6854,9 @@ def collect_state(
                 "group_name": gname,
                 "parallel": False,
                 "status": st,
+                "output_truncated": bool(latest and latest.get("output_truncated")),
+                "exit_reason": str((latest or {}).get("exit_reason") or ""),
+                "stopped_by_user": bool(latest and latest.get("stopped_by_user")),
                 "branch": br,
                 "worktree": str(wt_path) if wt_path else "",
                 "live": live_stat,
@@ -6924,7 +7065,15 @@ def collect_state(
         leaf_ticket_ids = [t["id"] for t in spec_tickets if t["id"] not in all_dep_targets]
         if not leaf_ticket_ids:
             leaf_ticket_ids = [spec_tickets[-1]["id"]]
-        all_impl_done = all(node_status_map.get(t["id"]) in done_states for t in spec_tickets)
+        impl_remediation_blocking = any(
+            (not et.get("attached_to") or et.get("attached_to") in spec_ids)
+            and node_status_map.get(et["id"]) not in done_states
+            for et in extra_tickets
+        )
+        all_impl_done = (
+            all(node_status_map.get(t["id"]) in done_states for t in spec_tickets)
+            and not impl_remediation_blocking
+        )
 
         def build_stage_node(
             stage_id: str,
@@ -6951,7 +7100,7 @@ def collect_state(
                 if act is None and active_meta.get(mtid):
                     act = active_meta[mtid]
                     primary_tid = mtid
-                if live_stat is None and (watchdog_health["healthy"] or status_json.get("state") == "RUNNING"):
+                if live_stat is None and (watchdog_health["healthy"] or active_meta.get(mtid) is not None):
                     ls = status_tickets.get(mtid)
                     if ls:
                         live_stat = ls
@@ -6981,10 +7130,9 @@ def collect_state(
             else:
                 st = "blocked"
 
-            node_status_map[stage_id] = st
             stage_role_key = PIPELINE_ROLE_ALIASES.get(str(owner).strip().lower(), "")
             eff_prov, eff_mod, eff_think, eff_src = resolve_stage_routing(stage_role_key)
-            return {
+            node_obj: dict[str, Any] = {
                 "id": stage_id,
                 "kind": "milestone",
                 "title": title,
@@ -7012,6 +7160,9 @@ def collect_state(
                 "group_name": group_name,
                 "parallel": parallel,
                 "status": st,
+                "output_truncated": bool(latest and latest.get("output_truncated")),
+                "exit_reason": str((latest or {}).get("exit_reason") or ""),
+                "stopped_by_user": bool(latest and latest.get("stopped_by_user")),
                 "branch": br,
                 "worktree": str(wt_path) if wt_path else "",
                 "live": live_stat,
@@ -7019,6 +7170,38 @@ def collect_state(
                 "runs": runs,
                 "git": git_info,
             }
+
+            # Evaluate gate/review verdicts BEFORE marking downstream stages ready (prevents FAIL/BLOCKED auto-handoffs)
+            md = parse_review_stage_substeps(effective_dir, orch_dir, version, node_obj, known_tags=git_tags)
+            if st == "completed" and not stage_running:
+                verdict_failed = False
+                sub_by_id = {s["id"]: s for s in (md.get("substeps") or []) if isinstance(s, dict) and s.get("id")}
+                if stage_id == "STAGE1-GATES":
+                    verdict_failed = any(
+                        isinstance(g, dict) and g.get("decision") in ("FAIL", "BLOCKED")
+                        for g in (md.get("gates") or [])
+                    )
+                elif stage_id == "REVIEW-DESIGN":
+                    verdict_failed = (sub_by_id.get("review-doc") or {}).get("status") == "failed"
+                elif stage_id == "REVIEW-ART":
+                    verdict_failed = (
+                        (sub_by_id.get("likeness") or {}).get("status") == "failed"
+                        or (sub_by_id.get("provenance") or {}).get("status") == "failed"
+                    )
+                elif stage_id == "CODE-REVIEW":
+                    verdict_failed = (
+                        (sub_by_id.get("verdict") or {}).get("status") == "failed"
+                        or (sub_by_id.get("gates") or {}).get("status") == "failed"
+                    )
+                if verdict_failed:
+                    st = "failed"
+                    node_obj["status"] = st
+                    md = parse_review_stage_substeps(effective_dir, orch_dir, version, node_obj, known_tags=git_tags)
+
+            node_obj["substeps"] = md["substeps"]
+            node_obj["stage_details"] = md
+            node_status_map[stage_id] = st
+            return node_obj
 
         next_group_idx = max(
             (int(n.get("group_index") or 0) for n in nodes if not n.get("attached_to")),
@@ -7079,7 +7262,15 @@ def collect_state(
             stage1_ids.append("REVIEW-ART")
 
         prev_ids = stage1_ids or leaf_ticket_ids
-        prev_done = all(node_status_map.get(sid) in done_states for sid in prev_ids)
+        stage1_remediation_blocking = any(
+            et.get("attached_to") in set(stage1_ids)
+            and node_status_map.get(et["id"]) not in done_states
+            for et in extra_tickets
+        )
+        prev_done = (
+            all(node_status_map.get(sid) in done_states for sid in prev_ids)
+            and not stage1_remediation_blocking
+        )
         if stage1_ids:
             next_group_idx += 1
 
@@ -7099,9 +7290,20 @@ def collect_state(
                 )
             )
             prev_ids = ["CODE-REVIEW"]
-            prev_done = node_status_map.get("CODE-REVIEW") in done_states
+            stage2_remediation_blocking = any(
+                et.get("attached_to") == "CODE-REVIEW"
+                and node_status_map.get(et["id"]) not in done_states
+                for et in extra_tickets
+            )
+            prev_done = (
+                node_status_map.get("CODE-REVIEW") in done_states
+                and not stage2_remediation_blocking
+            )
             next_group_idx += 1
 
+        release_branch = str(pipeline_state.get("branch") or f"{version}-spec")
+        if release_branch in ("main", "master"):
+            release_branch = f"{version}-spec"
         review_nodes.append(
             build_stage_node(
                 "RELEASE-LOCK",
@@ -7112,7 +7314,7 @@ def collect_state(
                 next_group_idx,
                 "Release Gate",
                 False,
-                "main",
+                release_branch,
                 prev_done,
             )
         )
@@ -7148,7 +7350,7 @@ def collect_state(
             td = parse_ticket_substeps(orch_dir, n)
             n["substeps"] = td["substeps"]
             n["stage_details"] = td
-        elif n["kind"] == "milestone":
+        elif n["kind"] == "milestone" and not n.get("stage_details"):
             md = parse_review_stage_substeps(effective_dir, orch_dir, version, n, known_tags=git_tags)
             n["substeps"] = md["substeps"]
             n["stage_details"] = md

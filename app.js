@@ -66,8 +66,14 @@
     prFeedbackType: "",
     pipelineBusy: false,
     stageBusy: new Set(),
+    autoStartBusy: new Set(),
+    overrideSaveSeq: 0,
     stateFetchSeq: 0,
     stateFetchInFlight: false,
+    prFetchSeq: 0,
+    modelsFetchSeq: 0,
+    logFetchSeq: 0,
+    briefFetchSeq: 0,
     lastAutoEventKey: "",
   };
 
@@ -566,11 +572,14 @@
   }
 
   async function fetchModels() {
+    const seq = ++state.modelsFetchSeq;
     try {
       const url = `/api/models${buildQuery({ project: state.projectId })}`;
       const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) return;
-      state.modelCatalog = await res.json();
+      if (seq !== state.modelsFetchSeq || !res.ok) return;
+      const catalog = await res.json();
+      if (seq !== state.modelsFetchSeq) return;
+      state.modelCatalog = catalog;
       if (!isUserEditingSelect()) {
         renderPrLaunchBar();
         if (state.data) {
@@ -957,11 +966,13 @@
   }
 
   async function fetchGithubPrs(forceRefresh = false) {
+    const seq = ++state.prFetchSeq;
     try {
       const url = `/api/github/prs${buildQuery({ project: state.projectId, refresh: forceRefresh ? 1 : 0 })}`;
       const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) return;
+      if (seq !== state.prFetchSeq || !res.ok) return;
       const data = await res.json();
+      if (seq !== state.prFetchSeq) return;
       state.githubPrs = data.prs || [];
       state.githubRepo = data.repo || null;
       state.githubCheckedUtc = data.checked_utc || null;
@@ -970,10 +981,11 @@
         const exists = state.githubPrs.some((p) => p.number === state.selectedPrNumber);
         if (!exists) {
           const reqMatch = state.requestedPr ? state.githubPrs.find((p) => p.number === state.requestedPr) : null;
+          const verMatch = state.version ? state.githubPrs.find((p) => p.version === state.version) : null;
           const newMatch = state.githubPrs.find((p) => p.is_new);
-          const pick = reqMatch || newMatch || state.githubPrs[0];
+          const pick = reqMatch || verMatch || newMatch || state.githubPrs[0];
           state.selectedPrNumber = pick.number;
-          if (state.requestedPr && pick.version && !state.version) {
+          if (state.requestedPr && pick.version && (!state.version || reqMatch)) {
             state.version = pick.version;
           }
         }
@@ -1022,6 +1034,8 @@
   }
 
   async function persistRoleOverride(version, roleKey, cfg) {
+    const seq = ++state.overrideSaveSeq;
+    const targetProjectId = state.projectId;
     const editKey = `${version || "default"}:${roleKey}`;
     const defaults =
       (state.modelCatalog && state.modelCatalog.defaults) ||
@@ -1034,8 +1048,20 @@
       cfg.model === defCfg.model &&
       String(cfg.thinking || "").toLowerCase() === String(defCfg.thinking || "").toLowerCase()
     );
+    const prevSavedRole =
+      state.data && state.data.run_overrides && state.data.run_overrides.roles
+        ? state.data.run_overrides.roles[roleKey]
+        : undefined;
+    const prevSavedSrc =
+      state.data && state.data.run_overrides && state.data.run_overrides.sources
+        ? state.data.run_overrides.sources[roleKey]
+        : undefined;
     if (matchesDef) {
       delete state.uiModelEdits[editKey];
+      if (state.data && state.data.run_overrides) {
+        if (state.data.run_overrides.roles) delete state.data.run_overrides.roles[roleKey];
+        if (state.data.run_overrides.sources) delete state.data.run_overrides.sources[roleKey];
+      }
     } else {
       state.uiModelEdits[editKey] = { provider: cfg.provider, model: cfg.model, thinking: cfg.thinking };
     }
@@ -1053,7 +1079,7 @@
     // Optimistically update all sibling dropdowns (Provider -> Model list, badges, HUD pill) right away
     syncAllViews();
 
-    if (version && state.projectId) {
+    if (version && targetProjectId) {
       try {
         const res = await fetch("/api/pipeline/overrides", {
           method: "POST",
@@ -1062,7 +1088,7 @@
             "X-CSRF-Token": CSRF_TOKEN,
           },
           body: JSON.stringify({
-            project: state.projectId,
+            project: targetProjectId,
             version,
             role: roleKey,
             provider: cfg.provider,
@@ -1070,8 +1096,14 @@
             thinking: cfg.thinking,
           }),
         });
+        if (seq !== state.overrideSaveSeq || state.projectId !== targetProjectId) return;
+        let saved = {};
+        try {
+          saved = await res.json();
+        } catch {
+          saved = {};
+        }
         if (res.ok) {
-          const saved = await res.json();
           const savedRoles = saved.roles || {};
           if (!savedRoles[roleKey]) {
             delete state.uiModelEdits[editKey];
@@ -1089,6 +1121,15 @@
             ? `Saved ${roleKey} model: ${cfg.provider}/${cfg.model} (${cfg.thinking})`
             : `Reset ${roleKey} model to Default (${cfg.provider}/${cfg.model} · ${cfg.thinking})`;
           state.prFeedbackType = "ok";
+        } else {
+          if (matchesDef && prevSavedRole && state.data && state.data.run_overrides) {
+            state.data.run_overrides.roles = state.data.run_overrides.roles || {};
+            state.data.run_overrides.sources = state.data.run_overrides.sources || {};
+            state.data.run_overrides.roles[roleKey] = prevSavedRole;
+            if (prevSavedSrc) state.data.run_overrides.sources[roleKey] = prevSavedSrc;
+          }
+          state.prFeedback = saved.error || `Failed to save ${roleKey} override (HTTP ${res.status})`;
+          state.prFeedbackType = "err";
         }
       } catch {
         // local uiModelEdits still preserves selection for Start
@@ -1148,6 +1189,19 @@
     const busyKey = stageBusyKey(stageId, version);
     if (state.stageBusy.has(busyKey)) return;
     const activePr = (state.githubPrs || []).find((p) => p.version === version) || null;
+    const nodeObj = ((d && d.nodes) || []).find((n) => n.id === stageId) || null;
+    const isSpecBranchStage =
+      stageId === "PRODUCT-MANAGER" ||
+      stageId === "PM-COLD-REVIEW" ||
+      stageId === "SOFTWARE-ARCHITECT" ||
+      stageId === "ARCHITECT-COLD-REVIEW" ||
+      stageId === "ORCHESTRATOR" ||
+      stageId === "RELEASE-LOCK";
+    const stageBranch = isSpecBranchStage
+      ? activePr
+        ? activePr.branch
+        : (nodeObj && nodeObj.branch && nodeObj.branch !== "main" ? nodeObj.branch : `${version}-spec`)
+      : (nodeObj && nodeObj.branch) || `${version}-impl`;
     const sel = roleKey ? resolveRoleSelection(activePr, roleKey) : { provider: "", model: "", thinking: "" };
     const actionVerb =
       action === "stop" ? "Stopping" : action === "reset" ? "Resetting" : action === "resume" ? "Resuming" : "Starting";
@@ -1175,14 +1229,19 @@
           stage_id: stageId,
           action,
           pr_number: activePr ? activePr.number : null,
-          branch: activePr ? activePr.branch : `${version}-spec`,
+          branch: stageBranch,
           role: roleKey || "",
           provider: sel.provider || "",
           model: sel.model || "",
           thinking: sel.thinking || "",
         }),
       });
-      const data = await res.json();
+      let data = {};
+      try {
+        data = await res.json();
+      } catch {
+        data = {};
+      }
       if (!res.ok) {
         state.prFeedback = data.error || `Stage ${action} failed for ${stageId} (HTTP ${res.status})`;
         state.prFeedbackType = "err";
@@ -1204,12 +1263,13 @@
             }
           }
         }
+        const modelSuffix = sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : "";
         state.prFeedback =
           action === "stop"
             ? `Stopped ${stageId} — you can now change its model and click Resume.`
             : action === "reset"
               ? `Reset ${stageId} back to its pre-run state and default model.`
-              : `${action === "resume" ? "Resumed" : "Started"} ${stageId} (PID ${data.pid || "?"}) with ${sel.provider}/${sel.model} (${sel.thinking}).`;
+              : `${action === "resume" ? "Resumed" : "Started"} ${stageId} (PID ${data.pid || "?"})${modelSuffix}.`;
         state.prFeedbackType = "ok";
       }
       await fetchGithubPrs(false);
@@ -1301,10 +1361,11 @@
     if (!hasRunner) return "";
     const info = STAGE_AUTO_START_INFO[n.id];
     const armed = isStageAutoStartEnabled(n.id);
+    const busy = state.autoStartBusy.has(n.id);
     return `
       <div class="${extraClass} ${armed ? "armed" : ""}" data-auto-stage="${esc(n.id)}" title="${esc(info.hint)}">
         <label class="stage-auto-start-toggle">
-          <input type="checkbox" class="stage-auto-start-input" data-stage-id="${esc(n.id)}" ${armed ? "checked" : ""} />
+          <input type="checkbox" class="stage-auto-start-input" data-stage-id="${esc(n.id)}" ${armed ? "checked" : ""} ${busy ? "disabled" : ""} />
           <span class="stage-auto-switch"></span>
           <span class="stage-auto-label">${esc(info.label)}</span>
         </label>
@@ -1314,6 +1375,13 @@
   }
 
   async function toggleStageAutoStart(stageId, wantEnabled) {
+    if (state.autoStartBusy.has(stageId)) return;
+    state.autoStartBusy.add(stageId);
+    const prevAutomation = state.data && state.data.automation ? JSON.parse(JSON.stringify(state.data.automation)) : null;
+    if (state.data && state.data.automation) {
+      state.data.automation.stages = { ...(state.data.automation.stages || {}), [stageId]: Boolean(wantEnabled) };
+      if (stageId === "PRODUCT-MANAGER") state.data.automation.enabled = Boolean(wantEnabled);
+    }
     try {
       const res = await fetch("/api/automation", {
         method: "POST",
@@ -1323,8 +1391,14 @@
         },
         body: JSON.stringify({ stage: stageId, enabled: Boolean(wantEnabled) }),
       });
-      const snap = await res.json();
+      let snap = {};
+      try {
+        snap = await res.json();
+      } catch {
+        snap = {};
+      }
       if (!res.ok) {
+        if (state.data && prevAutomation) state.data.automation = prevAutomation;
         state.prFeedback = snap.error || `Failed to toggle ${stageId} Auto-start`;
         state.prFeedbackType = "err";
       } else {
@@ -1336,22 +1410,21 @@
         state.prFeedback = `${label} Auto-start ${wantEnabled ? "enabled" : "disabled"}.`;
         state.prFeedbackType = "ok";
       }
-      renderPrLaunchBar(true);
-      if (state.data) {
-        renderDelegationView(state.data);
-        renderDAG(state.data);
-        renderInspector(state.data);
-      }
-      await fetchState();
     } catch (err) {
+      if (state.data && prevAutomation) state.data.automation = prevAutomation;
       state.prFeedback = `Auto-start toggle failed: ${err}`;
       state.prFeedbackType = "err";
+    } finally {
+      state.autoStartBusy.delete(stageId);
       renderPrLaunchBar(true);
       if (state.data) {
         renderDelegationView(state.data);
         renderDAG(state.data);
         renderInspector(state.data);
       }
+    }
+    if (state.prFeedbackType === "ok") {
+      await fetchState();
     }
   }
 
@@ -1419,8 +1492,35 @@
     if (!els.prLaunchBar || (!force && isUserEditingSelect())) return;
     const prs = state.githubPrs || [];
     const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
+    const isGithubTracked = Boolean(state.data && state.data.project && state.data.project.version_source === "github");
     if (!prs.length) {
-      els.prLaunchBar.style.display = "none";
+      if (!state.prFeedback && !(hasRunner && isGithubTracked)) {
+        els.prLaunchBar.style.display = "none";
+        return;
+      }
+      const feedbackHtml = state.prFeedback
+        ? `<div class="pr-feedback ${esc(state.prFeedbackType)}">${esc(state.prFeedback)}</div>`
+        : "";
+      const emptyAutoHtml =
+        hasRunner && isGithubTracked
+          ? renderStageAutoStartHtml({ id: "PRODUCT-MANAGER" }, "stage-auto-start-row compact")
+          : "";
+      els.prLaunchBar.style.display = "flex";
+      els.prLaunchBar.innerHTML = `
+        ${
+          hasRunner && isGithubTracked
+            ? `<div class="pr-launch-header">
+                <div class="pr-launch-title-group">
+                  <span class="pr-pill">No Open Spec PRs</span>
+                  <span class="pr-meta">Arm Auto-start to launch automatically when a new <code>vX.Y.Z-spec</code> PR opens</span>
+                </div>
+                <div class="pr-launch-actions">${emptyAutoHtml}</div>
+              </div>`
+            : ""
+        }
+        ${feedbackHtml ? `<div>${feedbackHtml}</div>` : ""}
+      `;
+      if (emptyAutoHtml) bindStageAutoStartToggles(els.prLaunchBar);
       return;
     }
 
@@ -1478,7 +1578,7 @@
           ${
             isRunning
               ? `<button id="btn-stop-pipeline" class="btn-danger" ${state.pipelineBusy ? "disabled" : ""}>Stop Pipeline</button>`
-              : `<button id="btn-start-pipeline" class="btn-primary" ${!hasRunner || state.pipelineBusy ? "disabled" : ""} title="${hasRunner ? "Start Software Architect -> Orchestrator -> Execution Pipeline" : "tools/orchestrator/pipeline.py not present in this repo"}">Start Pipeline (${esc(pr.version)})</button>`
+              : `<button id="btn-start-pipeline" class="btn-primary" ${!hasRunner || state.pipelineBusy ? "disabled" : ""} title="${hasRunner ? "Start Product Manager -> Software Architect -> Orchestrator -> Execution Pipeline" : "tools/orchestrator/pipeline.py not present in this repo"}">Start Pipeline (${esc(pr.version)})</button>`
           }
         </div>
       </div>
@@ -1510,6 +1610,7 @@
   }
 
   async function startPipelineForPr(pr) {
+    if (state.pipelineBusy) return;
     state.pipelineBusy = true;
     state.prFeedback = `Starting Product Manager -> Software Architect -> Orchestrator pipeline for ${pr.version}...`;
     state.prFeedbackType = "";
@@ -1570,6 +1671,7 @@
   }
 
   async function stopPipelineForPr(pr) {
+    if (state.pipelineBusy) return;
     state.pipelineBusy = true;
     state.prFeedback = `Stopping pipeline for ${pr.version}...`;
     state.prFeedbackType = "";
@@ -1617,6 +1719,19 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (seq !== state.stateFetchSeq) return;
+      if (state.autoStartBusy.size && state.data && state.data.automation && data && data.automation) {
+        const mergedStages = { ...(data.automation.stages || {}) };
+        for (const busySid of state.autoStartBusy) {
+          if (state.data.automation.stages && busySid in state.data.automation.stages) {
+            mergedStages[busySid] = state.data.automation.stages[busySid];
+          }
+        }
+        data.automation = {
+          ...data.automation,
+          stages: mergedStages,
+          enabled: state.autoStartBusy.has("PRODUCT-MANAGER") ? state.data.automation.enabled : data.automation.enabled,
+        };
+      }
       state.data = data;
       state.projectId = data.project.id;
       state.version = data.project.version;
@@ -1637,6 +1752,7 @@
       }
     } catch (err) {
       if (seq !== state.stateFetchSeq) return;
+      if (els.watchdogDot) els.watchdogDot.classList.remove("alive");
       els.projectSubtitle.textContent = `Error connecting: ${err.message}`;
     } finally {
       if (seq === state.stateFetchSeq) {
@@ -1647,13 +1763,19 @@
 
   async function fetchLog(relPath) {
     if (!relPath) return;
+    const seq = ++state.logFetchSeq;
     state.selectedLogFile = relPath;
     try {
       const url = `/api/log${buildQuery({ project: state.projectId, file: relPath, tail: 220 })}`;
       const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      state.logContent = data.content || "(empty log)";
+      if (seq !== state.logFetchSeq) return;
+      if (!res.ok) {
+        state.logContent = `(Failed to load log: HTTP ${res.status})`;
+      } else {
+        const data = await res.json();
+        if (seq !== state.logFetchSeq) return;
+        state.logContent = data.content || "(empty log)";
+      }
       if (state.inspDocMode === "log") {
         const logEl = document.getElementById("insp-log-box");
         if (logEl) {
@@ -1662,28 +1784,44 @@
           if (wasAtBottom) logEl.scrollTop = logEl.scrollHeight;
         }
       }
-    } catch {
-      // ignore transient log fetch errors
+    } catch (err) {
+      if (seq !== state.logFetchSeq) return;
+      state.logContent = `(Error loading log: ${err.message || err})`;
+      if (state.inspDocMode === "log") {
+        const logEl = document.getElementById("insp-log-box");
+        if (logEl) logEl.textContent = state.logContent;
+      }
     }
   }
 
   async function fetchBrief(relPath) {
     if (!relPath) return;
+    const seq = ++state.briefFetchSeq;
     state.selectedBriefFile = relPath;
     try {
       const url = `/api/brief${buildQuery({ project: state.projectId, file: relPath })}`;
       const res = await fetch(url, { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      state.briefContent = data.content || "(empty brief)";
+      if (seq !== state.briefFetchSeq) return;
+      if (!res.ok) {
+        state.briefContent = `(Failed to load context packet: HTTP ${res.status})`;
+      } else {
+        const data = await res.json();
+        if (seq !== state.briefFetchSeq) return;
+        state.briefContent = data.content || "(empty brief)";
+      }
       if (state.inspDocMode === "brief") {
         const boxEl = document.getElementById("insp-log-box");
         if (boxEl) {
           boxEl.textContent = state.briefContent;
         }
       }
-    } catch {
-      // ignore transient brief fetch errors
+    } catch (err) {
+      if (seq !== state.briefFetchSeq) return;
+      state.briefContent = `(Error loading context packet: ${err.message || err})`;
+      if (state.inspDocMode === "brief") {
+        const boxEl = document.getElementById("insp-log-box");
+        if (boxEl) boxEl.textContent = state.briefContent;
+      }
     }
   }
 
@@ -1839,12 +1977,21 @@
     const st = stageHudStatusBadge(n);
     const selCls = n.id === state.selectedId ? "selected" : "";
     const numStr = String(indexNum + 1).padStart(2, "0");
+    const live = n.live;
+    const alertHtml =
+      live && live.pattern_alerts && live.pattern_alerts.length
+        ? `<span class="badge-alert">${live.pattern_alerts.length} ALERT</span>`
+        : "";
+    const truncHtml =
+      n.merged_with_warning || (n.status === "failed" && n.exit_reason === "output_token_limit")
+        ? `<span class="badge-warn">⚠ TRUNCATED</span>`
+        : "";
     return `
       <div class="glass-hud-row status-${esc(n.status)} ${selCls}" data-id="${esc(n.id)}">
         <span class="gh-num">${numStr}</span>
         <div class="gh-main">
           <span class="gh-title">${esc(n.title)}</span>
-          <span class="gh-id">${esc(n.id)}</span>
+          <span class="gh-id">${esc(n.id)} ${alertHtml} ${truncHtml}</span>
         </div>
         <span class="gh-agent" title="${esc(n.owner)}">
           <span class="gh-status-dot status-${esc(n.status)}"></span>
@@ -1989,7 +2136,7 @@
           const activePr = (state.githubPrs || []).find((p) => p.version === (d.project && d.project.version)) || null;
           const eff = targetNode.role_key ? resolveRoleSelection(activePr, targetNode.role_key) : targetNode;
           const ml = formatModelLabel(eff.model || targetNode.model, eff.thinking || targetNode.thinking, eff.provider || targetNode.provider);
-          els.glassHudModelLabel.textContent = ml ? `Model: ${ml}` : `Model: ${targetNode.id}`;
+          els.glassHudModelLabel.textContent = ml ? `Model (${targetNode.id}): ${ml}` : `Model: ${targetNode.id}`;
         } else {
           els.glassHudModelLabel.textContent = "Model: Auto";
         }
@@ -2118,6 +2265,12 @@
     const wdh = d.watchdog_health || {};
     const wdAlive = Boolean(wdh.healthy);
     els.watchdogDot.classList.toggle("alive", wdAlive);
+
+    // Keep PR Launch Bar synced with fresh pipeline_status from 3s /api/state ticks
+    if (d.github_prs && Array.isArray(d.github_prs.prs) && d.github_prs.prs.length) {
+      state.githubPrs = d.github_prs.prs;
+      if (d.github_prs.repo) state.githubRepo = d.github_prs.repo;
+    }
 
     if (d.automation) {
       const ev = d.automation.last_event;
@@ -2522,10 +2675,12 @@
     let footerHtml = "";
     if (n.status === "running" && live) {
       const maxWall = (act && act.max_wall_sec) || 7200;
+      const stallSec = (act && act.stall_sec) || 0;
       const pct = Math.min(100, Math.round(((live.elapsed_sec || 0) / maxWall) * 100));
       const dirty = n.git && n.git.dirty_count ? `<span class="dirty-tag">${n.git.dirty_count} edited</span>` : `<span>clean</span>`;
       const attemptNum = live.attempt ?? (act && act.attempt) ?? 1;
       const rescues = live.bridge_rescues ? ` • ${live.bridge_rescues}r` : "";
+      const idleWarn = stallSec > 0 && (live.idle_sec || 0) >= stallSec * 0.7 ? "⚠ " : "";
       footerHtml = `
         <div class="live-bar-wrap"><div class="live-bar" style="width:${pct}%"></div></div>
         <div class="footer-row">
@@ -2533,8 +2688,15 @@
           ${dirty}
         </div>
         <div class="footer-row">
-          <span>idle ${live.idle_sec ?? 0}s • fs ${live.fs_idle_sec ?? 0}s${rescues}</span>
+          <span>${idleWarn}idle ${live.idle_sec ?? 0}s • fs ${live.fs_idle_sec ?? 0}s${rescues}</span>
           <span>try ${attemptNum}</span>
+        </div>
+      `;
+    } else if (n.status === "running") {
+      footerHtml = `
+        <div class="footer-row">
+          <span>⏱ Running…</span>
+          <span>awaiting watchdog tick</span>
         </div>
       `;
     } else if (n.status === "completed" || n.status === "merged") {
@@ -2548,11 +2710,18 @@
         ${commit ? `<div class="commit-tag" title="${esc(commit.subject)}">${esc(commit.sha)} ${esc(commit.subject)}</div>` : ""}
       `;
     } else if (n.status === "failed") {
-      const failReason = n.exit_reason === "output_token_limit" ? " • token limit" : "";
+      const failReason =
+        n.exit_reason === "output_token_limit"
+          ? " • token limit"
+          : n.stopped_by_user
+            ? " • stopped"
+            : n.exit_reason
+              ? ` • ${n.exit_reason}`
+              : "";
       const unmergedCnt = n.git && n.git.ahead_count > 0 ? ` • ${n.git.ahead_count} unmerged` : "";
       footerHtml = `
         <div class="footer-row">
-          <span style="color:var(--failed)">Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"}${failReason}</span>
+          <span style="color:var(--failed)">Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"}${esc(failReason)}</span>
           <span>${n.runs.length} attempt${n.runs.length === 1 ? "" : "s"}${unmergedCnt}</span>
         </div>
       `;
@@ -3543,6 +3712,7 @@
     state.selectedLogFile = null;
     state.selectedBriefFile = null;
     state.selectedPrNumber = null;
+    state.uiModelEdits = {};
     state.pmChatData = null;
     state.pmChatModel = null;
     state.prFeedback = "";
@@ -3591,6 +3761,8 @@
     state.selectedId = null;
     state.selectedLogFile = null;
     state.selectedBriefFile = null;
+    const matchPr = (state.githubPrs || []).find((p) => p.version === state.version);
+    if (matchPr) state.selectedPrNumber = matchPr.number;
     fetchState();
   });
 
@@ -3611,7 +3783,10 @@
   els.btnCloseInspector.addEventListener("click", () => {
     els.inspector.classList.add("collapsed");
     state.selectedId = null;
-    if (state.data) renderDAG(state.data);
+    if (state.data) {
+      renderDelegationView(state.data);
+      renderDAG(state.data);
+    }
   });
 
   els.btnToggleBottom.addEventListener("click", () => {
