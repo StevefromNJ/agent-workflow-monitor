@@ -2897,6 +2897,32 @@ def _parse_pipeline_cli_tokens(cmd: str) -> tuple[str, dict[str, str], str] | No
     return subcmd, flags, tokens[script_idx]
 
 
+def _is_runner_moved_past_stage(
+    pipeline_state: dict[str, Any] | None,
+    stage_id: str,
+    pid: int | None,
+) -> bool:
+    """Return True when `pid` is the pipeline runner recorded in `pipeline_state` and `stage_id` is already terminal.
+
+    `pipeline.py stage-start --stage <STAGE>` (and `pipeline.py run`) stays alive in the same runner
+    process when handing off to downstream stages (e.g. SOFTWARE-ARCHITECT -> ORCHESTRATOR). Checking
+    `runner_pid == pid` avoids marking a completed/skipped/failed stage as running while preserving
+    the startup window when a brand-new runner PID is spawned to re-run that stage.
+    """
+    if not isinstance(pipeline_state, dict) or not isinstance(pid, int) or pid <= 0:
+        return False
+    if stage_id not in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "RELEASE-LOCK"):
+        return False
+    runner_pid = pipeline_state.get("runner_pid")
+    if not isinstance(runner_pid, int) or runner_pid != pid:
+        return False
+    stages = pipeline_state.get("stages") or {}
+    st_obj = stages.get(stage_id)
+    if not isinstance(st_obj, dict):
+        return False
+    return str(st_obj.get("status") or "") in ("completed", "skipped", "failed")
+
+
 def _find_live_ps_stage_pid(
     project_dir: Path | None,
     version: str,
@@ -2954,6 +2980,8 @@ def _find_live_ps_stage_pid(
         if is_match:
             pid = p.get("pid")
             if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                if _is_runner_moved_past_stage(pipeline_state, stage_id, pid):
+                    continue
                 return pid
     return None
 
@@ -6707,15 +6735,17 @@ def collect_state(
     def _has_live_stage_process(sid: str) -> bool:
         if not has_local or not version:
             return False
+        pstate_dict = pipeline_state if isinstance(pipeline_state, dict) else None
         alias_ids = _stage_reset_id_set(sid, version)
-        if _get_live_launched_pid(orch_dir, version, alias_ids) is not None:
+        launched_pid = _get_live_launched_pid(orch_dir, version, alias_ids)
+        if launched_pid is not None and not _is_runner_moved_past_stage(pstate_dict, sid, launched_pid):
             return True
         if _find_live_ps_stage_pid(
             effective_dir,
             version,
             sid,
             live_procs=live_processes_raw,
-            pipeline_state=pipeline_state if isinstance(pipeline_state, dict) else None,
+            pipeline_state=pstate_dict,
         ) is not None:
             return True
         return False

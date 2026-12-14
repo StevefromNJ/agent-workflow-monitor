@@ -3370,6 +3370,122 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     server._AUTO_START_STATE["stages"] = prev_state["stages"]
                     server._AUTO_START_STATE["remediation_passes"] = prev_state["remediation_passes"]
 
+    def test_handoff_runner_pid_does_not_keep_completed_stage_running(self) -> None:
+        """A pipeline.py stage-start runner that handed off to a downstream stage must not keep the completed stage running."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "handoff-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver_dir = orch / "v0.2.2"
+            active_dir = orch / "active"
+            ver_dir.mkdir(parents=True)
+            active_dir.mkdir(parents=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("# stub\n", encoding="utf-8")
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v0.2.2.md").write_text("# Product Spec v0.2.2\n", encoding="utf-8")
+            (repo / "docs" / "specs" / "v0.2.2-technical-spec.md").write_text(
+                "# Technical Spec v0.2.2\n\n### Ticket ARCH-001: Core\n- **Owner:** Implementer\n- **Owns:** `src/`\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            live_pid = os.getpid()
+            pstate = {
+                "version": "v0.2.2",
+                "branch": "v0.2.2-spec",
+                "runner_pid": live_pid,
+                "status": "running",
+                "phase": "orchestrator",
+                "stages": {
+                    "PRODUCT-MANAGER": {"status": "completed", "exit_code": 0},
+                    "SOFTWARE-ARCHITECT": {
+                        "status": "completed",
+                        "exit_code": 0,
+                        "handoff_note": "Technical spec verified — handing off to Orchestrator.",
+                    },
+                    "ORCHESTRATOR": {
+                        "status": "running",
+                        "pid": live_pid,
+                        "pgid": live_pid,
+                        "exit_code": None,
+                    },
+                },
+            }
+            (ver_dir / "pipeline-state.json").write_text(json.dumps(pstate), encoding="utf-8")
+            (active_dir / "ORCHESTRATOR.json").write_text(
+                json.dumps({"ticket_id": "ORCHESTRATOR", "version": "v0.2.2", "pid": live_pid, "branch": "v0.2.2-impl"}),
+                encoding="utf-8",
+            )
+
+            fake_procs = [
+                {
+                    "pid": live_pid,
+                    "_full_cmd": (
+                        f"python3 {repo}/tools/orchestrator/pipeline.py stage-start "
+                        f"--repo-root {repo} --version v0.2.2 --stage SOFTWARE-ARCHITECT --mode resume"
+                    ),
+                }
+            ]
+
+            # 1. _find_live_ps_stage_pid ignores the runner PID once SOFTWARE-ARCHITECT is terminal in pipeline_state
+            self.assertIsNone(
+                server._find_live_ps_stage_pid(
+                    repo,
+                    "v0.2.2",
+                    "SOFTWARE-ARCHITECT",
+                    live_procs=fake_procs,
+                    pipeline_state=pstate,
+                )
+            )
+            # Startup window preserved: if a brand-new runner PID (different from runner_pid) is spawned, it still matches
+            stale_runner_state = dict(pstate, runner_pid=live_pid + 999999)
+            self.assertEqual(
+                server._find_live_ps_stage_pid(
+                    repo,
+                    "v0.2.2",
+                    "SOFTWARE-ARCHITECT",
+                    live_procs=fake_procs,
+                    pipeline_state=stale_runner_state,
+                ),
+                live_pid,
+            )
+
+            # 2. Full collect_state classifies SOFTWARE-ARCHITECT as completed even when both
+            #    _ACTIVE_LAUNCHES and ps still hold the handed-off runner PID
+            orch_key = str(orch.resolve())
+            launch_key = (orch_key, "v0.2.2", "SOFTWARE-ARCHITECT")
+            projects = server.discover_projects([repo], [])
+            orig_get_live = server.get_live_processes
+            try:
+                server.get_live_processes = lambda _name="": list(fake_procs)
+                with server._LAUNCH_LOCK:
+                    server._ACTIVE_LAUNCHES[launch_key] = {"pid": live_pid, "proc": None, "role": "software-architect"}
+                with server._CACHE_LOCK:
+                    server._CACHE.clear()
+
+                st = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.2.2")
+                by_id = {n["id"]: n for n in st["nodes"]}
+                self.assertEqual(by_id["SOFTWARE-ARCHITECT"]["status"], "completed")
+                self.assertEqual(by_id["ORCHESTRATOR"]["status"], "running")
+
+                # 3. Startup window on collect_state: a NEW runner PID (not matching pipeline_state.runner_pid)
+                #    keeps SOFTWARE-ARCHITECT as running until pipeline-state.json updates
+                (ver_dir / "pipeline-state.json").write_text(json.dumps(stale_runner_state), encoding="utf-8")
+                with server._CACHE_LOCK:
+                    server._CACHE.clear()
+                st_rerun = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.2.2")
+                by_id_rerun = {n["id"]: n for n in st_rerun["nodes"]}
+                self.assertEqual(by_id_rerun["SOFTWARE-ARCHITECT"]["status"], "running")
+            finally:
+                server.get_live_processes = orig_get_live
+                with server._LAUNCH_LOCK:
+                    server._ACTIVE_LAUNCHES.pop(launch_key, None)
+
 
 if __name__ == "__main__":
     unittest.main()
