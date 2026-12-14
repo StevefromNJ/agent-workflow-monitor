@@ -1911,3 +1911,64 @@ test("Watchdog drawer renders cross-group DAG-incomparable overlaps and deduplic
   const dagLine = html.split("Spec DAG-incomparable overlaps:")[1] || "";
   assert.doesNotMatch(dagLine, /ARCH-002/);
 });
+
+test("Classic DAG stacks attached remediation tickets directly under their causing ticket instead of a separate column", async () => {
+  const { doc, flush } = createMockRuntime({
+    nodes: [
+      {
+        id: "ARCH-001",
+        kind: "ticket",
+        title: "Core",
+        owner: "Implementer",
+        role_key: "implementer",
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        thinking: "high",
+        scope: "Owns: a.cpp",
+        depends_on: [],
+        group_index: 1,
+        group_name: "Group 1",
+        parallel: false,
+        status: "failed",
+        attached_to: "",
+        runs: [],
+        git: { exists: true, ahead_count: 0, dirty_count: 0, commits: [] },
+      },
+      {
+        id: "ARCH-001-FIX",
+        kind: "ticket",
+        title: "Task / Remediation (ARCH-001-FIX)",
+        owner: "Implementer",
+        role_key: "implementer",
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        thinking: "high",
+        scope: "Dispatched during orchestrator run.",
+        depends_on: [],
+        group_index: 1,
+        group_name: "Group 1",
+        parallel: false,
+        status: "completed",
+        attached_to: "ARCH-001",
+        runs: [],
+        git: { exists: true, ahead_count: 0, dirty_count: 0, commits: [] },
+      },
+    ],
+    edges: [],
+  });
+  await flush();
+
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  await flush();
+
+  const dag = doc.getElementById("dag-columns");
+  const cols = dag.querySelectorAll(".dag-col");
+  assert.equal(cols.length, 1, "Attached remediation must not spawn a separate column");
+
+  const stack = dag.querySelector('.node-stack[data-parent-id="ARCH-001"]');
+  assert.ok(stack, "Parent ticket with remediation must render inside a .node-stack");
+  const attachedCard = stack.querySelector('.attached-children .node-card.is-attached[data-id="ARCH-001-FIX"]');
+  assert.ok(attachedCard, "Remediation ticket must be stacked inside .attached-children under its causing ticket");
+  assert.match(attachedCard.innerHTML, /Remediation for.*ARCH-001/);
+});
+

@@ -5441,6 +5441,42 @@ def parse_pm_substeps(
     cold_log_text = _read_latest_run_log(orch_dir, cold_runs or [])
     combined_cold_log = f"{cold_log_text}\n{log_text}" if cold_log_text else log_text
 
+    skipped_tech_debt = bool(pm_state.get("skipped_tech_debt"))
+    if skipped_tech_debt:
+        pr_detail = f"PR #{matching_pr['number']} ({matching_pr['branch']})" if matching_pr else "Technical-debt spec PR"
+        handoff_note = str(
+            pm_state.get("handoff_note")
+            or "Technical-debt PR (technical-spec only) — auto-handed off to Software Architect."
+        )
+        return {
+            "title": "Product Manager Breakdown",
+            "substeps": [
+                {"id": "pr-detect", "label": "Detect & Grab PR", "status": "completed", "detail": pr_detail},
+                {"id": "cold-review", "label": "Cold Review", "status": "completed", "detail": "Skipped (tech-debt PR)"},
+                {"id": "gates", "label": "Quality Gates", "status": "completed", "detail": "Skipped (tech-debt PR)"},
+                {"id": "handoff", "label": "Architect Handoff", "status": "completed", "detail": "Auto-handed off to SA"},
+            ],
+            "gates": [],
+            "gate_runs": 0,
+            "cold_review": {
+                "status": "completed",
+                "passes": 0,
+                "verdict": "SKIPPED",
+                "findings": 0,
+                "summary": "Technical-debt PR (technical-spec only)",
+            },
+            "handoff": {
+                "status": "completed",
+                "pushed": False,
+                "handoff_note": handoff_note,
+            },
+            "metrics": [
+                {"label": "Cold Independent Review", "value": "SKIPPED (tech-debt PR)"},
+                {"label": "Quality Gate Runs", "value": "0 (skipped)"},
+                {"label": "Architect Handoff", "value": "Auto-handed off to SA"},
+            ],
+        }
+
     # 1. Detect & Grab Latest Spec PR
     if matching_pr:
         pr_det_status = "completed"
@@ -5762,6 +5798,156 @@ def match_post_impl_stage(ticket_id: str, version: str) -> str | None:
     return None
 
 
+_REM_ROLE_TOKENS: dict[str, str] = {
+    "IMP": "implementer",
+    "IMPLEMENTER": "implementer",
+    "TA": "technical-artist",
+    "TECH-ART": "technical-artist",
+    "TECHART": "technical-artist",
+    "TECHNICAL-ARTIST": "technical-artist",
+    "CA": "character-artist",
+    "CHAR-ART": "character-artist",
+    "CHARART": "character-artist",
+    "CHARACTER-ARTIST": "character-artist",
+    "DES": "designer",
+    "DESIGNER": "designer",
+}
+
+
+def _infer_remediation_parent(
+    tid: str,
+    act: dict[str, Any],
+    runs: list[dict[str, Any]],
+    spec_tickets: list[dict[str, Any]],
+    ticket_group_map: dict[str, dict[str, Any]],
+    available_stage_ids: set[str],
+    orch_dir: Path,
+    version: str,
+) -> str:
+    """Infer the causing ticket or pipeline stage ID for an error/blocker/remediation task."""
+    spec_ids = [t["id"] for t in spec_tickets]
+    spec_id_set = set(spec_ids)
+    valid_parents = spec_id_set | available_stage_ids
+
+    # 1. Explicit metadata from watchdog/dispatch
+    for key in ("attached_to", "parent_ticket", "caused_by"):
+        val = str(act.get(key) or "").strip()
+        if val and val in valid_parents and val != tid:
+            return val
+
+    up = tid.upper()
+
+    # 2. Direct spec ticket ID embedded in tid (e.g., ARCH-004-FIX, QG-FIX-ARCH-004, REM-ARCH-004)
+    for sid in sorted(spec_ids, key=len, reverse=True):
+        if re.search(rf"(?<![A-Z0-9]){re.escape(sid.upper())}(?![A-Z0-9])", up):
+            return sid
+
+    # 3. Group + role hint in tid (e.g., QG-FIX-IMP-G2, REM-TA-G3)
+    grp_m = re.search(r"(?:^|[-_])G(\d+)(?:$|[-_])", up)
+    if grp_m:
+        grp_num = int(grp_m.group(1))
+        grp_label_re = re.compile(rf"\bgroup\s*{grp_num}\b", re.I)
+        grp_candidates = [
+            t
+            for t in spec_tickets
+            if grp_label_re.search(str((ticket_group_map.get(t["id"]) or {}).get("name") or ""))
+            or int((ticket_group_map.get(t["id"]) or {}).get("index") or -1) == grp_num
+        ]
+        if grp_candidates:
+            role_hint = ""
+            for tok, rkey in _REM_ROLE_TOKENS.items():
+                if re.search(rf"(?<![A-Z0-9]){re.escape(tok)}(?![A-Z0-9])", up):
+                    role_hint = rkey
+                    break
+            if not role_hint:
+                raw_role = str(act.get("role") or (runs[-1].get("role") if runs else "") or "").strip().lower()
+                role_hint = PIPELINE_ROLE_ALIASES.get(raw_role, raw_role)
+            if role_hint:
+                role_matches = [
+                    t
+                    for t in grp_candidates
+                    if (
+                        t.get("role_key")
+                        or PIPELINE_ROLE_ALIASES.get(str(t.get("owner") or "").strip().lower(), "")
+                    )
+                    == role_hint
+                ]
+                if role_matches:
+                    return role_matches[0]["id"]
+            if len(grp_candidates) == 1:
+                return grp_candidates[0]["id"]
+
+    # 4. Prompt / brief / log text inspection (first 4 KiB) for a referenced spec ticket ID
+    if spec_ids:
+        probe_texts: list[str] = []
+        last_run = runs[-1] if runs else {}
+        if last_run.get("rel_path"):
+            lp = orch_dir / str(last_run["rel_path"])
+            if lp.is_file():
+                try:
+                    probe_texts.append(lp.read_text(encoding="utf-8", errors="replace")[:4096])
+                except OSError:
+                    pass
+        if version:
+            pdir = orch_dir / version / "prompts"
+            if pdir.is_dir():
+                for pf in sorted(pdir.glob(f"{tid}*.prompt.txt"), reverse=True)[:1]:
+                    try:
+                        probe_texts.append(pf.read_text(encoding="utf-8", errors="replace")[:4096])
+                    except OSError:
+                        pass
+            bpath = orch_dir / version / "briefs" / f"{tid}.md"
+            if bpath.is_file():
+                try:
+                    probe_texts.append(bpath.read_text(encoding="utf-8", errors="replace")[:4096])
+                except OSError:
+                    pass
+        combined_probe = "\n".join(probe_texts)
+        if combined_probe:
+            kw_m = re.search(
+                r"(?:fix(?:es|ing)?|remediat\w*|block(?:er|ed|ing)?|caused\s+by|failed|from\s+ticket|parent)\b[^\n]{0,60}?\b("
+                + "|".join(re.escape(sid) for sid in sorted(spec_ids, key=len, reverse=True))
+                + r")\b",
+                combined_probe,
+                re.I,
+            )
+            if kw_m:
+                matched_up = kw_m.group(1).upper()
+                for sid in spec_ids:
+                    if sid.upper() == matched_up:
+                        return sid
+            mentioned: list[str] = []
+            for sid in spec_ids:
+                if re.search(rf"(?<![A-Z0-9]){re.escape(sid)}(?![A-Z0-9])", combined_probe, re.I):
+                    mentioned.append(sid)
+            if len(mentioned) == 1:
+                return mentioned[0]
+
+    # 5. Owns path overlap with a unique spec ticket
+    rem_owns = {p.strip().rstrip("/") for p in (act.get("owns") or []) if isinstance(p, str) and p.strip()}
+    if rem_owns:
+        owner_hits: list[str] = []
+        for t in spec_tickets:
+            t_owns = {p.strip().rstrip("/") for p in (t.get("owns") or []) if isinstance(p, str) and p.strip()}
+            if rem_owns & t_owns:
+                owner_hits.append(t["id"])
+        if len(owner_hits) == 1:
+            return owner_hits[0]
+
+    # 6. Stage-level remediation prefixes
+    if up.startswith(("CR-FIX", "CODE-REVIEW-FIX", "REM-CR")) and "CODE-REVIEW" in available_stage_ids:
+        return "CODE-REVIEW"
+    if up.startswith(("ART-REM", "ART-FIX", "VISUAL-REM", "VISUAL-FIX", "REM1-", "REM-", "REM_")):
+        if "REVIEW-ART" in available_stage_ids:
+            return "REVIEW-ART"
+        if "REVIEW-DESIGN" in available_stage_ids:
+            return "REVIEW-DESIGN"
+    if up.startswith(("QG-FIX", "QG-", "GATE-FIX")) and "STAGE1-GATES" in available_stage_ids:
+        return "STAGE1-GATES"
+
+    return ""
+
+
 def collect_state(
     project_dir: Path | None,
     project_id: str,
@@ -6006,6 +6192,43 @@ def collect_state(
     stage_ticket_ids: dict[str, list[str]] = {}
     extra_tickets: list[dict[str, Any]] = []
     seen_extra: set[str] = set()
+    pipeline = (
+        inspect_pipeline_config(effective_dir, list(active_meta.values()))
+        if has_local
+        else {
+            "orchestrator_toolkit": False,
+            "has_pipeline_runner": False,
+            "has_uproject": False,
+            "has_quality_gates": False,
+            "has_art_review": False,
+            "has_design_review": False,
+            "has_code_review": False,
+            "ue_step_chaining": False,
+            "mirror_script": False,
+            "mirror_configured": False,
+            "mirror_enabled": False,
+            "mirror_dir": "",
+            "mirror_exists": False,
+            "warm_intermediate": False,
+            "warm_cooked": False,
+            "warm_ddc": False,
+            "ddc_dir": "",
+            "playtest_config": "",
+            "batch_playtest": False,
+        }
+    )
+
+    available_stage_ids: set[str] = set()
+    if spec_tickets:
+        if pipeline["has_quality_gates"]:
+            available_stage_ids.add("STAGE1-GATES")
+        if pipeline["has_design_review"]:
+            available_stage_ids.add("REVIEW-DESIGN")
+        if pipeline["has_art_review"]:
+            available_stage_ids.add("REVIEW-ART")
+        if pipeline["has_code_review"]:
+            available_stage_ids.add("CODE-REVIEW")
+
     for tid in list(runs_by_ticket.keys()) + list(active_meta.keys()):
         if tid in spec_ids or tid in pre_exec_ids or tid in seen_extra:
             continue
@@ -6019,6 +6242,23 @@ def collect_state(
         runs = runs_by_ticket.get(tid, [])
         last = runs[-1] if runs else {}
         act = active_meta.get(tid) or {}
+        attached_parent = _infer_remediation_parent(
+            tid,
+            act,
+            runs,
+            spec_tickets,
+            ticket_group_map,
+            available_stage_ids,
+            orch_dir,
+            version,
+        )
+        if attached_parent and attached_parent in ticket_group_map:
+            parent_grp = ticket_group_map[attached_parent]
+            ticket_group_map[tid] = {
+                "index": parent_grp["index"],
+                "name": parent_grp["name"],
+                "parallel": parent_grp["parallel"],
+            }
         extra_tickets.append({
             "id": tid,
             "title": f"Task / Remediation ({tid})",
@@ -6031,13 +6271,18 @@ def collect_state(
             "shared_edits": list(act.get("shared_edits") or []),
             "hardware_notes": "",
             "verification_cmd": "",
+            "attached_to": attached_parent,
         })
 
     combined_tickets = spec_tickets + extra_tickets
 
     # Compute topological wave fallback for tickets not placed in an explicit Execution Plan group
-    # so dependent tasks flow cleanly left-to-right instead of stacking in a single column.
-    ungrouped_ids = [t["id"] for t in combined_tickets if t["id"] not in ticket_group_map]
+    # (skipping remediation tickets attached to a parent ticket or post-impl stage).
+    ungrouped_ids = [
+        t["id"]
+        for t in combined_tickets
+        if t["id"] not in ticket_group_map and not t.get("attached_to")
+    ]
     if ungrouped_ids:
         deps_by_id = {t["id"]: list(t.get("depends_on") or []) for t in combined_tickets}
         base_col = len(spec_groups) + 1
@@ -6253,6 +6498,7 @@ def collect_state(
             "group_index": grp["index"],
             "group_name": grp["name"],
             "parallel": grp["parallel"],
+            "attached_to": t.get("attached_to") or "",
             "status": status,
             "merged_with_warning": bool(merged_after_nonzero_exit),
             "output_truncated": bool(latest_run and latest_run.get("output_truncated")),
@@ -6337,32 +6583,6 @@ def collect_state(
                 "active": n["status"] in ("running", "ready") and node_status_map.get(dep) in done_states,
                 "done": n["status"] in done_states and node_status_map.get(dep) in done_states,
             })
-
-    pipeline = (
-        inspect_pipeline_config(effective_dir, list(active_meta.values()))
-        if has_local
-        else {
-            "orchestrator_toolkit": False,
-            "has_pipeline_runner": False,
-            "has_uproject": False,
-            "has_quality_gates": False,
-            "has_art_review": False,
-            "has_design_review": False,
-            "has_code_review": False,
-            "ue_step_chaining": False,
-            "mirror_script": False,
-            "mirror_configured": False,
-            "mirror_enabled": False,
-            "mirror_dir": "",
-            "mirror_exists": False,
-            "warm_intermediate": False,
-            "warm_cooked": False,
-            "warm_ddc": False,
-            "ddc_dir": "",
-            "playtest_config": "",
-            "batch_playtest": False,
-        }
-    )
 
     # Pre-execution pipeline stages (Product Manager -> Software Architect -> Orchestrator)
     has_pre_exec = bool(
@@ -6680,9 +6900,9 @@ def collect_state(
                 "done": orch_node["status"] in done_states and arch_node["status"] in done_states,
             },
         ]
-        # Connect Orchestrator to root execution tickets
+        # Connect Orchestrator to root execution tickets (skip remediation tasks attached to a parent)
         for n in nodes:
-            if not n.get("depends_on"):
+            if not n.get("depends_on") and not n.get("attached_to"):
                 pre_edges.append({
                     "from": "ORCHESTRATOR",
                     "to": n["id"],
@@ -6800,7 +7020,10 @@ def collect_state(
                 "git": git_info,
             }
 
-        next_group_idx = max((int(n.get("group_index") or 0) for n in nodes), default=len(spec_groups)) + 1
+        next_group_idx = max(
+            (int(n.get("group_index") or 0) for n in nodes if not n.get("attached_to")),
+            default=len(spec_groups),
+        ) + 1
         review_nodes: list[dict[str, Any]] = []
         stage1_ids: list[str] = []
 
@@ -6895,6 +7118,14 @@ def collect_state(
         )
 
         nodes.extend(review_nodes)
+        review_by_id = {rn["id"]: rn for rn in review_nodes}
+        for n in nodes:
+            parent_id = n.get("attached_to")
+            if parent_id and parent_id in review_by_id:
+                pnode = review_by_id[parent_id]
+                n["group_index"] = pnode["group_index"]
+                n["group_name"] = pnode["group_name"]
+                n["parallel"] = pnode["parallel"]
         for rn in review_nodes:
             for dep in rn["depends_on"]:
                 edges.append({

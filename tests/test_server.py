@@ -3068,6 +3068,134 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(art_prov["status"], "completed")
             self.assertEqual(art_bd["metrics"][0]["value"], "PASS")
 
+    def test_remediation_tickets_attach_to_causing_ticket_instead_of_separate_column(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "rem-attach-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.5.0"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "agents").mkdir(parents=True)
+            (repo / "quality-gates").mkdir(parents=True)
+            (repo / "agents" / "art-reviewer.md").write_text("# art reviewer\n", encoding="utf-8")
+            (repo / "quality-gates" / "run_gates.py").write_text("# gates\n", encoding="utf-8")
+            ver.mkdir(parents=True)
+            (ver / "prompts").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "docs" / "specs" / "v0.5.0-technical-spec.md").write_text(
+                "# Technical Spec v0.5.0\n\n"
+                "## Implementation Tickets\n\n"
+                "| ID | Title | Owner | Scope | Depends On | ACs | Checks |\n"
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+                "| ARCH-001 | Core | Implementer | Owns: a.cpp | None | AC-01 | T-01 |\n"
+                "| ARCH-002 | Gameplay | Implementer | Owns: b.cpp | ARCH-001 | AC-02 | T-02 |\n"
+                "| ARCH-003 | Materials | Technical Artist | Owns: c.uasset | ARCH-001 | AC-03 | T-03 |\n\n"
+                "### Execution Plan\n\n"
+                "| Group | Tickets | Parallel | Notes |\n"
+                "| :--- | :--- | :--- | :--- |\n"
+                "| Group 1 | ARCH-001 | No | Foundation |\n"
+                "| Group 2 | ARCH-002, ARCH-003 | Yes | Gameplay & Materials |\n",
+                encoding="utf-8",
+            )
+            # 1. Direct ticket ID remediation -> attaches to ARCH-001
+            (ver / "ARCH-001-FIX-20261213-210000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    ARCH-001-FIX\n"
+                "Run ID:       ARCH-001-FIX-1\n"
+                "Role Profile: agents/implementer.md (implementer)\n"
+                "Dispatch UTC: 2026-12-13T21:00:00Z\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T21:05:00Z ===\n",
+                encoding="utf-8",
+            )
+            # 2. Group + role remediation -> attaches to Group 2 Implementer (ARCH-002)
+            (ver / "QG-FIX-IMP-G2-20261213-211000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    QG-FIX-IMP-G2\n"
+                "Run ID:       QG-FIX-IMP-G2-1\n"
+                "Role Profile: agents/implementer.md (implementer)\n"
+                "Dispatch UTC: 2026-12-13T21:10:00Z\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T21:12:00Z ===\n",
+                encoding="utf-8",
+            )
+            # 3. Prompt-referenced remediation -> attaches to ARCH-003
+            (ver / "FIX-SHADER-20261213-211500.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    FIX-SHADER\n"
+                "Run ID:       FIX-SHADER-1\n"
+                "Role Profile: agents/technical-artist.md (technical-artist)\n"
+                "Dispatch UTC: 2026-12-13T21:15:00Z\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T21:18:00Z ===\n",
+                encoding="utf-8",
+            )
+            (ver / "prompts" / "FIX-SHADER-1.prompt.txt").write_text(
+                "Remediation for blocker caused by ARCH-003 shader compile error.\n",
+                encoding="utf-8",
+            )
+            # 4. Stage-level visual review remediation -> attaches to REVIEW-ART
+            (ver / "REM1-TA-20261213-212000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    REM1-TA\n"
+                "Run ID:       REM1-TA-1\n"
+                "Role Profile: agents/technical-artist.md (technical-artist)\n"
+                "Dispatch UTC: 2026-12-13T21:20:00Z\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T21:25:00Z ===\n",
+                encoding="utf-8",
+            )
+
+            projects = server.discover_projects([repo], [])
+            state = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.5.0")
+            nodes = {n["id"]: n for n in state["nodes"]}
+
+            self.assertEqual(nodes["ARCH-001-FIX"]["attached_to"], "ARCH-001")
+            self.assertEqual(nodes["ARCH-001-FIX"]["group_index"], nodes["ARCH-001"]["group_index"])
+
+            self.assertEqual(nodes["QG-FIX-IMP-G2"]["attached_to"], "ARCH-002")
+            self.assertEqual(nodes["QG-FIX-IMP-G2"]["group_index"], nodes["ARCH-002"]["group_index"])
+
+            self.assertEqual(nodes["FIX-SHADER"]["attached_to"], "ARCH-003")
+            self.assertEqual(nodes["FIX-SHADER"]["group_index"], nodes["ARCH-003"]["group_index"])
+
+            self.assertEqual(nodes["REM1-TA"]["attached_to"], "REVIEW-ART")
+            self.assertEqual(nodes["REM1-TA"]["group_index"], nodes["REVIEW-ART"]["group_index"])
+
+            # No separate Tasks / Remediation column should be created
+            self.assertFalse(any(n["group_name"] == "Tasks / Remediation" for n in state["nodes"]))
+            # No root ORCHESTRATOR -> remediation edges should exist for attached tickets
+            self.assertFalse(
+                any(
+                    e["from"] == "ORCHESTRATOR" and e["to"] in ("ARCH-001-FIX", "QG-FIX-IMP-G2", "FIX-SHADER", "REM1-TA")
+                    for e in state["edges"]
+                )
+            )
+
+    def test_parse_pm_substeps_for_tech_debt_auto_handoff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = Path(td) / "orch"
+            orch.mkdir(parents=True)
+            bd = server.parse_pm_substeps(
+                orch_dir=orch,
+                pm_runs=[],
+                pm_state={
+                    "status": "completed",
+                    "skipped_tech_debt": True,
+                    "handoff_note": "Technical-debt PR (v0.9.1-technical-spec.md only) — auto-handed off to Software Architect.",
+                },
+                pm_status="completed",
+                matching_pr={"number": 42, "branch": "v0.9.1-spec"},
+                has_prod_spec_file=False,
+            )
+            by_id = {s["id"]: s for s in bd["substeps"]}
+            self.assertEqual(by_id["pr-detect"]["status"], "completed")
+            self.assertEqual(by_id["cold-review"]["status"], "completed")
+            self.assertIn("Skipped", by_id["cold-review"]["detail"])
+            self.assertEqual(by_id["gates"]["status"], "completed")
+            self.assertIn("Skipped", by_id["gates"]["detail"])
+            self.assertEqual(by_id["handoff"]["status"], "completed")
+            self.assertIn("Auto-handed off to SA", by_id["handoff"]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2292,8 +2292,22 @@
   }
 
   function renderDAG(d) {
+    const allNodes = d.nodes || [];
+    const nodeIdSet = new Set(allNodes.map((n) => n.id));
+    const attachedByParent = new Map();
+    const topLevelNodes = [];
+
+    for (const n of allNodes) {
+      if (n.attached_to && nodeIdSet.has(n.attached_to) && n.attached_to !== n.id) {
+        if (!attachedByParent.has(n.attached_to)) attachedByParent.set(n.attached_to, []);
+        attachedByParent.get(n.attached_to).push(n);
+      } else {
+        topLevelNodes.push(n);
+      }
+    }
+
     const colMap = new Map();
-    for (const n of d.nodes || []) {
+    for (const n of topLevelNodes) {
       const idx = n.group_index ?? 99;
       if (!colMap.has(idx)) {
         colMap.set(idx, {
@@ -2320,7 +2334,21 @@
 
     els.dagColumns.innerHTML = cols
       .map((col) => {
-        const cardsHtml = col.nodes.map((n) => renderNodeCard(n)).join("");
+        const cardsHtml = col.nodes
+          .map((n) => {
+            const attached = attachedByParent.get(n.id) || [];
+            if (!attached.length) return renderNodeCard(n);
+            const childrenHtml = attached.map((c) => renderNodeCard(c, { attached: true })).join("");
+            return `
+              <div class="node-stack" data-parent-id="${esc(n.id)}">
+                ${renderNodeCard(n)}
+                <div class="attached-children">
+                  ${childrenHtml}
+                </div>
+              </div>
+            `;
+          })
+          .join("");
         return `
           <div class="dag-col">
             <div class="col-header">
@@ -2368,6 +2396,12 @@
       for (const e of d.edges) {
         if (e.to === focusId) upstream.add(e.from);
         if (e.from === focusId) downstream.add(e.to);
+      }
+    }
+    if (focusId && d && Array.isArray(d.nodes)) {
+      for (const n of d.nodes) {
+        if (n.id === focusId && n.attached_to) upstream.add(n.attached_to);
+        if (n.attached_to === focusId) downstream.add(n.id);
       }
     }
     els.dagColumns.querySelectorAll(".node-card").forEach((card) => {
@@ -2455,7 +2489,8 @@
     return `<div class="node-substeps">${rows}</div>`;
   }
 
-  function renderNodeCard(n) {
+  function renderNodeCard(n, opts) {
+    const isAttached = Boolean((opts && opts.attached) || n.attached_to);
     const selected = n.id === state.selectedId ? "selected" : "";
     const statusLabel = n.status === "merged" ? "MERGED" : n.status.toUpperCase();
     const lastRun = n.runs && n.runs.length ? n.runs[n.runs.length - 1] : null;
@@ -2528,8 +2563,13 @@
       footerHtml = `<div class="footer-row"><span>${esc(deps)}</span></div>`;
     }
 
+    const attachedBanner = isAttached
+      ? `<div class="attached-header" title="Remediation / blocker task caused by ${esc(n.attached_to)}">↳ Remediation for <strong>${esc(n.attached_to)}</strong></div>`
+      : "";
+
     return `
-      <div class="node-card status-${esc(n.status)} kind-${esc(n.kind)} ${selected}" data-id="${esc(n.id)}">
+      <div class="node-card status-${esc(n.status)} kind-${esc(n.kind)} ${isAttached ? "is-attached" : ""} ${selected}" data-id="${esc(n.id)}"${isAttached ? ` data-attached-to="${esc(n.attached_to)}"` : ""}>
+        ${attachedBanner}
         <div class="node-top">
           <span class="node-id">
             <span class="status-dot ${esc(n.status)}"></span>

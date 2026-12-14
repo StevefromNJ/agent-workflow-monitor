@@ -478,6 +478,41 @@ html, body {
   background: rgba(167, 139, 250, 0.03);
 }
 
+/* Attached Remediation / Blocker Stack */
+.node-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.attached-children {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+  margin-left: 10px;
+  padding-left: 12px;
+  border-left: 2px solid rgba(245, 158, 11, 0.48);
+}
+
+.node-card.is-attached {
+  padding: 9px 11px;
+  background: rgba(15, 23, 42, 0.88);
+  border-color: rgba(245, 158, 11, 0.32);
+}
+
+.attached-header {
+  font-size: 10.5px;
+  color: #fbbf24;
+  margin-bottom: 5px;
+  letter-spacing: 0.01em;
+}
+
+.attached-header strong {
+  color: #fde68a;
+  font-weight: 700;
+}
+
 /* Agent Node Card */
 .node-card {
   background: var(--bg-card);
