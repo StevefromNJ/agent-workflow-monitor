@@ -3196,6 +3196,143 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(by_id["handoff"]["status"], "completed")
             self.assertIn("Auto-handed off to SA", by_id["handoff"]["detail"])
 
+    def test_review_remediation_passes_api_persistence_validation_and_env(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "rem-passes-proj"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "Saved" / "Logs" / "orchestrator" / "v0.3.0").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v0.3.0-technical-spec.md").write_text(
+                "# Technical Spec v0.3.0\n\n"
+                "## Implementation Tickets\n\n"
+                "| ID | Title | Owner | Scope | Depends On | ACs | Checks |\n"
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+                "| ARCH-001 | Core feature | Implementer | Owns: a.cpp | None | AC-01 | T-01 |\n\n"
+                "### Execution Plan\n\n"
+                "| Group | Tickets | Parallel | Notes |\n"
+                "| :--- | :--- | :--- | :--- |\n"
+                "| Group 1 | ARCH-001 | Yes | Core |\n",
+                encoding="utf-8",
+            )
+            (repo / "agents").mkdir(parents=True)
+            (repo / "agents" / "designer.md").write_text("# Designer\n", encoding="utf-8")
+            (repo / "agents" / "art-reviewer.md").write_text("# Art Reviewer\n", encoding="utf-8")
+            (repo / "quality-gates").mkdir(parents=True)
+            (repo / "quality-gates" / "run_gates.py").write_text("print('ok')\n", encoding="utf-8")
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("print('ok')\n", encoding="utf-8")
+
+            auto_file = Path(td) / "auto-start.json"
+            prev_env = os.environ.get("WORKFLOW_AUTO_START_FILE")
+            with server._AUTO_START_LOCK:
+                prev_state = {
+                    "enabled": server._AUTO_START_STATE.get("enabled"),
+                    "stages": dict(server._AUTO_START_STATE.get("stages") or {}),
+                    "remediation_passes": dict(server._AUTO_START_STATE.get("remediation_passes") or {}),
+                }
+            os.environ["WORKFLOW_AUTO_START_FILE"] = str(auto_file)
+            try:
+                with server._AUTO_START_LOCK:
+                    server._AUTO_START_STATE["stages"] = {sid: False for sid in server.PRIMARY_AUTO_START_STAGES}
+                    server._AUTO_START_STATE["remediation_passes"] = {
+                        sid: server.DEFAULT_REMEDIATION_PASSES for sid in server.REVIEW_REMEDIATION_PASS_STAGES
+                    }
+
+                cfg = server.MonitorConfig([repo], [])
+                server.WorkflowHandler.config = cfg
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                try:
+                    # 1. Default snapshot
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/automation") as resp:
+                        snap = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(snap["remediation_passes"], {"REVIEW-DESIGN": 1, "REVIEW-ART": 1})
+
+                    # 2. Single-stage update via POST /api/automation
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/automation",
+                        data=json.dumps({"stage": "REVIEW-DESIGN", "remediation_passes": 3}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req) as resp:
+                        snap2 = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(snap2["remediation_passes"]["REVIEW-DESIGN"], 3)
+                    self.assertEqual(snap2["remediation_passes"]["REVIEW-ART"], 1)
+
+                    # 3. Bulk update via POST /api/automation
+                    req_bulk = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/automation",
+                        data=json.dumps({"remediation_passes": {"REVIEW-ART": 0}}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_bulk) as resp:
+                        snap3 = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(snap3["remediation_passes"], {"REVIEW-DESIGN": 3, "REVIEW-ART": 0})
+
+                    # 4. Persistence survives reload & toggling auto-start preserves remediation_passes
+                    self.assertEqual(
+                        server._load_persisted_remediation_passes(),
+                        {"REVIEW-DESIGN": 3, "REVIEW-ART": 0},
+                    )
+                    st_code, snap4 = server.set_stage_auto_start(cfg, "REVIEW-DESIGN", True)
+                    self.assertEqual(st_code, 200)
+                    self.assertTrue(snap4["stages"]["REVIEW-DESIGN"])
+                    self.assertEqual(snap4["remediation_passes"], {"REVIEW-DESIGN": 3, "REVIEW-ART": 0})
+                    self.assertEqual(
+                        server._load_persisted_remediation_passes(),
+                        {"REVIEW-DESIGN": 3, "REVIEW-ART": 0},
+                    )
+
+                    # 5. Child env propagation
+                    env_design = server._remediation_pass_child_env("REVIEW-DESIGN")
+                    self.assertEqual(env_design["WORKFLOW_REVIEW_DESIGN_REMEDIATION_PASSES"], "3")
+                    self.assertEqual(env_design["WORKFLOW_REVIEW_ART_REMEDIATION_PASSES"], "0")
+                    self.assertEqual(env_design["WORKFLOW_STAGE_REMEDIATION_PASSES"], "3")
+
+                    # 6. Validation errors (unsupported stage, out-of-range, bool)
+                    for bad_payload in (
+                        {"stage": "CODE-REVIEW", "remediation_passes": 2},
+                        {"stage": "REVIEW-DESIGN", "remediation_passes": -1},
+                        {"stage": "REVIEW-ART", "remediation_passes": 6},
+                        {"stage": "REVIEW-DESIGN", "remediation_passes": True},
+                    ):
+                        bad_req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/api/automation",
+                            data=json.dumps(bad_payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json", "X-CSRF-Token": server.CSRF_TOKEN},
+                            method="POST",
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as ctx:
+                            urllib.request.urlopen(bad_req)
+                        self.assertEqual(ctx.exception.code, 400)
+
+                    # 7. Exposed on collect_state nodes + metrics
+                    projects = server.discover_projects([repo], [])
+                    st = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.3.0")
+                    by_id = {n["id"]: n for n in st["nodes"]}
+                    self.assertEqual(by_id["REVIEW-DESIGN"]["remediation_passes"], 3)
+                    self.assertEqual(by_id["REVIEW-ART"]["remediation_passes"], 0)
+                    self.assertEqual(st["automation"]["remediation_passes"], {"REVIEW-DESIGN": 3, "REVIEW-ART": 0})
+                    design_metrics = {m["label"]: m["value"] for m in by_id["REVIEW-DESIGN"]["stage_details"]["metrics"]}
+                    art_metrics = {m["label"]: m["value"] for m in by_id["REVIEW-ART"]["stage_details"]["metrics"]}
+                    self.assertEqual(design_metrics["Remediation Passes"], "3")
+                    self.assertEqual(art_metrics["Remediation Passes"], "0")
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+            finally:
+                if prev_env is None:
+                    os.environ.pop("WORKFLOW_AUTO_START_FILE", None)
+                else:
+                    os.environ["WORKFLOW_AUTO_START_FILE"] = prev_env
+                with server._AUTO_START_LOCK:
+                    server._AUTO_START_STATE["enabled"] = prev_state["enabled"]
+                    server._AUTO_START_STATE["stages"] = prev_state["stages"]
+                    server._AUTO_START_STATE["remediation_passes"] = prev_state["remediation_passes"]
+
 
 if __name__ == "__main__":
     unittest.main()

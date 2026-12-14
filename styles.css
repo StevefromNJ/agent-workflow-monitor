@@ -3600,6 +3600,94 @@ html, body {
   display: none;
 }
 
+/* Per-Stage Remediation Passes Segmented Toggle (REVIEW-DESIGN, REVIEW-ART) */
+.stage-remediation-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border);
+}
+
+.stage-remediation-row.has-passes {
+  background: rgba(56, 189, 248, 0.08);
+  border-color: rgba(56, 189, 248, 0.34);
+}
+
+.stage-remediation-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.stage-remediation-row.has-passes .stage-remediation-label {
+  color: #7dd3fc;
+}
+
+.stage-remediation-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+}
+
+.stage-remediation-btn {
+  min-width: 20px;
+  height: 19px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.stage-remediation-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: rgba(148, 163, 184, 0.18);
+}
+
+.stage-remediation-btn.active {
+  background: rgba(56, 189, 248, 0.26);
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #e0f2fe;
+}
+
+.stage-remediation-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.stage-remediation-row.compact {
+  margin-top: 0;
+  padding: 2px 6px;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.stage-remediation-row.compact .stage-remediation-label {
+  font-size: 10px;
+}
+
+.stage-remediation-row.compact .stage-remediation-btn {
+  min-width: 17px;
+  height: 16px;
+  padding: 0 3px;
+  font-size: 9.5px;
+}
+
 /* Shared AI Images Gallery Drawer */
 .images-drawer {
   position: fixed;

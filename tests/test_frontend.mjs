@@ -407,6 +407,10 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
     "CODE-REVIEW": false,
     "RELEASE-LOCK": false,
   };
+  const automationRemediationPasses = {
+    "REVIEW-DESIGN": 1,
+    "REVIEW-ART": 1,
+  };
   let pmMessages = [
     {
       role: "assistant",
@@ -448,7 +452,12 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
       ue_playtest_config: "Development",
       use_win_mirror: false,
     },
-    automation: { enabled: automationEnabled, running: false, stages: { ...automationStages } },
+    automation: {
+      enabled: automationEnabled,
+      running: false,
+      stages: { ...automationStages },
+      remediation_passes: { ...automationRemediationPasses },
+    },
     watchdog: { state: "RUNNING", heartbeat_seq: 12, tick_ms: 420, disk_free_gb: { repo: 800.5 } },
     watchdog_health: { healthy: true, version: "5.1.0", state: "RUNNING", pid_alive: true, stale: false },
     summary: { running: 1, completed: 1, ready: 2, blocked: 0, failed: 0, total: 4 },
@@ -736,16 +745,30 @@ function createMockRuntime(customStateOverrides = {}, fetchInterceptor = null) {
     }
     if (url === "/api/automation" && method === "POST") {
       if (body.stage) {
-        automationStages[body.stage] = Boolean(body.enabled);
-        if (body.stage === "PRODUCT-MANAGER") automationEnabled = Boolean(body.enabled);
+        if (Object.prototype.hasOwnProperty.call(body, "remediation_passes")) {
+          automationRemediationPasses[body.stage] = Number(body.remediation_passes);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, "enabled") || !Object.prototype.hasOwnProperty.call(body, "remediation_passes")) {
+          automationStages[body.stage] = Boolean(body.enabled);
+          if (body.stage === "PRODUCT-MANAGER") automationEnabled = Boolean(body.enabled);
+        }
       } else {
-        automationEnabled = Boolean(body.enabled);
-        automationStages["PRODUCT-MANAGER"] = automationEnabled;
+        if (body.remediation_passes && typeof body.remediation_passes === "object") {
+          Object.assign(automationRemediationPasses, body.remediation_passes);
+        }
+        if (Object.prototype.hasOwnProperty.call(body, "enabled")) {
+          automationEnabled = Boolean(body.enabled);
+          automationStages["PRODUCT-MANAGER"] = automationEnabled;
+        }
       }
       return {
         ok: true,
         status: 200,
-        json: async () => ({ enabled: automationEnabled, stages: { ...automationStages } }),
+        json: async () => ({
+          enabled: automationEnabled,
+          stages: { ...automationStages },
+          remediation_passes: { ...automationRemediationPasses },
+        }),
       };
     }
     if (url.startsWith("/api/log")) {
@@ -2218,6 +2241,114 @@ test("Auto-start busy guard blocks duplicate POSTs while in flight and project s
     assert.ok(startAfterSwitch);
     assert.notEqual(startAfterSwitch.body.model, "gpt-6.3-astra", "Project switch must clear previous project's uiModelEdits");
   }
+});
+
+test("REVIEW-DESIGN and REVIEW-ART render remediation passes toggle in DAG, Inspector, and 3D Glass HUD and recover on error", async () => {
+  const mkStage = (id, col, grp, roleKey, owner) => ({
+    id,
+    kind: "milestone",
+    title: id,
+    owner,
+    role_key: roleKey,
+    group_index: col,
+    group_name: grp,
+    parallel: col === 5,
+    status: "pending",
+    depends_on: [],
+    runs: [],
+    git: { exists: false, dirty_count: 0, commits: [] },
+  });
+
+  const extraNodes = [
+    mkStage("STAGE1-GATES", 5, "Stage 1: Gates & Visual Review", "orchestrator", "Orchestrator"),
+    mkStage("REVIEW-DESIGN", 5, "Stage 1: Gates & Visual Review", "designer", "Designer"),
+    mkStage("REVIEW-ART", 5, "Stage 1: Gates & Visual Review", "art-reviewer", "Art Reviewer"),
+    mkStage("CODE-REVIEW", 6, "Stage 2: Code Review", "code-reviewer", "Code Reviewer"),
+    mkStage("RELEASE-LOCK", 7, "Release Gate", "orchestrator", "Orchestrator"),
+  ];
+
+  let failRemPost = false;
+  const { doc, apiCalls, flush } = createMockRuntime({ nodes: extraNodes, edges: [] }, ({ url, method, body }) => {
+    if (url === "/api/automation" && method === "POST" && Object.prototype.hasOwnProperty.call(body || {}, "remediation_passes") && failRemPost) {
+      return { ok: false, status: 500, json: async () => ({ error: "Simulated remediation save error" }) };
+    }
+    return undefined;
+  });
+  await flush();
+
+  // 1. 3D Glass HUD renders compact remediation passes toggle ONLY on REVIEW-DESIGN and REVIEW-ART
+  const hudBody = doc.getElementById("glass-hud-body");
+  assert.ok(hudBody.querySelector('.stage-remediation-row.compact[data-remediation-stage="REVIEW-DESIGN"]'));
+  assert.ok(hudBody.querySelector('.stage-remediation-row.compact[data-remediation-stage="REVIEW-ART"]'));
+  assert.equal(hudBody.querySelector('.stage-remediation-row[data-remediation-stage="STAGE1-GATES"]'), null);
+  assert.equal(hudBody.querySelector('.stage-remediation-row[data-remediation-stage="CODE-REVIEW"]'), null);
+
+  // 2. Classic DAG renders full remediation passes toggle ONLY on REVIEW-DESIGN and REVIEW-ART
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  await flush();
+  const dag = doc.getElementById("dag-columns");
+  assert.ok(dag.querySelector('.stage-remediation-row[data-remediation-stage="REVIEW-DESIGN"]'));
+  assert.ok(dag.querySelector('.stage-remediation-row[data-remediation-stage="REVIEW-ART"]'));
+  for (const nonVisual of ["STAGE1-GATES", "CODE-REVIEW", "RELEASE-LOCK"]) {
+    assert.equal(
+      dag.querySelector(`.stage-remediation-row[data-remediation-stage="${nonVisual}"]`),
+      null,
+      `${nonVisual} must not render remediation passes toggle`
+    );
+  }
+
+  // 3. Change REVIEW-DESIGN to 3 passes in DAG
+  const designBtn3 = dag.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-DESIGN"][data-passes="3"]');
+  assert.ok(designBtn3, "Expected pass=3 button for REVIEW-DESIGN");
+  designBtn3.click();
+  await flush();
+
+  const designCall = apiCalls.find(
+    (c) => c.url === "/api/automation" && c.method === "POST" && c.body?.stage === "REVIEW-DESIGN" && c.body?.remediation_passes === 3
+  );
+  assert.ok(designCall, "Expected POST /api/automation with remediation_passes=3 for REVIEW-DESIGN");
+  assert.ok(
+    dag.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-DESIGN"][data-passes="3"]').classList.contains("active"),
+    "REVIEW-DESIGN pass=3 button should be active"
+  );
+
+  // 4. Change REVIEW-ART to 0 passes in DAG
+  const artBtn0 = dag.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-ART"][data-passes="0"]');
+  assert.ok(artBtn0, "Expected pass=0 button for REVIEW-ART");
+  artBtn0.click();
+  await flush();
+
+  const artRow = dag.querySelector('.stage-remediation-row[data-remediation-stage="REVIEW-ART"]');
+  assert.equal(artRow.dataset.passes, "0");
+  assert.equal(artRow.classList.contains("has-passes"), false, "0 passes should clear .has-passes highlight");
+
+  // 5. Open Inspector for REVIEW-DESIGN and change to 2 passes
+  dag.querySelector('.node-card[data-id="REVIEW-DESIGN"]').click();
+  await flush();
+  const insp = doc.getElementById("insp-body");
+  assert.ok(
+    insp.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-DESIGN"][data-passes="3"]').classList.contains("active"),
+    "Inspector must reflect REVIEW-DESIGN=3"
+  );
+  insp.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-DESIGN"][data-passes="2"]').click();
+  await flush();
+  assert.ok(
+    dag.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-DESIGN"][data-passes="2"]').classList.contains("active"),
+    "DAG must sync when updated from Inspector"
+  );
+
+  // 6. Error rollback preserves previous active pass count
+  failRemPost = true;
+  dag.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-DESIGN"][data-passes="5"]').click();
+  await flush();
+  assert.ok(
+    dag.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-DESIGN"][data-passes="2"]').classList.contains("active"),
+    "Failed POST must roll back active pass button to 2"
+  );
+  assert.equal(
+    dag.querySelector('.stage-remediation-btn[data-stage-id="REVIEW-DESIGN"][data-passes="5"]').classList.contains("active"),
+    false
+  );
 });
 
 

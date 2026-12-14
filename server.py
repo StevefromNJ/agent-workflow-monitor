@@ -106,6 +106,13 @@ POST_EXEC_AUTO_START_STAGES: tuple[str, ...] = (
     "CODE-REVIEW",
     "RELEASE-LOCK",
 )
+REVIEW_REMEDIATION_PASS_STAGES: tuple[str, ...] = (
+    "REVIEW-DESIGN",
+    "REVIEW-ART",
+)
+DEFAULT_REMEDIATION_PASSES: int = 1
+MIN_REMEDIATION_PASSES: int = 0
+MAX_REMEDIATION_PASSES: int = 5
 _AUTO_START_STAGE_ALIASES: dict[str, str] = {
     "pm": "PRODUCT-MANAGER",
     "product-manager": "PRODUCT-MANAGER",
@@ -165,11 +172,62 @@ def _load_persisted_auto_start_stages() -> dict[str, bool]:
     return stages
 
 
-def _save_persisted_auto_start_stages(stages: dict[str, bool]) -> None:
+def _coerce_remediation_passes(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip().lstrip("+-").isdigit():
+        try:
+            val = int(raw.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if MIN_REMEDIATION_PASSES <= val <= MAX_REMEDIATION_PASSES:
+        return val
+    return None
+
+
+def _load_persisted_remediation_passes() -> dict[str, int]:
+    passes = {sid: DEFAULT_REMEDIATION_PASSES for sid in REVIEW_REMEDIATION_PASS_STAGES}
     path = auto_start_config_path()
+    data: Any = None
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = None
+    raw = data.get("remediation_passes") if isinstance(data, dict) else None
+    if isinstance(raw, dict):
+        for sid in REVIEW_REMEDIATION_PASS_STAGES:
+            if sid in raw:
+                coerced = _coerce_remediation_passes(raw[sid])
+                if coerced is not None:
+                    passes[sid] = coerced
+    return passes
+
+
+def _save_persisted_auto_start_stages(
+    stages: dict[str, bool],
+    remediation_passes: dict[str, int] | None = None,
+) -> None:
+    path = auto_start_config_path()
+    if remediation_passes is None:
+        if "_AUTO_START_STATE" in globals() and isinstance(_AUTO_START_STATE.get("remediation_passes"), dict):
+            rem_source = _AUTO_START_STATE["remediation_passes"]
+        else:
+            rem_source = _load_persisted_remediation_passes()
+    else:
+        rem_source = remediation_passes
+    rem_payload: dict[str, int] = {}
+    for sid in REVIEW_REMEDIATION_PASS_STAGES:
+        coerced = _coerce_remediation_passes(rem_source.get(sid))
+        rem_payload[sid] = coerced if coerced is not None else DEFAULT_REMEDIATION_PASSES
     payload = {
         "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "stages": {sid: bool(stages.get(sid, False)) for sid in PRIMARY_AUTO_START_STAGES},
+        "remediation_passes": rem_payload,
     }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,6 +247,7 @@ _AUTO_START_STATE: dict[str, Any] = {
     "reset_suppressed": {},
     "last_event": None,
     "stages": _load_persisted_auto_start_stages(),
+    "remediation_passes": _load_persisted_remediation_passes(),
 }
 AUTO_START_POLL_SEC = 30.0
 HANDOFF_POLL_SEC = 5.0
@@ -2264,7 +2323,7 @@ def start_pipeline_run(
                 stdin=subprocess.DEVNULL,
                 stdout=fh,
                 stderr=subprocess.STDOUT,
-                env=_clean_pi_child_env(),
+                env=_remediation_pass_child_env(),
                 start_new_session=True,
                 close_fds=True,
             )
@@ -3263,7 +3322,7 @@ def run_stage_action(
                 stdin=subprocess.DEVNULL,
                 stdout=fh,
                 stderr=subprocess.STDOUT,
-                env=_clean_pi_child_env(),
+                env=_remediation_pass_child_env(stage_id),
                 start_new_session=True,
                 close_fds=True,
             )
@@ -3937,16 +3996,41 @@ def reset_pm_chat(project_id: str, project_dir: Path, orch_dir: Path) -> tuple[i
     return HTTPStatus.OK, get_pm_chat_state(project_id, project_dir, orch_dir)
 
 
+def get_stage_remediation_passes(stage_id: str) -> int:
+    norm = normalize_auto_start_stage(stage_id) or str(stage_id or "").strip().upper()
+    with _AUTO_START_LOCK:
+        rem = _AUTO_START_STATE.get("remediation_passes") or {}
+        coerced = _coerce_remediation_passes(rem.get(norm))
+    return coerced if coerced is not None else DEFAULT_REMEDIATION_PASSES
+
+
+def _remediation_pass_child_env(stage_id: str | None = None) -> dict[str, str]:
+    env = _clean_pi_child_env()
+    design_passes = get_stage_remediation_passes("REVIEW-DESIGN")
+    art_passes = get_stage_remediation_passes("REVIEW-ART")
+    env["WORKFLOW_REVIEW_DESIGN_REMEDIATION_PASSES"] = str(design_passes)
+    env["WORKFLOW_REVIEW_ART_REMEDIATION_PASSES"] = str(art_passes)
+    if stage_id in REVIEW_REMEDIATION_PASS_STAGES:
+        env["WORKFLOW_STAGE_REMEDIATION_PASSES"] = str(get_stage_remediation_passes(stage_id))
+    return env
+
+
 def get_automation_snapshot() -> dict[str, Any]:
     with _AUTO_START_LOCK:
         stages = dict(_AUTO_START_STATE.get("stages") or {sid: False for sid in PRIMARY_AUTO_START_STAGES})
         stages["PRODUCT-MANAGER"] = bool(_AUTO_START_STATE["enabled"])
+        rem_raw = _AUTO_START_STATE.get("remediation_passes") or {}
+        rem_passes: dict[str, int] = {}
+        for sid in REVIEW_REMEDIATION_PASS_STAGES:
+            coerced = _coerce_remediation_passes(rem_raw.get(sid))
+            rem_passes[sid] = coerced if coerced is not None else DEFAULT_REMEDIATION_PASSES
         return {
             "enabled": bool(_AUTO_START_STATE["enabled"]),
             "armed_utc": _AUTO_START_STATE["armed_utc"],
             "seen_count": len(_AUTO_START_STATE["seen_keys"]),
             "last_event": _AUTO_START_STATE["last_event"],
             "stages": {sid: bool(stages.get(sid, False)) for sid in PRIMARY_AUTO_START_STAGES},
+            "remediation_passes": rem_passes,
         }
 
 
@@ -4027,6 +4111,35 @@ def set_stage_auto_start(config: MonitorConfig, stage_id: str, enabled: bool) ->
     if enabled:
         check_and_auto_start_handoffs(config)
 
+    return HTTPStatus.OK, get_automation_snapshot()
+
+
+def set_stage_remediation_passes(stage_id: str, passes: Any) -> tuple[int, dict[str, Any]]:
+    """Configure the allowed number of remediation passes for REVIEW-DESIGN or REVIEW-ART."""
+    norm = normalize_auto_start_stage(stage_id)
+    if norm not in REVIEW_REMEDIATION_PASS_STAGES:
+        supported = ", ".join(REVIEW_REMEDIATION_PASS_STAGES)
+        return HTTPStatus.BAD_REQUEST, {
+            "error": f"Unsupported remediation pass stage '{stage_id}'. Expected one of: {supported}."
+        }
+    parsed = _coerce_remediation_passes(passes)
+    if parsed is None:
+        return HTTPStatus.BAD_REQUEST, {
+            "error": f"Invalid remediation_passes '{passes}'. Expected integer between {MIN_REMEDIATION_PASSES} and {MAX_REMEDIATION_PASSES}."
+        }
+
+    with _AUTO_START_LOCK:
+        _AUTO_START_STATE.setdefault("stages", {sid: False for sid in PRIMARY_AUTO_START_STAGES})
+        rem = _AUTO_START_STATE.setdefault(
+            "remediation_passes",
+            {sid: DEFAULT_REMEDIATION_PASSES for sid in REVIEW_REMEDIATION_PASS_STAGES},
+        )
+        rem[norm] = parsed
+        stages_copy = dict(_AUTO_START_STATE["stages"])
+        rem_copy = dict(rem)
+    _save_persisted_auto_start_stages(stages_copy, remediation_passes=rem_copy)
+    with _CACHE_LOCK:
+        _CACHE.clear()
     return HTTPStatus.OK, get_automation_snapshot()
 
 
@@ -5444,6 +5557,7 @@ def parse_review_stage_substeps(
             "metrics": [
                 {"label": "PT-N PASS / FAIL", "value": "PASS (post-remediation)" if (post_rem_pass and fail_cnt > 0) else (f"{pass_cnt} / {fail_cnt}" if (pass_cnt or fail_cnt) else (latest_verdict or "—"))},
                 {"label": "Locked Baselines", "value": str(bl_count)},
+                {"label": "Remediation Passes", "value": str(get_stage_remediation_passes("REVIEW-DESIGN"))},
             ],
             "notes": notes,
         }
@@ -5479,6 +5593,7 @@ def parse_review_stage_substeps(
             "metrics": [
                 {"label": "Verdict", "value": verdict or ("FAIL" if art_failed else st.upper())},
                 {"label": "Review Reports", "value": str(len(art_docs))},
+                {"label": "Remediation Passes", "value": str(get_stage_remediation_passes("REVIEW-ART"))},
             ],
             "notes": notes,
         }
@@ -7171,6 +7286,9 @@ def collect_state(
                 "git": git_info,
             }
 
+            if stage_id in REVIEW_REMEDIATION_PASS_STAGES:
+                node_obj["remediation_passes"] = get_stage_remediation_passes(stage_id)
+
             # Evaluate gate/review verdicts BEFORE marking downstream stages ready (prevents FAIL/BLOCKED auto-handoffs)
             md = parse_review_stage_substeps(effective_dir, orch_dir, version, node_obj, known_tags=git_tags)
             if st == "completed" and not stage_running:
@@ -7868,15 +7986,33 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/automation":
             if body.get("stage"):
-                status_code, resp = set_stage_auto_start(self.config, str(body["stage"]), bool(body.get("enabled")))
-                self.send_json(resp, status=status_code)
-                return
-            if isinstance(body.get("stages"), dict):
-                for raw_st, val in body["stages"].items():
-                    status_code, resp = set_stage_auto_start(self.config, str(raw_st), bool(val))
+                stage_raw = str(body["stage"])
+                handled = False
+                if "remediation_passes" in body:
+                    status_code, resp = set_stage_remediation_passes(stage_raw, body.get("remediation_passes"))
                     if status_code != HTTPStatus.OK:
                         self.send_json(resp, status=status_code)
                         return
+                    handled = True
+                if "enabled" in body or not handled:
+                    status_code, resp = set_stage_auto_start(self.config, stage_raw, bool(body.get("enabled")))
+                    self.send_json(resp, status=status_code)
+                    return
+                self.send_json(get_automation_snapshot())
+                return
+            if isinstance(body.get("stages"), dict) or isinstance(body.get("remediation_passes"), dict):
+                if isinstance(body.get("stages"), dict):
+                    for raw_st, val in body["stages"].items():
+                        status_code, resp = set_stage_auto_start(self.config, str(raw_st), bool(val))
+                        if status_code != HTTPStatus.OK:
+                            self.send_json(resp, status=status_code)
+                            return
+                if isinstance(body.get("remediation_passes"), dict):
+                    for raw_st, val in body["remediation_passes"].items():
+                        status_code, resp = set_stage_remediation_passes(str(raw_st), val)
+                        if status_code != HTTPStatus.OK:
+                            self.send_json(resp, status=status_code)
+                            return
                 self.send_json(get_automation_snapshot())
                 return
             enabled = bool(body.get("enabled"))

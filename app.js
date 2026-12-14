@@ -67,6 +67,7 @@
     pipelineBusy: false,
     stageBusy: new Set(),
     autoStartBusy: new Set(),
+    remediationPassesBusy: new Set(),
     overrideSaveSeq: 0,
     stateFetchSeq: 0,
     stateFetchInFlight: false,
@@ -1428,6 +1429,151 @@
     }
   }
 
+  const REMEDIATION_PASS_STAGES = {
+    "REVIEW-DESIGN": {
+      displayName: "Designer Visual Review",
+      hint: "Configure how many remediation passes Designer Visual Review may run (0 = review only)",
+    },
+    "REVIEW-ART": {
+      displayName: "Cold Art Reviewer",
+      hint: "Configure how many remediation passes Cold Art Reviewer may run (0 = review only)",
+    },
+  };
+  const REMEDIATION_PASS_OPTIONS = [0, 1, 2, 3, 4, 5];
+
+  function getStageRemediationPasses(stageId) {
+    const auto = state.data && state.data.automation;
+    if (auto && auto.remediation_passes && Object.prototype.hasOwnProperty.call(auto.remediation_passes, stageId)) {
+      const val = Number(auto.remediation_passes[stageId]);
+      if (Number.isInteger(val) && val >= 0 && val <= 5) return val;
+    }
+    const nodes = (state.data && state.data.nodes) || [];
+    const node = nodes.find((item) => item && item.id === stageId);
+    if (node && Number.isInteger(Number(node.remediation_passes))) {
+      const val = Number(node.remediation_passes);
+      if (val >= 0 && val <= 5) return val;
+    }
+    return 1;
+  }
+
+  function renderStageRemediationPassesHtml(n, extraClass = "stage-remediation-row") {
+    if (!n || !REMEDIATION_PASS_STAGES[n.id]) return "";
+    const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
+    if (!hasRunner) return "";
+    const info = REMEDIATION_PASS_STAGES[n.id];
+    const current = getStageRemediationPasses(n.id);
+    const busy = state.remediationPassesBusy.has(n.id);
+    const isCompact = extraClass.includes("compact");
+    const labelText = isCompact ? "Rem" : "Remediation";
+    const btnsHtml = REMEDIATION_PASS_OPTIONS.map((opt) => {
+      const selected = current === opt;
+      const optTitle = opt === 0 ? "0 remediation passes (review only)" : `${opt} remediation pass${opt === 1 ? "" : "es"}`;
+      return `<button type="button" class="stage-remediation-btn ${selected ? "active" : ""}" data-stage-id="${esc(n.id)}" data-passes="${opt}" aria-pressed="${selected ? "true" : "false"}" title="${esc(optTitle)}" ${busy ? "disabled" : ""}>${opt}</button>`;
+    }).join("");
+    return `
+      <div class="${extraClass} ${current > 0 ? "has-passes" : ""}" data-remediation-stage="${esc(n.id)}" data-passes="${current}" title="${esc(info.hint)}">
+        <span class="stage-remediation-label">${labelText}</span>
+        <div class="stage-remediation-toggle" role="group" aria-label="${esc(info.displayName)} remediation passes">
+          ${btnsHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  async function setStageRemediationPasses(stageId, passes) {
+    if (state.remediationPassesBusy.has(stageId)) return;
+    const nextPasses = Number(passes);
+    if (!Number.isInteger(nextPasses) || nextPasses < 0 || nextPasses > 5) return;
+    if (getStageRemediationPasses(stageId) === nextPasses) return;
+
+    state.remediationPassesBusy.add(stageId);
+    const prevAutomation = state.data && state.data.automation ? JSON.parse(JSON.stringify(state.data.automation)) : null;
+    const prevNode = state.data && (state.data.nodes || []).find((item) => item && item.id === stageId);
+    const prevNodePasses = prevNode ? prevNode.remediation_passes : undefined;
+    if (state.data) {
+      state.data.automation = state.data.automation || {};
+      state.data.automation.remediation_passes = {
+        ...(state.data.automation.remediation_passes || {}),
+        [stageId]: nextPasses,
+      };
+      if (prevNode) prevNode.remediation_passes = nextPasses;
+    }
+    if (state.data) {
+      renderDelegationView(state.data);
+      renderDAG(state.data);
+      renderInspector(state.data);
+    }
+
+    try {
+      const res = await fetch("/api/automation", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": CSRF_TOKEN,
+        },
+        body: JSON.stringify({ stage: stageId, remediation_passes: nextPasses }),
+      });
+      let snap = {};
+      try {
+        snap = await res.json();
+      } catch {
+        snap = {};
+      }
+      if (!res.ok) {
+        if (state.data && prevAutomation) state.data.automation = prevAutomation;
+        const rbNode = state.data && (state.data.nodes || []).find((item) => item && item.id === stageId);
+        if (rbNode && prevNodePasses !== undefined) rbNode.remediation_passes = prevNodePasses;
+        state.prFeedback = snap.error || `Failed to update ${stageId} remediation passes`;
+        state.prFeedbackType = "err";
+      } else {
+        if (state.data) {
+          state.data.automation = snap;
+          const node = (state.data.nodes || []).find((item) => item && item.id === stageId);
+          if (node && snap.remediation_passes && Object.prototype.hasOwnProperty.call(snap.remediation_passes, stageId)) {
+            node.remediation_passes = snap.remediation_passes[stageId];
+          }
+        }
+        const info = REMEDIATION_PASS_STAGES[stageId];
+        const label = (info && info.displayName) || stageId;
+        state.prFeedback = `${label} remediation passes set to ${nextPasses}.`;
+        state.prFeedbackType = "ok";
+      }
+    } catch (err) {
+      if (state.data && prevAutomation) state.data.automation = prevAutomation;
+      const rbNode = state.data && (state.data.nodes || []).find((item) => item && item.id === stageId);
+      if (rbNode && prevNodePasses !== undefined) rbNode.remediation_passes = prevNodePasses;
+      state.prFeedback = `Remediation passes update failed: ${err}`;
+      state.prFeedbackType = "err";
+    } finally {
+      state.remediationPassesBusy.delete(stageId);
+      renderPrLaunchBar(true);
+      if (state.data) {
+        renderDelegationView(state.data);
+        renderDAG(state.data);
+        renderInspector(state.data);
+      }
+    }
+    if (state.prFeedbackType === "ok") {
+      await fetchState();
+    }
+  }
+
+  function bindStageRemediationControls(containerEl) {
+    if (!containerEl) return;
+    containerEl.querySelectorAll(".stage-remediation-row, .stage-remediation-toggle").forEach((el) => {
+      el.addEventListener("click", (ev) => ev.stopPropagation());
+    });
+    containerEl.querySelectorAll(".stage-remediation-btn").forEach((btnEl) => {
+      btnEl.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const sid = btnEl.dataset.stageId;
+        const passes = Number(btnEl.dataset.passes);
+        if (!sid || !Number.isInteger(passes)) return;
+        setStageRemediationPasses(sid, passes);
+      });
+    });
+  }
+
   function bindStageAutoStartToggles(containerEl) {
     if (!containerEl) return;
     containerEl.querySelectorAll(".stage-auto-start-row, .stage-auto-start-toggle").forEach((el) => {
@@ -2000,6 +2146,7 @@
         </span>
         <span class="gh-gate ${esc(gate.cls)}">${esc(gate.label)}</span>
         ${renderStageAutoStartHtml(n, "stage-auto-start-row compact")}
+        ${renderStageRemediationPassesHtml(n, "stage-remediation-row compact")}
         <span class="gh-status ${esc(st.cls)}">
           <span>${esc(st.label)}</span>
           ${st.progress ? '<span class="gh-prog-track"><span class="gh-prog-bar"></span></span>' : ""}
@@ -2197,6 +2344,7 @@
                 <div class="gh-model-card-controls">
                   ${renderNodeModelPicker(n)}
                   ${renderStageAutoStartHtml(n, "stage-auto-start-row")}
+                  ${renderStageRemediationPassesHtml(n, "stage-remediation-row")}
                   ${renderStageActionsHtml(n, "node-stage-actions")}
                 </div>
                 ${renderColdReviewControls(n)}
@@ -2209,6 +2357,7 @@
       }
 
       bindStageAutoStartToggles(els.glassHudBody);
+      bindStageRemediationControls(els.glassHudBody);
       els.glassHudBody.querySelectorAll(".glass-hud-row, .glass-hud-gate-card, .glass-hud-model-card").forEach((el) => {
         el.addEventListener("click", (e) => {
           if (e.target.closest("button, select, input, a")) return;
@@ -2535,6 +2684,7 @@
     bindModelSelectContainer(els.dagColumns, d.project && d.project.version ? d.project.version : "");
     bindStageActionButtons(els.dagColumns);
     bindStageAutoStartToggles(els.dagColumns);
+    bindStageRemediationControls(els.dagColumns);
 
     syncDagCardFocus(d);
     requestAnimationFrame(() => drawEdges(d));
@@ -2758,6 +2908,7 @@
         ${renderNodeSubsteps(n)}
         ${renderNodeModelPicker(n)}
         ${renderStageAutoStartHtml(n, "stage-auto-start-row")}
+        ${renderStageRemediationPassesHtml(n, "stage-remediation-row")}
         ${renderStageActionsHtml(n, "node-stage-actions")}
         ${renderColdReviewControls(n)}
         <div class="node-footer">${footerHtml}</div>
@@ -3418,6 +3569,7 @@
           <h3>Stage Model &amp; Controls</h3>
           ${buildRolePickerHtml(activePr, { key: n.role_key, label: n.owner })}
           ${renderStageAutoStartHtml(n, "stage-auto-start-row")}
+          ${renderStageRemediationPassesHtml(n, "stage-remediation-row")}
           ${renderStageActionsHtml(n, "insp-stage-actions")}
         </div>
       `;
@@ -3571,6 +3723,7 @@
     bindModelSelectContainer(els.inspBody, d.project && d.project.version ? d.project.version : "");
     bindStageActionButtons(els.inspBody);
     bindStageAutoStartToggles(els.inspBody);
+    bindStageRemediationControls(els.inspBody);
 
     els.inspBody.querySelectorAll(".run-item").forEach((el) => {
       el.addEventListener("click", () => {
