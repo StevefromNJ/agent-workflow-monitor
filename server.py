@@ -910,6 +910,35 @@ def collect_audit_pipeline_state(
     }
 
 
+EPHEMERAL_PI_ENV_KEYS = (
+    "PI_SESSION_FILE",
+    "PI_SESSION_ID",
+    "PI_PROVIDER",
+    "PI_MODEL",
+    "PI_REASONING_LEVEL",
+    "PI_CODING_AGENT",
+    "AI_AGENT",
+)
+
+
+def _clean_pi_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip ephemeral pi-profile launch state so dispatched workers resolve the real ~/.pi/agent dir."""
+    env = dict(os.environ if base_env is None else base_env)
+    agent_dir = env.get("PI_CODING_AGENT_DIR", "")
+    if ".pi-profile-switch/instances/" in agent_dir.replace("\\", "/"):
+        env.pop("PI_CODING_AGENT_DIR", None)
+    for key in EPHEMERAL_PI_ENV_KEYS:
+        env.pop(key, None)
+    path_val = env.get("PATH")
+    if path_val and ".pi-profile-switch/instances/" in path_val.replace("\\", "/"):
+        cleaned_parts = [
+            part for part in path_val.split(os.pathsep)
+            if ".pi-profile-switch/instances/" not in part.replace("\\", "/")
+        ]
+        env["PATH"] = os.pathsep.join(cleaned_parts)
+    return env
+
+
 def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tuple[HTTPStatus, dict[str, Any]]:
     """Launch a standalone Optimization / Audit pipeline run detached from feature milestones (PROC-006)."""
     if kind not in ("perf-profile", "perf-audit", "art-audit"):
@@ -957,6 +986,7 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
             stdin=subprocess.DEVNULL,
             stdout=lf,
             stderr=subprocess.STDOUT,
+            env=_clean_pi_child_env(),
             start_new_session=True,
         )
     return HTTPStatus.OK, {"ok": True, "kind": kind, "pid": proc.pid, "log": log_path.name}
@@ -2203,6 +2233,7 @@ def start_pipeline_run(
                 stdin=subprocess.DEVNULL,
                 stdout=fh,
                 stderr=subprocess.STDOUT,
+                env=_clean_pi_child_env(),
                 start_new_session=True,
                 close_fds=True,
             )
@@ -3196,6 +3227,7 @@ def run_stage_action(
                 stdin=subprocess.DEVNULL,
                 stdout=fh,
                 stderr=subprocess.STDOUT,
+                env=_clean_pi_child_env(),
                 start_new_session=True,
                 close_fds=True,
             )
@@ -3759,7 +3791,7 @@ def send_pm_chat_message(
     cmd.extend(["--", msg])
 
     def _worker() -> None:
-        env = os.environ.copy()
+        env = _clean_pi_child_env()
         if eff_provider == "antigravity":
             env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
             env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
@@ -7603,6 +7635,9 @@ def resolve_cli_paths(args: argparse.Namespace) -> tuple[list[Path], list[Path]]
 
 
 def main() -> None:
+    cleaned = _clean_pi_child_env()
+    os.environ.clear()
+    os.environ.update(cleaned)
     parser = build_arg_parser()
     args = parser.parse_args()
     explicit_projects, scan_roots = resolve_cli_paths(args)

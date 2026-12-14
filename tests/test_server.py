@@ -2917,6 +2917,34 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(state["summary"]["failed"], 0)
             self.assertFalse(any(e.get("ticket") == "g3-art-suite" for e in state["timeline"]))
 
+    def test_clean_pi_child_env_strips_ephemeral_pi_profile_instance_state(self) -> None:
+        dirty = {
+            "HOME": "/home/test",
+            "PI_CODING_AGENT_DIR": "/home/test/.pi-profile-switch/instances/launch-dead123",
+            "PI_SESSION_FILE": "/home/test/.pi-profile-switch/instances/launch-dead123/sessions/s.jsonl",
+            "PI_SESSION_ID": "abc",
+            "PI_PROVIDER": "antigravity",
+            "PI_MODEL": "gemini-4-neon",
+            "PI_REASONING_LEVEL": "high",
+            "PI_CODING_AGENT": "true",
+            "AI_AGENT": "pi",
+            "PATH": "/home/test/.pi-profile-switch/instances/launch-dead123/bin:/usr/local/bin:/usr/bin",
+        }
+        cleaned = server._clean_pi_child_env(dirty)
+        self.assertNotIn("PI_CODING_AGENT_DIR", cleaned)
+        self.assertNotIn("PI_SESSION_FILE", cleaned)
+        self.assertNotIn("PI_SESSION_ID", cleaned)
+        self.assertNotIn("PI_PROVIDER", cleaned)
+        self.assertNotIn("PI_MODEL", cleaned)
+        self.assertNotIn("PI_REASONING_LEVEL", cleaned)
+        self.assertNotIn("PI_CODING_AGENT", cleaned)
+        self.assertNotIn("AI_AGENT", cleaned)
+        self.assertEqual(cleaned["PATH"], "/usr/local/bin:/usr/bin")
+
+        # Explicit non-ephemeral PI_CODING_AGENT_DIR must be preserved
+        custom = {"HOME": "/home/test", "PI_CODING_AGENT_DIR": "/custom/pi-agent"}
+        self.assertEqual(server._clean_pi_child_env(custom)["PI_CODING_AGENT_DIR"], "/custom/pi-agent")
+
 
 if __name__ == "__main__":
     unittest.main()
