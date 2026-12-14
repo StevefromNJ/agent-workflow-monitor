@@ -420,6 +420,43 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertTrue(any(b["id"] == "sys-disk" for b in snap["system"]))
             self.assertEqual(snap["providers"][0]["used_pct"], 11.0)
 
+    def test_parse_agy_usage_output_and_cli_quota_bars(self) -> None:
+        sample_out = "\n".join(
+            [
+                "Gemini Models\tWeekly Limit Remaining\t89%\t2026-12-20T00:55:51Z",
+                "Gemini Models\tFive Hour Limit Remaining\t96%\t2026-12-14T16:08:26Z",
+                "Claude and GPT models\tWeekly Limit Remaining\t98%\t2026-12-19T01:31:50Z",
+                "Claude and GPT models\tFive Hour Limit Remaining\t100%\t",
+            ]
+        )
+        now_ts = server.parse_iso_utc("2026-12-14T15:00:00Z")
+        bars = server._parse_agy_usage_output(sample_out, now=now_ts)
+        self.assertEqual(
+            [b["id"] for b in bars],
+            [
+                "antigravity-claude-gpt-5h",
+                "antigravity-claude-gpt-7d",
+                "antigravity-gemini-5h",
+                "antigravity-gemini-7d",
+            ],
+        )
+        by_id = {b["id"]: b for b in bars}
+        self.assertEqual(by_id["antigravity-gemini-5h"]["label"], "Antigravity · Gemini (5h)")
+        self.assertEqual(by_id["antigravity-gemini-5h"]["remaining_pct"], 96.0)
+        self.assertEqual(by_id["antigravity-gemini-5h"]["used_pct"], 4.0)
+        self.assertEqual(by_id["antigravity-gemini-5h"]["reset_in_sec"], 4106)
+        self.assertEqual(by_id["antigravity-claude-gpt-5h"]["remaining_pct"], 100.0)
+        self.assertIsNone(by_id["antigravity-claude-gpt-5h"]["reset_at_utc"])
+
+        fake_proc = mock.Mock(returncode=0, stdout=sample_out, stderr="")
+        with (
+            mock.patch.object(server.shutil, "which", return_value="/usr/local/bin/agy"),
+            mock.patch.object(server.subprocess, "run", return_value=fake_proc),
+        ):
+            cli_bars = server._fetch_antigravity_quota_bars()
+        self.assertEqual(len(cli_bars), 4)
+        self.assertEqual(cli_bars[0]["id"], "antigravity-claude-gpt-5h")
+
     def test_parse_architect_substeps_extracts_gates_cold_review_and_approval(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             orch = Path(td)

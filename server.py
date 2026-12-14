@@ -1447,10 +1447,128 @@ def _fetch_codex_quota_bars() -> list[dict[str, Any]]:
     return bars
 
 
+def _parse_agy_usage_output(stdout: str, now: float | None = None) -> list[dict[str, Any]]:
+    """Parse tab-separated `agy usage` output into structured Antigravity quota bars."""
+    ts_now = time.time() if now is None else now
+    parsed: list[tuple[str, int, dict[str, Any]]] = []
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "\t" in raw_line:
+            parts = [p.strip() for p in raw_line.split("\t")]
+        else:
+            parts = [p.strip() for p in re.split(r"\s{2,}", line)]
+        if len(parts) < 3:
+            continue
+        pool_raw, win_raw, pct_raw = parts[0], parts[1], parts[2]
+        reset_raw = parts[3] if len(parts) >= 4 else ""
+        pct_match = re.search(r"(\d+(?:\.\d+)?)\s*%", pct_raw)
+        if not pct_match:
+            continue
+        val = max(0.0, min(100.0, float(pct_match.group(1))))
+        win_low = win_raw.lower()
+        if "used" in win_low and "remaining" not in win_low:
+            used_pct = round(val, 1)
+            rem_pct = round(100.0 - used_pct, 1)
+        else:
+            rem_pct = round(val, 1)
+            used_pct = round(100.0 - rem_pct, 1)
+
+        pool_low = pool_raw.lower()
+        if "gemini" in pool_low:
+            short_pool, pool_slug = "Gemini", "gemini"
+        elif "claude" in pool_low and "gpt" in pool_low:
+            short_pool, pool_slug = "Claude & GPT", "claude-gpt"
+        elif "claude" in pool_low:
+            short_pool, pool_slug = "Claude", "claude"
+        else:
+            short_pool = pool_raw or "Models"
+            pool_slug = re.sub(r"[^a-z0-9]+", "-", pool_low).strip("-") or "pool"
+
+        if "five hour" in win_low or "5 hour" in win_low or "5h" in win_low:
+            win_short, win_slug, win_order = "5h", "5h", 0
+        elif "weekly" in win_low or "7 day" in win_low or "7d" in win_low:
+            win_short, win_slug, win_order = "7d", "7d", 1
+        elif "daily" in win_low or "24h" in win_low or "24 hour" in win_low:
+            win_short, win_slug, win_order = "24h", "24h", 0
+        else:
+            win_short = win_raw
+            win_slug = re.sub(r"[^a-z0-9]+", "-", win_low).strip("-")
+            win_order = 2
+
+        reset_ts = parse_iso_utc(reset_raw) if reset_raw else None
+        reset_in = max(0, int(reset_ts - ts_now)) if reset_ts is not None else None
+        label = f"Antigravity · {short_pool} ({win_short})" if win_short else f"Antigravity · {short_pool}"
+        bar_id = f"antigravity-{pool_slug}-{win_slug}" if win_slug else f"antigravity-{pool_slug}"
+        parsed.append(
+            (
+                short_pool,
+                win_order,
+                {
+                    "id": bar_id,
+                    "provider": "antigravity",
+                    "label": label,
+                    "detail": "",
+                    "used_pct": used_pct,
+                    "remaining_pct": rem_pct,
+                    "reset_in_sec": reset_in,
+                    "reset_at_utc": reset_raw or None,
+                    "status": "ok",
+                },
+            )
+        )
+    parsed.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in parsed]
+
+
+def _fetch_antigravity_quota_bars_via_cli() -> list[dict[str, Any]] | None:
+    """Fetch Antigravity quota pools via the official `agy usage` CLI when installed."""
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        local_bin = Path.home() / ".local" / "bin" / "agy"
+        if local_bin.is_file() and os.access(local_bin, os.X_OK):
+            agy_bin = str(local_bin)
+    if not agy_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [agy_bin, "usage"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=8,
+            check=False,
+            env=_clean_pi_child_env(),
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    bars = _parse_agy_usage_output(proc.stdout)
+    return bars if bars else None
+
+
 def _fetch_antigravity_quota_bars() -> list[dict[str, Any]]:
-    """Fetch live Antigravity quota pools via local agy OAuth token (never exposes secrets)."""
-    tok_path = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
-    if not tok_path.is_file():
+    """Fetch live Antigravity quota pools via `agy usage` CLI or local agy OAuth token (never exposes secrets)."""
+    cli_bars = _fetch_antigravity_quota_bars_via_cli()
+    if cli_bars:
+        return cli_bars
+
+    agy_dir = Path.home() / ".gemini" / "antigravity-cli"
+    tok_path = next(
+        (
+            p
+            for p in (
+                agy_dir / "antigravity-oauth-token-unified",
+                agy_dir / "antigravity-oauth-token",
+            )
+            if p.is_file()
+        ),
+        None,
+    )
+    if tok_path is None:
         return []
     raw = safe_read_json(tok_path)
     if not isinstance(raw, dict):
