@@ -65,6 +65,10 @@
     prFeedback: "",
     prFeedbackType: "",
     pipelineBusy: false,
+    stageBusy: new Set(),
+    stateFetchSeq: 0,
+    stateFetchInFlight: false,
+    lastAutoEventKey: "",
   };
 
   const els = {
@@ -128,6 +132,7 @@
     dagEdges: document.getElementById("dag-edges"),
     dagColumns: document.getElementById("dag-columns"),
     dagScroll: document.getElementById("dag-scroll"),
+    auditsView: document.getElementById("audits-view"),
     pipelineViewSwitch: document.getElementById("pipeline-view-switch"),
     canvasHint: document.getElementById("canvas-hint"),
     delegationView: document.getElementById("delegation-view"),
@@ -1133,17 +1138,30 @@
     `;
   }
 
+  function stageBusyKey(stageId, versionOverride = "") {
+    const ver = versionOverride || (state.data && state.data.project && state.data.project.version) || state.version || "";
+    return `${state.projectId || ""}:${ver}:${stageId}`;
+  }
+
   async function triggerStageAction(stageId, roleKey, action) {
     const d = state.data;
     const version = (d && d.project && d.project.version) || state.version || "";
+    const busyKey = stageBusyKey(stageId, version);
+    if (state.stageBusy.has(busyKey)) return;
     const activePr = (state.githubPrs || []).find((p) => p.version === version) || null;
     const sel = roleKey ? resolveRoleSelection(activePr, roleKey) : { provider: "", model: "", thinking: "" };
     const actionVerb =
       action === "stop" ? "Stopping" : action === "reset" ? "Resetting" : action === "resume" ? "Resuming" : "Starting";
 
+    state.stageBusy.add(busyKey);
     state.prFeedback = `${actionVerb} ${stageId}${action !== "stop" && action !== "reset" && sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : ""}...`;
     state.prFeedbackType = "";
     renderPrLaunchBar();
+    if (state.data) {
+      renderDelegationView(state.data);
+      renderDAG(state.data);
+      renderInspector(state.data);
+    }
 
     try {
       const res = await fetch("/api/stage/action", {
@@ -1200,7 +1218,14 @@
     } catch (err) {
       state.prFeedback = `Error on ${stageId} ${action}: ${err.message}`;
       state.prFeedbackType = "err";
-      renderPrLaunchBar();
+    } finally {
+      state.stageBusy.delete(busyKey);
+      renderPrLaunchBar(true);
+      if (state.data && !isUserEditingSelect()) {
+        renderDelegationView(state.data);
+        renderDAG(state.data);
+        renderInspector(state.data);
+      }
     }
   }
 
@@ -1323,6 +1348,11 @@
       state.prFeedback = `Auto-start toggle failed: ${err}`;
       state.prFeedbackType = "err";
       renderPrLaunchBar(true);
+      if (state.data) {
+        renderDelegationView(state.data);
+        renderDAG(state.data);
+        renderInspector(state.data);
+      }
     }
   }
 
@@ -1348,12 +1378,13 @@
     const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
     if (!hasRunner) return "";
     const isRunning = n.status === "running";
+    const isBusy = state.stageBusy.has(stageBusyKey(n.id));
     return `
       <div class="${extraClass}">
-        <button class="btn-stage btn-stage-start" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="start" ${isRunning ? "disabled" : ""} title="Start fresh with the selected model">Start</button>
-        <button class="btn-stage btn-stage-stop" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="stop" ${!isRunning ? "disabled" : ""} title="Stop running stage (preserves worktree so you can switch models & Resume)">Stop</button>
-        <button class="btn-stage btn-stage-resume" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="resume" ${isRunning ? "disabled" : ""} title="Resume stage from existing worktree using the selected model">Resume</button>
-        <button class="btn-stage btn-stage-reset" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="reset" title="Reset stage back to before it ever ran (stops if active, clears logs/state/overrides & removes its isolated worktree)">Reset</button>
+        <button class="btn-stage btn-stage-start" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="start" ${isRunning || isBusy ? "disabled" : ""} title="Start fresh with the selected model">Start</button>
+        <button class="btn-stage btn-stage-stop" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="stop" ${!isRunning || isBusy ? "disabled" : ""} title="Stop running stage (preserves worktree so you can switch models & Resume)">Stop</button>
+        <button class="btn-stage btn-stage-resume" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="resume" ${isRunning || isBusy ? "disabled" : ""} title="Resume stage from existing worktree using the selected model">Resume</button>
+        <button class="btn-stage btn-stage-reset" data-stage-id="${esc(n.id)}" data-role-key="${esc(n.role_key)}" data-action="reset" ${isBusy ? "disabled" : ""} title="Reset stage back to before it ever ran (stops if active, clears logs/state/overrides & removes its isolated worktree)">Reset</button>
       </div>
     `;
   }
@@ -1481,7 +1512,7 @@
 
   async function startPipelineForPr(pr) {
     state.pipelineBusy = true;
-    state.prFeedback = `Starting Software Architect -> Orchestrator pipeline for ${pr.version}...`;
+    state.prFeedback = `Starting Product Manager -> Software Architect -> Orchestrator pipeline for ${pr.version}...`;
     state.prFeedbackType = "";
     renderPrLaunchBar();
 
@@ -1515,11 +1546,20 @@
         state.prFeedbackType = "err";
       } else {
         state.version = pr.version;
-        state.selectedId = "SOFTWARE-ARCHITECT";
-        state.prFeedback = `Pipeline launched (PID ${data.pid}) — starting Software Architect for ${pr.version}.`;
+        state.prFeedback = `Pipeline launched (PID ${data.pid}) for ${pr.version}.`;
         state.prFeedbackType = "ok";
         await fetchGithubPrs(false);
         await fetchState();
+        const pmNode = ((state.data && state.data.nodes) || []).find((n) => n.id === "PRODUCT-MANAGER");
+        const targetStage = pmNode && pmNode.status !== "completed" && pmNode.status !== "merged"
+          ? "PRODUCT-MANAGER"
+          : "SOFTWARE-ARCHITECT";
+        if (state.data && (state.data.nodes || []).some((n) => n.id === targetStage)) {
+          state.selectedId = targetStage;
+          renderDelegationView(state.data);
+          renderDAG(state.data);
+          renderInspector(state.data);
+        }
       }
     } catch (err) {
       state.prFeedback = `Error starting pipeline: ${err.message}`;
@@ -1567,12 +1607,17 @@
     }
   }
 
-  async function fetchState() {
+  async function fetchState({ background = false } = {}) {
+    if (background && state.stateFetchInFlight) return;
+    const seq = ++state.stateFetchSeq;
+    state.stateFetchInFlight = true;
     const url = `/api/state${buildQuery({ project: state.projectId, version: state.version })}`;
     try {
       const res = await fetch(url, { cache: "no-store" });
+      if (seq !== state.stateFetchSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (seq !== state.stateFetchSeq) return;
       state.data = data;
       state.projectId = data.project.id;
       state.version = data.project.version;
@@ -1592,7 +1637,12 @@
         }
       }
     } catch (err) {
+      if (seq !== state.stateFetchSeq) return;
       els.projectSubtitle.textContent = `Error connecting: ${err.message}`;
+    } finally {
+      if (seq === state.stateFetchSeq) {
+        state.stateFetchInFlight = false;
+      }
     }
   }
 
@@ -2023,6 +2073,136 @@
     }
   }
 
+  function renderAuditsView(d) {
+    if (!els.auditsView) return;
+    const au = (d && d.audits) || {};
+    const debt = au.medium_debt || [];
+    const reports = au.reports || [];
+    const runs = au.recent_runs || [];
+    const prof = au.latest_profile || null;
+    const totalMed = Number(au.total_medium_debt || 0);
+
+    const branchBanner = au.perf_branch_hint
+      ? `<div class="audit-banner">Performance Auditor &amp; profiling harness are committed on branch <code>${esc(au.perf_branch_hint)}</code> (isolated from the active milestone). Merge it to <code>main</code> / active branch to enable one-click Perf Profile &amp; Performance Auditor runs here.</div>`
+      : "";
+
+    const debtRows = debt.length
+      ? `<table class="gate-mini-table">
+          <thead><tr><th>Ticket</th><th>Gate</th><th>Decision</th><th>MED</th><th>LOW</th></tr></thead>
+          <tbody>
+            ${debt.map((r) => `<tr>
+              <td><code>${esc(r.ticket_id)}</code></td>
+              <td>${esc(r.gate_name || r.gate_key)}</td>
+              <td class="gate-warn">${esc(r.decision)} (${r.medium} MED)</td>
+              <td><strong>${r.medium}</strong></td>
+              <td>${r.low}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table>`
+      : `<div class="audit-empty">No advisory MEDIUM/LOW gate findings recorded in the current milestone.</div>`;
+
+    const reportsHtml = reports.length
+      ? `<div class="audit-list">
+          ${reports.map((rep) => `
+            <div class="audit-item">
+              <span class="audit-pill ${rep.kind === "perf" ? "pill-perf" : "pill-art"}">${rep.kind === "perf" ? "PERF" : "ART"}</span>
+              <span class="audit-name">${esc(rep.name)}</span>
+              <span class="audit-meta">${esc(rep.size_kb)} KB · ${esc(rep.mtime_utc)}</span>
+            </div>`).join("")}
+        </div>`
+      : `<div class="audit-empty">No audit reports found yet under <code>docs/*_audit_findings_*.md</code>.</div>`;
+
+    const runsHtml = runs.length
+      ? `<div class="audit-list">
+          ${runs.map((r) => `
+            <div class="audit-item">
+              <span class="audit-pill pill-${esc(r.status)}">${esc(r.status.toUpperCase())}</span>
+              <span class="audit-name">${esc(r.name)}</span>
+              <span class="audit-meta">${esc(r.mtime_utc)}</span>
+            </div>`).join("")}
+        </div>`
+      : `<div class="audit-empty">No standalone audit runs launched from the monitor yet.</div>`;
+
+    const profHtml = prof
+      ? `<div class="audit-profile-meta">Latest profile: <strong>${esc(prof.version)}</strong> (<code>${esc(prof.git_sha)}</code> · ${esc(prof.timestamp_utc)}) — Buckets: ${Object.keys(prof.telemetry || {}).length}, Advisory MED: ${(prof.tech_debt && prof.tech_debt.total_medium) || 0}</div>`
+      : `<div class="audit-empty">No <code>Saved/Perf/*/profile-summary.json</code> captured yet.</div>`;
+
+    els.auditsView.innerHTML = `
+      <div class="audits-shell">
+        <div class="audits-header">
+          <div>
+            <h2>⚡ Optimization &amp; Audit Pipeline <span class="audit-proc-tag">PROC-006</span></h2>
+            <p>Separate from the Feature &amp; Design pipeline. Runs read-only profiling, art audits, and accumulated MEDIUM tech-debt triage on dedicated branches.</p>
+          </div>
+          <div class="audits-actions">
+            <button class="audit-btn" data-audit-kind="perf-profile" ${au.has_perf_harness ? "" : "disabled"} title="${au.has_perf_harness ? "Run tools/perf/run_perf_profile.py" : "Merge feat/perf-audit-pipeline to enable"}">▶ Run Perf Profile</button>
+            <button class="audit-btn" data-audit-kind="perf-audit" ${au.has_perf_auditor ? "" : "disabled"} title="${au.has_perf_auditor ? "Dispatch Performance Auditor (Mode A)" : "Merge feat/perf-audit-pipeline to enable"}">⚡ Performance Auditor</button>
+            <button class="audit-btn" data-audit-kind="art-audit" ${au.has_art_auditor ? "" : "disabled"} title="${au.has_art_auditor ? "Dispatch Art Auditor" : "agents/art-auditor.md not found"}">🎨 Art Auditor</button>
+          </div>
+        </div>
+        ${branchBanner}
+        <div id="audit-action-status" class="audit-status-line"></div>
+        <div class="audits-grid">
+          <div class="audit-card">
+            <div class="audit-card-head">
+              <h3>Accumulated MEDIUM Gate Debt (Current Milestone)</h3>
+              <span class="audit-count-badge ${totalMed > 0 ? "warn" : ""}">${totalMed} MED</span>
+            </div>
+            ${debtRows}
+          </div>
+          <div class="audit-card">
+            <div class="audit-card-head">
+              <h3>Audit Reports (<code>docs/</code>)</h3>
+              <span class="audit-count-badge">${reports.length}</span>
+            </div>
+            ${reportsHtml}
+          </div>
+          <div class="audit-card">
+            <div class="audit-card-head">
+              <h3>Performance Telemetry Snapshot</h3>
+              <span class="audit-count-badge">${au.has_perf_harness ? "READY" : "BRANCH"}</span>
+            </div>
+            ${profHtml}
+          </div>
+          <div class="audit-card">
+            <div class="audit-card-head">
+              <h3>Recent Standalone Audit Runs</h3>
+              <span class="audit-count-badge">${runs.length}</span>
+            </div>
+            ${runsHtml}
+          </div>
+        </div>
+      </div>
+    `;
+
+    els.auditsView.querySelectorAll(".audit-btn[data-audit-kind]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const kind = btn.dataset.auditKind;
+        const statusEl = document.getElementById("audit-action-status");
+        if (statusEl) statusEl.textContent = `Starting ${kind}...`;
+        btn.disabled = true;
+        try {
+          const resp = await fetch("/api/audit/run", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+            body: JSON.stringify({ project: state.project, kind }),
+          });
+          const res = await resp.json().catch(() => ({}));
+          if (statusEl) {
+            statusEl.textContent = resp.ok && res.ok
+              ? `Started ${kind} (PID ${res.pid}) → ${res.log}`
+              : `Error: ${res.error || `HTTP ${resp.status}`}`;
+          }
+          setTimeout(() => fetchState(true), 1000);
+        } catch (err) {
+          if (statusEl) statusEl.textContent = `Error: ${err.message || err}`;
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
   function setPipelineViewMode(mode) {
     state.pipelineViewMode = mode;
     if (els.pipelineViewSwitch) {
@@ -2031,17 +2211,24 @@
       });
     }
     const isDeleg = mode === "delegation";
+    const isDag = mode === "dag";
+    const isAudits = mode === "audits";
     if (els.delegationView) els.delegationView.style.display = isDeleg ? "flex" : "none";
-    if (els.dagScroll) els.dagScroll.style.display = isDeleg ? "none" : "";
+    if (els.dagScroll) els.dagScroll.style.display = isDag ? "" : "none";
+    if (els.auditsView) els.auditsView.style.display = isAudits ? "block" : "none";
     if (els.canvasHint) {
       els.canvasHint.textContent = isDeleg
         ? "Drag to orbit 3D office · Click any agent or floating HUD row to inspect & control"
-        : "Hover a card to trace lines (cyan = upstream · amber = downstream) · Click to inspect";
+        : isAudits
+          ? "Separate Optimization & Audit pipeline (PROC-006) — profiling, art audits & MEDIUM tech-debt triage"
+          : "Hover a card to trace lines (cyan = upstream · amber = downstream) · Click to inspect";
     }
     if (state.data) {
       if (isDeleg) {
         renderDelegationView(state.data);
         if (state.office3d) setTimeout(() => state.office3d.resize(), 40);
+      } else if (isAudits) {
+        renderAuditsView(state.data);
       } else {
         renderDAG(state.data);
       }
@@ -2072,9 +2259,23 @@
 
     if (d.automation) {
       const ev = d.automation.last_event;
-      if (ev && ev.started && !state.prFeedback) {
-        state.prFeedback = `Auto-started PR #${ev.pr_number} (${ev.version}, PID ${ev.pid || "?"}) at ${ev.time_utc}`;
-        state.prFeedbackType = "ok";
+      if (ev && (!ev.project || ev.project === d.project.id)) {
+        const evKey = `${ev.time_utc || ""}:${ev.project || ""}:${ev.version || ""}:${ev.stage || ev.pr_number || ""}:${ev.pid || ""}:${ev.started ? 1 : 0}`;
+        if (evKey !== state.lastAutoEventKey) {
+          state.lastAutoEventKey = evKey;
+          const targetLabel = ev.stage
+            ? ev.stage
+            : ev.pr_number != null
+              ? `PR #${ev.pr_number}`
+              : ev.version || "pipeline";
+          if (ev.started) {
+            state.prFeedback = `Auto-started ${targetLabel} (${ev.version}, PID ${ev.pid || "?"}) at ${ev.time_utc}`;
+            state.prFeedbackType = "ok";
+          } else if (ev.error) {
+            state.prFeedback = `Auto-start failed for ${targetLabel} (${ev.version}): ${ev.error}`;
+            state.prFeedbackType = "err";
+          }
+        }
       }
     }
 
@@ -2201,6 +2402,7 @@
           pipe.playtest_config || null,
           pipe.batch_playtest ? "Batch PT" : null,
           pipe.ue_step_chaining ? "UE-Chain" : null,
+          (pipe.has_perf_auditor || pipe.has_perf_harness) ? "Perf-Audit" : null,
         ].filter(Boolean);
         els.hubPipeline.textContent = extras.length ? `${mirrorLabel}  •  ${extras.join(" · ")}` : mirrorLabel;
       } else {
@@ -2221,6 +2423,7 @@
       renderPrLaunchBar();
       renderDelegationView(d);
       renderDAG(d);
+      if (state.pipelineViewMode === "audits") renderAuditsView(d);
       renderInspector(d);
     }
     renderBottomTabs(d);
@@ -2410,6 +2613,15 @@
       live && live.pattern_alerts && live.pattern_alerts.length
         ? `<span class="badge-alert">${live.pattern_alerts.length} ALERT</span>`
         : "";
+    const warnBadge = n.merged_with_warning
+      ? `<span class="badge-warn" title="${esc(
+          n.exit_reason === "output_token_limit"
+            ? "Verified merged in Git despite output token limit truncation — no restart required"
+            : `Verified merged in Git despite Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"} — no restart required`
+        )}">${n.exit_reason === "output_token_limit" ? "⚠ TRUNCATED" : `⚠ EXIT ${esc(String(lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"))}`}</span>`
+      : n.status === "failed" && n.exit_reason === "output_token_limit"
+        ? `<span class="badge-warn" title="Model reached its output token limit (not merged)">⚠ TRUNCATED</span>`
+        : "";
 
     let footerHtml = "";
     if (n.status === "running" && live) {
@@ -2440,10 +2652,12 @@
         ${commit ? `<div class="commit-tag" title="${esc(commit.subject)}">${esc(commit.sha)} ${esc(commit.subject)}</div>` : ""}
       `;
     } else if (n.status === "failed") {
+      const failReason = n.exit_reason === "output_token_limit" ? " • token limit" : "";
+      const unmergedCnt = n.git && n.git.ahead_count > 0 ? ` • ${n.git.ahead_count} unmerged` : "";
       footerHtml = `
         <div class="footer-row">
-          <span style="color:var(--failed)">Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"}</span>
-          <span>${n.runs.length} attempt${n.runs.length === 1 ? "" : "s"}</span>
+          <span style="color:var(--failed)">Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"}${failReason}</span>
+          <span>${n.runs.length} attempt${n.runs.length === 1 ? "" : "s"}${unmergedCnt}</span>
         </div>
       `;
     } else if (n.block_reason) {
@@ -2467,6 +2681,7 @@
           ${modelText ? `<span class="model-badge">${esc(modelText)}</span>` : ""}
           ${waveBadge}
           ${hwBadge}
+          ${warnBadge}
           ${alertBadge}
         </div>
         <div class="node-title" title="${esc(n.title)}">${esc(n.title)}</div>
@@ -2953,6 +3168,23 @@
           <div class="kv-item"><div class="kv-k">Context Packet</div><div class="kv-v">${n.brief_rel_path ? fmtBytes(n.brief_bytes) : "Not built yet"}</div></div>
         </div>
         ${n.mirror_dir ? `<div style="margin-top:6px; font-size:11px; color:var(--text-dim);">Mirror: <code>${esc(n.mirror_dir)}</code></div>` : ""}
+        ${
+          n.merged_with_warning
+            ? `<div class="insp-warn-banner">
+                <strong>Verified Merged Despite Non-Zero Exit${n.exit_reason === "output_token_limit" ? " (Output Token Limit)" : ""}</strong>
+                <div>Commits on <code>${esc(n.branch || "")}</code> were verified merged into the integration branch${
+                  n.merge_commit && n.merge_commit.sha ? ` (<code>${esc(n.merge_commit.sha)}</code>)` : ""
+                } after Exit ${esc(String((n.runs && n.runs.length ? n.runs[n.runs.length - 1].exit_code : "?") ?? "?"))}. No restart is required.</div>
+              </div>`
+            : n.status === "failed" && n.exit_reason === "output_token_limit"
+              ? `<div class="insp-warn-banner insp-warn-danger">
+                  <strong>Output Token Limit Reached (Not Merged)</strong>
+                  <div>The latest run exited non-zero after hitting the model output token limit and is not merged into the integration branch${
+                    git.ahead_count > 0 ? ` (${git.ahead_count} unmerged commit${git.ahead_count === 1 ? "" : "s"} on branch)` : ""
+                  }.</div>
+                </div>`
+              : ""
+        }
       </div>
     `;
 
@@ -2979,11 +3211,23 @@
             <tbody>
               ${gatesList
                 .map((g) => {
-                  const cls = g.decision === "PASS" ? "gate-pass" : g.decision === "BLOCKED" ? "gate-blocked" : "gate-fail";
+                  const med = g.findings ? Number(g.findings.medium || 0) : 0;
+                  const isWarn = g.decision === "PASS" && (g.has_warnings || med > 0);
+                  const cls = isWarn
+                    ? "gate-warn"
+                    : g.decision === "PASS"
+                      ? "gate-pass"
+                      : g.decision === "BLOCKED"
+                        ? "gate-blocked"
+                        : "gate-fail";
+                  const decLabel = isWarn ? `PASS (${med} MED)` : g.decision;
+                  const titleAttr = isWarn
+                    ? ` title="Non-blocking MEDIUM advisory findings (routed to Optimization & Audit pipeline, PROC-006)"`
+                    : "";
                   const fStr = g.findings
                     ? `${g.findings.critical}/${g.findings.high}/${g.findings.medium}/${g.findings.low}`
                     : "—";
-                  return `<tr><td>${esc(g.name)}</td><td class="${cls}">${esc(g.decision)}</td><td>${esc(fStr)}</td></tr>`;
+                  return `<tr><td>${esc(g.name)}</td><td class="${cls}"${titleAttr}>${esc(decLabel)}</td><td>${esc(fStr)}</td></tr>`;
                 })
                 .join("")}
             </tbody>
@@ -3044,11 +3288,23 @@
             <tbody>
               ${gatesList
                 .map((g) => {
-                  const cls = g.decision === "PASS" ? "gate-pass" : g.decision === "BLOCKED" ? "gate-blocked" : "gate-fail";
+                  const med = g.findings ? Number(g.findings.medium || 0) : 0;
+                  const isWarn = g.decision === "PASS" && (g.has_warnings || med > 0);
+                  const cls = isWarn
+                    ? "gate-warn"
+                    : g.decision === "PASS"
+                      ? "gate-pass"
+                      : g.decision === "BLOCKED"
+                        ? "gate-blocked"
+                        : "gate-fail";
+                  const decLabel = isWarn ? `PASS (${med} MED)` : g.decision;
+                  const titleAttr = isWarn
+                    ? ` title="Non-blocking MEDIUM advisory findings (routed to Optimization & Audit pipeline, PROC-006)"`
+                    : "";
                   const fStr = g.findings
                     ? `${g.findings.critical}/${g.findings.high}/${g.findings.medium}/${g.findings.low}`
                     : "—";
-                  return `<tr><td>${esc(g.name)}</td><td class="${cls}">${esc(g.decision)}</td><td>${esc(fStr)}</td></tr>`;
+                  return `<tr><td>${esc(g.name)}</td><td class="${cls}"${titleAttr}>${esc(decLabel)}</td><td>${esc(fStr)}</td></tr>`;
                 })
                 .join("")}
             </tbody>
@@ -3174,7 +3430,12 @@
         .reverse()
         .map((r) => {
           const isSel = r.rel_path === activeRel ? "active" : "";
-          const badge = r.exit_code === 0 ? "✓ 0" : r.exit_code == null ? "● LIVE" : `✗ ${r.exit_code}`;
+          const badge =
+            r.exit_code === 0
+              ? "✓ 0"
+              : r.exit_code == null
+                ? "● LIVE"
+                : `✗ ${r.exit_code}${r.output_truncated ? " • truncated" : ""}`;
           return `
             <div class="run-item ${isSel}" data-log="${esc(r.rel_path)}">
               <span>${esc(r.dispatch_utc || r.run_id)}</span>
@@ -3704,7 +3965,7 @@
   });
   setInterval(() => {
     updateClock();
-    if (state.autoRefresh) fetchState();
+    if (state.autoRefresh) fetchState({ background: true });
   }, 3000);
   setInterval(() => {
     if (state.autoRefresh) fetchGithubPrs(false);

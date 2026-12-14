@@ -23,6 +23,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import subprocess
@@ -189,6 +190,36 @@ _AUTO_START_STATE: dict[str, Any] = {
     "stages": _load_persisted_auto_start_stages(),
 }
 AUTO_START_POLL_SEC = 30.0
+HANDOFF_POLL_SEC = 5.0
+
+_LAUNCH_LOCK = threading.RLock()
+_ACTIVE_LAUNCHES: dict[tuple[str, str, str], dict[str, Any]] = {}
+_RESETTING_STAGES: set[tuple[str, str, str]] = set()
+
+
+def _unique_tmp_path(path: Path) -> Path:
+    return path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}.{threading.get_ident()}")
+
+_SLUG_CACHE_LOCK = threading.Lock()
+_SLUG_CACHE: dict[str, tuple[int, str | None]] = {}
+
+_SPEC_PARSE_CACHE_LOCK = threading.Lock()
+_SPEC_PARSE_CACHE: dict[tuple[str, str, str], tuple[str | None, str, list[dict[str, Any]], list[dict[str, Any]], list[Any]]] = {}
+_SPEC_PARSE_CACHE_MAX = 64
+
+_LOG_META_CACHE_LOCK = threading.Lock()
+_LOG_META_CACHE: dict[tuple[str, int, int, str], dict[str, Any]] = {}
+_LOG_META_CACHE_MAX = 512
+
+_LOG_TAIL_CACHE_LOCK = threading.Lock()
+_LOG_TAIL_CACHE: dict[tuple[str, int, int, int], str] = {}
+_LOG_TAIL_CACHE_MAX = 64
+
+_PR_SPEC_CACHE_LOCK = threading.Lock()
+_PR_SPEC_CACHE: dict[tuple[str, str, str], str] = {}
+_PR_SPEC_CACHE_MAX = 128
+
+_CPU_SAMPLE_LOCK = threading.Lock()
 
 _PM_CHAT_LOCK = threading.Lock()
 _PM_CHAT_ACTIVE: dict[str, dict[str, Any]] = {}
@@ -231,6 +262,12 @@ PIPELINE_ROLE_ALIASES: dict[str, str] = {
     "designer": "designer",
     "art reviewer": "art-reviewer",
     "art-reviewer": "art-reviewer",
+    "art auditor": "art-auditor",
+    "art-auditor": "art-auditor",
+    "performance auditor": "performance-auditor",
+    "performance-auditor": "performance-auditor",
+    "perf auditor": "performance-auditor",
+    "perf-auditor": "performance-auditor",
     "code reviewer": "code-reviewer",
     "code-reviewer": "code-reviewer",
 }
@@ -245,6 +282,8 @@ FALLBACK_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
     "character-artist": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "designer": {"provider": "openai-codex", "model": "gpt-6.3-astra", "thinking": "high"},
     "art-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "art-auditor": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+    "performance-auditor": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "code-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
 }
 
@@ -268,6 +307,15 @@ SAFE_ENV_KEYS = {
 EXIT_FOOTER_RE = re.compile(
     r"^===\s*ORCHESTRATOR CHILD EXIT\s+code=(-?\d+)\s+utc=([^\s=]+)\s*===\s*$",
     re.M,
+)
+OUTPUT_TRUNCATED_RE = re.compile(
+    r"Response was truncated:.*output token limit|reached its output token limit",
+    re.I,
+)
+WIP_COMMIT_RE = re.compile(r"^WIP(?:\s*[:\-(\[]|\b)", re.I)
+MERGE_BRANCH_SUBJECT_RE = re.compile(
+    r"^Merge\s+(?:branch\s+['\"]?)?([^\s'\"]+)(?:['\"]?)?\s+into\s+",
+    re.I,
 )
 RUNTIME_LINE_RE = re.compile(
     r"^(?P<runtime>[^\s(]+)(?:\s*\((?P<meta>[^)]*)\))?"
@@ -738,6 +786,15 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
     has_art_review = (project_dir / "agents" / "art-reviewer.md").is_file()
     has_design_review = (project_dir / "agents" / "designer.md").is_file()
     has_code_review = (project_dir / "agents" / "code-reviewer.md").is_file()
+    has_art_auditor = (project_dir / "agents" / "art-auditor.md").is_file()
+    has_perf_auditor = (project_dir / "agents" / "performance-auditor.md").is_file()
+    has_perf_harness = (project_dir / "tools" / "perf" / "run_perf_profile.py").is_file()
+    docs_dir = project_dir / "docs"
+    audit_reports: list[str] = []
+    if docs_dir.is_dir():
+        for pat in ("perf_audit_findings_*.md", "art_audit_findings_*.md"):
+            for fp in sorted(docs_dir.glob(pat), reverse=True)[:4]:
+                audit_reports.append(fp.name)
 
     return {
         "orchestrator_toolkit": (project_dir / "tools" / "orchestrator" / "watchdog.py").is_file(),
@@ -747,6 +804,10 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
         "has_art_review": has_art_review,
         "has_design_review": has_design_review,
         "has_code_review": has_code_review,
+        "has_art_auditor": has_art_auditor,
+        "has_perf_auditor": has_perf_auditor,
+        "has_perf_harness": has_perf_harness,
+        "audit_reports": audit_reports,
         "ue_step_chaining": (project_dir / "tools" / "ue_import" / "run_ue_steps.py").is_file(),
         "mirror_script": (project_dir / "tools" / "orchestrator" / "sync_win_mirror.sh").is_file(),
         "mirror_configured": bool(mirror_raw),
@@ -760,6 +821,189 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
         "playtest_config": playtest_config or ("Development" if has_uproject else ""),
         "batch_playtest": (project_dir / "tests" / "playtest" / "run_playtests.py").is_file(),
     }
+
+
+def collect_audit_pipeline_state(
+    project_dir: Path,
+    orch_dir: Path | None,
+    nodes: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Collect state for the separate Optimization & Audit pipeline (PROC-006)."""
+    has_perf_auditor = (project_dir / "agents" / "performance-auditor.md").is_file()
+    has_art_auditor = (project_dir / "agents" / "art-auditor.md").is_file()
+    has_perf_harness = (project_dir / "tools" / "perf" / "run_perf_profile.py").is_file()
+
+    # Check if perf-audit pipeline exists on a sibling branch when not yet merged into active branch
+    perf_branch_hint = ""
+    if not (has_perf_auditor and has_perf_harness) and is_git_repo(project_dir):
+        br_out = run_cmd(["git", "-C", str(project_dir), "branch", "--list", "*perf-audit*"])
+        if br_out.strip():
+            perf_branch_hint = br_out.strip().splitlines()[0].lstrip("*+ ").strip()
+
+    reports: list[dict[str, Any]] = []
+    docs_dir = project_dir / "docs"
+    if docs_dir.is_dir():
+        for kind, pat in (("perf", "perf_audit_findings_*.md"), ("art", "art_audit_findings_*.md")):
+            for fp in sorted(docs_dir.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
+                try:
+                    st = fp.stat()
+                    reports.append({
+                        "name": fp.name,
+                        "rel_path": f"docs/{fp.name}",
+                        "kind": kind,
+                        "size_kb": round(st.st_size / 1024.0, 1),
+                        "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                    })
+                except OSError:
+                    continue
+
+    latest_profile: dict[str, Any] | None = None
+    perf_dir = project_dir / "Saved" / "Perf"
+    if perf_dir.is_dir():
+        candidates = sorted(perf_dir.rglob("profile-summary.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for cand in candidates[:1]:
+            parsed = safe_read_json(cand)
+            if isinstance(parsed, dict):
+                latest_profile = {
+                    "version": parsed.get("version", ""),
+                    "git_sha": str(parsed.get("git_sha", ""))[:10],
+                    "timestamp_utc": parsed.get("timestamp_utc", ""),
+                    "telemetry": parsed.get("telemetry") or {},
+                    "tech_debt": parsed.get("tech_debt") or {},
+                }
+
+    medium_debt: list[dict[str, Any]] = []
+    total_med = 0
+    for n in nodes:
+        sd = n.get("stage_details") or {}
+        ad = n.get("architect_details") or {}
+        gates = list(sd.get("gates") or []) + list(ad.get("gates") or [])
+        for g in gates:
+            f = g.get("findings") or {}
+            med = int(f.get("medium", 0) or 0)
+            low = int(f.get("low", 0) or 0)
+            if med > 0 or low > 0:
+                total_med += med
+                medium_debt.append({
+                    "ticket_id": n.get("id", ""),
+                    "gate_key": g.get("key", ""),
+                    "gate_name": g.get("name", ""),
+                    "decision": g.get("decision", ""),
+                    "medium": med,
+                    "low": low,
+                })
+    medium_debt.sort(key=lambda x: (-x["medium"], x["ticket_id"], x["gate_key"]))
+
+    recent_runs: list[dict[str, Any]] = []
+    audits_log_dir = (orch_dir / "audits") if orch_dir else (project_dir / "Saved" / "Logs" / "orchestrator" / "audits")
+    if audits_log_dir.is_dir():
+        for lf in sorted(audits_log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
+            try:
+                st = lf.stat()
+                tail = lf.read_text(encoding="utf-8", errors="replace")[-600:].strip()
+                status = "completed" if "AUDIT RUN EXIT code=0" in tail else ("failed" if "AUDIT RUN EXIT code=" in tail else "running")
+                recent_runs.append({
+                    "name": lf.name,
+                    "status": status,
+                    "mtime_utc": datetime.datetime.fromtimestamp(st.st_mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                    "tail": tail.splitlines()[-1] if tail else "",
+                })
+            except OSError:
+                continue
+
+    return {
+        "has_perf_auditor": has_perf_auditor,
+        "has_art_auditor": has_art_auditor,
+        "has_perf_harness": has_perf_harness,
+        "perf_branch_hint": perf_branch_hint,
+        "reports": reports,
+        "latest_profile": latest_profile,
+        "medium_debt": medium_debt,
+        "total_medium_debt": total_med,
+        "recent_runs": recent_runs,
+    }
+
+
+EPHEMERAL_PI_ENV_KEYS = (
+    "PI_SESSION_FILE",
+    "PI_SESSION_ID",
+    "PI_PROVIDER",
+    "PI_MODEL",
+    "PI_REASONING_LEVEL",
+    "PI_CODING_AGENT",
+    "AI_AGENT",
+)
+
+
+def _clean_pi_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Strip ephemeral pi-profile launch state so dispatched workers resolve the real ~/.pi/agent dir."""
+    env = dict(os.environ if base_env is None else base_env)
+    agent_dir = env.get("PI_CODING_AGENT_DIR", "")
+    if ".pi-profile-switch/instances/" in agent_dir.replace("\\", "/"):
+        env.pop("PI_CODING_AGENT_DIR", None)
+    for key in EPHEMERAL_PI_ENV_KEYS:
+        env.pop(key, None)
+    path_val = env.get("PATH")
+    if path_val and ".pi-profile-switch/instances/" in path_val.replace("\\", "/"):
+        cleaned_parts = [
+            part for part in path_val.split(os.pathsep)
+            if ".pi-profile-switch/instances/" not in part.replace("\\", "/")
+        ]
+        env["PATH"] = os.pathsep.join(cleaned_parts)
+    return env
+
+
+def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tuple[HTTPStatus, dict[str, Any]]:
+    """Launch a standalone Optimization / Audit pipeline run detached from feature milestones (PROC-006)."""
+    if kind not in ("perf-profile", "perf-audit", "art-audit"):
+        return HTTPStatus.BAD_REQUEST, {"error": f"Unknown audit kind: {kind}"}
+    audits_dir = (orch_dir / "audits") if orch_dir else (project_dir / "Saved" / "Logs" / "orchestrator" / "audits")
+    audits_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    log_path = audits_dir / f"{kind}-{ts}.log"
+
+    if kind == "perf-profile":
+        script = project_dir / "tools" / "perf" / "run_perf_profile.py"
+        if not script.is_file():
+            return HTTPStatus.BAD_REQUEST, {"error": "tools/perf/run_perf_profile.py not found on active branch (merge feat/perf-audit-pipeline first)."}
+        py = str(project_dir / ".venv" / "bin" / "python") if (project_dir / ".venv" / "bin" / "python").is_file() else sys.executable
+        cmd = [py, str(script), "--markdown"]
+    elif kind == "perf-audit":
+        if not (project_dir / "agents" / "performance-auditor.md").is_file():
+            return HTTPStatus.BAD_REQUEST, {"error": "agents/performance-auditor.md not found on active branch (merge feat/perf-audit-pipeline first)."}
+        if not shutil.which("pi-profile"):
+            return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
+        cmd = [
+            "pi-profile", "performance-auditor", "--", "-p", "--no-session", "--approve",
+            "Run Mode A read-only performance & MEDIUM tech-debt audit per agents/performance-auditor.md and open a PR with docs/perf_audit_findings_vX.Y.Z.md.",
+        ]
+    else:
+        if not (project_dir / "agents" / "art-auditor.md").is_file():
+            return HTTPStatus.BAD_REQUEST, {"error": "agents/art-auditor.md not found in project."}
+        if not shutil.which("pi-profile"):
+            return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
+        cmd = [
+            "pi-profile", "art-auditor", "--", "-p", "--no-session", "--approve",
+            "Run read-only art & rendering pipeline audit per agents/art-auditor.md and open a PR with docs/art_audit_findings_vX.Y.Z.md.",
+        ]
+
+    wrapper = (
+        f"cd {shlex.quote(str(project_dir))} && "
+        + " ".join(shlex.quote(c) for c in cmd)
+        + "; rc=$?; echo \"=== AUDIT RUN EXIT code=$rc utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) ===\"; exit $rc"
+    )
+    with log_path.open("w", encoding="utf-8") as lf:
+        lf.write(f"=== AUDIT RUN START kind={kind} utc={ts}Z ===\n")
+        proc = subprocess.Popen(
+            ["bash", "-lc", wrapper],
+            cwd=str(project_dir),
+            stdin=subprocess.DEVNULL,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            env=_clean_pi_child_env(),
+            start_new_session=True,
+        )
+    return HTTPStatus.OK, {"ok": True, "kind": kind, "pid": proc.pid, "log": log_path.name}
 
 
 def get_worktrees(project_dir: Path) -> list[dict[str, str]]:
@@ -804,9 +1048,9 @@ def detect_versions(
             if entry.is_dir() and VERSION_DIR_RE.match(entry.name):
                 versions.add(entry.name)
     for wt in worktrees:
-        m = re.match(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)-", wt.get("branch", ""))
-        if m:
-            versions.add(m.group(1))
+        ver = _extract_version_from_text(wt.get("branch", ""))
+        if ver:
+            versions.add(ver)
     specs_dir = project_dir / "docs" / "specs"
     if specs_dir.is_dir():
         for f in specs_dir.glob("v*-technical-spec.md"):
@@ -1254,14 +1498,16 @@ def _read_cpu_percent() -> float | None:
             total = sum(vals)
             return idle, total
 
-        if _PREV_CPU_SAMPLE is None:
+        with _CPU_SAMPLE_LOCK:
+            prev = _PREV_CPU_SAMPLE
+        if prev is None:
             s1 = _sample()
             time.sleep(0.08)
             s2 = _sample()
-            _PREV_CPU_SAMPLE = s2
         else:
-            s1 = _PREV_CPU_SAMPLE
+            s1 = prev
             s2 = _sample()
+        with _CPU_SAMPLE_LOCK:
             _PREV_CPU_SAMPLE = s2
         d_total = s2[1] - s1[1]
         d_idle = s2[0] - s1[0]
@@ -1435,12 +1681,92 @@ def list_available_models(project_dir: Path) -> dict[str, Any]:
     }
 
 
-def _parse_github_slug(project_dir: Path) -> str | None:
-    remote = run_cmd(["git", "-C", str(project_dir), "remote", "get-url", "origin"], timeout=3.0).strip()
-    if not remote:
+def _parse_github_slug_from_git_config(cfg_path: Path) -> str | None:
+    """Fast zero-subprocess origin remote parser for standard .git/config files."""
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return None
-    m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", remote)
-    return m.group(1) if m else None
+    in_origin = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_origin = line.lower() == '[remote "origin"]'
+            continue
+        if in_origin and "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip().lower() == "url":
+                m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", v.strip())
+                return m.group(1) if m else None
+    return None
+
+
+def _resolve_git_config_file(resolved: Path) -> Path | None:
+    """Resolve the actual git config path for a standard repo or linked worktree."""
+    git_entry = resolved / ".git"
+    if git_entry.is_dir():
+        cfg = git_entry / "config"
+        return cfg if cfg.is_file() else None
+    if git_entry.is_file():
+        try:
+            first = git_entry.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+            if first.lower().startswith("gitdir:"):
+                raw_gd = first.split(":", 1)[1].strip()
+                gd = Path(raw_gd)
+                if not gd.is_absolute():
+                    gd = (resolved / gd).resolve()
+                commondir_f = gd / "commondir"
+                if commondir_f.is_file():
+                    cd_rel = commondir_f.read_text(encoding="utf-8", errors="replace").strip()
+                    cfg = (gd / cd_rel / "config").resolve()
+                    if cfg.is_file():
+                        return cfg
+                cfg = gd / "config"
+                if cfg.is_file():
+                    return cfg
+        except (OSError, IndexError):
+            return None
+    return None
+
+
+def _parse_github_slug(project_dir: Path) -> str | None:
+    try:
+        resolved = project_dir.resolve()
+    except OSError:
+        resolved = project_dir
+    key = str(resolved)
+    cfg_path = _resolve_git_config_file(resolved)
+    mtime_ns = 0
+    if cfg_path is not None:
+        try:
+            mtime_ns = cfg_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+
+    if mtime_ns:
+        with _SLUG_CACHE_LOCK:
+            cached = _SLUG_CACHE.get(key)
+            if cached and cached[0] == mtime_ns:
+                return cached[1]
+
+    slug: str | None = None
+    if cfg_path is not None:
+        slug = _parse_github_slug_from_git_config(cfg_path)
+    if slug is None:
+        # Fallback handles [include], insteadOf, or non-standard remote formatting
+        remote = run_cmd(["git", "-C", str(project_dir), "remote", "get-url", "origin"], timeout=3.0).strip()
+        if remote:
+            m = re.search(r"github\.com[:/]([^/]+/[^/.]+?)(?:\.git)?$", remote)
+            slug = m.group(1) if m else None
+
+    if mtime_ns:
+        with _SLUG_CACHE_LOCK:
+            if len(_SLUG_CACHE) > 256:
+                _SLUG_CACHE.clear()
+            _SLUG_CACHE[key] = (mtime_ns, slug)
+    return slug
 
 
 def _fetch_pr_product_spec_text(
@@ -1451,19 +1777,43 @@ def _fetch_pr_product_spec_text(
     head_sha: str,
 ) -> str:
     rel = f"docs/specs/{version}.md"
+    sha_clean = (head_sha or "").strip()
+    cache_key = ((slug or (str(project_dir.resolve()) if project_dir and project_dir.is_dir() else "")).lower(), version, sha_clean)
+    if sha_clean:
+        with _PR_SPEC_CACHE_LOCK:
+            cached_text = _PR_SPEC_CACHE.get(cache_key)
+        if cached_text is not None:
+            return cached_text
+
+    # Fast local git lookup at exact immutable head_sha (avoids 200ms+ GitHub API round-trip when fetched)
+    if sha_clean and project_dir and project_dir.is_dir() and is_git_repo(project_dir):
+        local_sha_out = run_cmd(["git", "-C", str(project_dir), "show", f"{sha_clean}:{rel}"], timeout=3.0)
+        if local_sha_out.strip():
+            with _PR_SPEC_CACHE_LOCK:
+                if len(_PR_SPEC_CACHE) >= _PR_SPEC_CACHE_MAX:
+                    _PR_SPEC_CACHE.clear()
+                _PR_SPEC_CACHE[cache_key] = local_sha_out
+            return local_sha_out
+
     if slug and shutil.which("gh"):
-        ref = head_sha or branch
+        ref = sha_clean or branch
         raw_b64 = run_cmd(
             ["gh", "api", f"repos/{slug}/contents/{rel}?ref={ref}", "--jq", ".content"],
             timeout=6.0,
         ).strip()
         if raw_b64:
             try:
-                return base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+                decoded = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+                if sha_clean and decoded.strip():
+                    with _PR_SPEC_CACHE_LOCK:
+                        if len(_PR_SPEC_CACHE) >= _PR_SPEC_CACHE_MAX:
+                            _PR_SPEC_CACHE.clear()
+                        _PR_SPEC_CACHE[cache_key] = decoded
+                return decoded
             except Exception:
                 pass
     if project_dir and project_dir.is_dir():
-        for ref in (head_sha, f"origin/{branch}", branch):
+        for ref in (sha_clean, f"origin/{branch}", branch):
             if not ref:
                 continue
             out = run_cmd(["git", "-C", str(project_dir), "show", f"{ref}:{rel}"], timeout=3.0)
@@ -1637,12 +1987,162 @@ def _annotate_prs_with_pipeline_state(payload: dict[str, Any], orch_dir: Path | 
 
 
 def _get_cached_github_prs(project_dir: Path, orch_dir: Path) -> dict[str, Any]:
-    key = str(project_dir.resolve())
+    slug = _parse_github_slug(project_dir) if project_dir.is_dir() else None
+    keys = [str(project_dir.resolve()).lower()]
+    if slug:
+        keys.insert(0, slug.lower())
+    cached = None
     with _PR_CACHE_LOCK:
-        cached = _PR_CACHE.get(key)
+        for k in keys:
+            if k in _PR_CACHE:
+                cached = _PR_CACHE[k]
+                break
     if cached:
         return _annotate_prs_with_pipeline_state(cached[1], orch_dir)
-    return {"checked_utc": None, "repo": _parse_github_slug(project_dir), "prs": [], "error": ""}
+    return {"checked_utc": None, "repo": slug, "prs": [], "error": ""}
+
+
+def _extract_version_from_text(raw: str) -> str | None:
+    if not raw:
+        return None
+    s = raw.strip().replace("\\", "/")
+    # 1. Explicit spec/impl branch pattern (handles pre-release versions like v0.2.0-rc1-impl-ARCH-001)
+    m = re.match(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+?)?)-(?:spec|impl)(?:-|$)", s)
+    if m:
+        return m.group(1)
+    # 2. Path with directory components (e.g. /orch/v0.2.0-rc1/ARCH-001.log or feat/v0.2.0-impl-ARCH-001)
+    if "/" in s:
+        parts = [p for p in s.split("/") if p]
+        for seg in parts:
+            bm = re.match(r"^(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+?)?)-(?:spec|impl)(?:-|$)", seg)
+            if bm:
+                return bm.group(1)
+        # Check parent directory segments only (skip leaf filename like v0.2.0-ARCH-001.log)
+        for seg in parts[:-1]:
+            if VERSION_DIR_RE.match(seg):
+                return seg
+        leaf = parts[-1]
+        if "." not in leaf or re.fullmatch(r"v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?", leaf) and not leaf.lower().endswith((".log", ".json", ".md", ".txt")):
+            if VERSION_DIR_RE.match(leaf):
+                return leaf
+        m_leaf = re.match(r"^(v\d+\.\d+\.\d+)-", leaf)
+        if m_leaf:
+            return m_leaf.group(1)
+        return None
+    # 3. Bare version string (including pre-release like v0.2.0-rc1)
+    if VERSION_DIR_RE.match(s) and not s.lower().endswith((".log", ".json", ".md", ".txt")):
+        return s
+    # 4. Fallback for arbitrary prefixed branch/filename like v0.2.0-feature
+    m2 = re.match(r"^(v\d+\.\d+\.\d+)-", s)
+    if m2:
+        return m2.group(1)
+    return None
+
+
+def _meta_matches_version(meta: dict[str, Any], version: str) -> bool:
+    """Return True if an active/*.json metadata object belongs to `version` (or has no version info)."""
+    if not version or version == "default":
+        return True
+    meta_ver = str(meta.get("version") or "").strip()
+    if meta_ver:
+        return meta_ver == version
+    br_ver = _extract_version_from_text(str(meta.get("branch") or ""))
+    if br_ver:
+        return br_ver == version
+    log_ver = _extract_version_from_text(str(meta.get("log_file") or ""))
+    if log_ver:
+        return log_ver == version
+    return True
+
+
+def _register_launched_proc(
+    orch_dir: Path,
+    version: str,
+    stage_id: str,
+    proc: subprocess.Popen[Any],
+    *,
+    role: str = "",
+) -> None:
+    """Track an in-flight spawned pipeline/stage subprocess and reap it cleanly upon exit."""
+    key = (str(orch_dir.resolve()), version, stage_id)
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = proc.pid
+    entry = {
+        "pid": proc.pid,
+        "pgid": pgid,
+        "proc": proc,
+        "stage_id": stage_id,
+        "version": version,
+        "role": role,
+        "started_ts": time.time(),
+    }
+    with _LAUNCH_LOCK:
+        _ACTIVE_LAUNCHES[key] = entry
+
+    def _reap() -> None:
+        try:
+            proc.wait()
+        except Exception:
+            pass
+        with _LAUNCH_LOCK:
+            cur = _ACTIVE_LAUNCHES.get(key)
+            if cur is entry:
+                _ACTIVE_LAUNCHES.pop(key, None)
+        with _CACHE_LOCK:
+            _CACHE.clear()
+
+    threading.Thread(target=_reap, daemon=True).start()
+
+
+def _get_live_launched_pid(orch_dir: Path, version: str, stage_ids: list[str] | set[str]) -> int | None:
+    """Return a live PID from the in-memory launch registry for any of `stage_ids`."""
+    orch_key = str(orch_dir.resolve())
+    with _LAUNCH_LOCK:
+        for sid in stage_ids:
+            entry = _ACTIVE_LAUNCHES.get((orch_key, version, sid))
+            if not entry:
+                continue
+            proc = entry.get("proc")
+            pid = entry.get("pid")
+            if proc is not None and proc.poll() is not None:
+                _ACTIVE_LAUNCHES.pop((orch_key, version, sid), None)
+                continue
+            if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                return pid
+            _ACTIVE_LAUNCHES.pop((orch_key, version, sid), None)
+    return None
+
+
+def _terminate_launched_procs(
+    orch_dir: Path,
+    version: str | None = None,
+    stage_ids: set[str] | None = None,
+) -> list[str]:
+    """Terminate matching server-tracked launched processes (covers startup window & STAGE1-GATES)."""
+    orch_key = str(orch_dir.resolve())
+    targets: list[tuple[tuple[str, str, str], dict[str, Any]]] = []
+    with _LAUNCH_LOCK:
+        for k, entry in list(_ACTIVE_LAUNCHES.items()):
+            k_orch, k_ver, k_sid = k
+            if k_orch != orch_key:
+                continue
+            if version and k_ver != version:
+                continue
+            if stage_ids is not None and k_sid not in stage_ids:
+                continue
+            targets.append((k, entry))
+            _ACTIVE_LAUNCHES.pop(k, None)
+
+    stopped: list[str] = []
+    for (_, _, sid), entry in targets:
+        proc = entry.get("proc")
+        if proc is not None and proc.poll() is not None:
+            continue
+        if _terminate_pgid_or_pid(entry.get("pgid"), entry.get("pid")):
+            stopped.append(sid)
+    return stopped
 
 
 def start_pipeline_run(
@@ -1664,57 +2164,96 @@ def start_pipeline_run(
 
     ver_dir = orch_dir / version
     ver_dir.mkdir(parents=True, exist_ok=True)
-    existing = safe_read_json(ver_dir / "pipeline-state.json") or {}
-    rpid = existing.get("runner_pid")
-    if existing.get("status") == "running" and isinstance(rpid, int) and pid_alive(rpid):
-        return HTTPStatus.CONFLICT, {"error": f"Pipeline already running for {version} (pid={rpid})."}
+    role_defaults = get_role_defaults(project_dir)
 
-    existing_ov = safe_read_json(ver_dir / "run-overrides.json") or {}
-    merged_roles: dict[str, Any] = {}
-    if isinstance(existing_ov, dict) and isinstance(existing_ov.get("roles"), dict):
-        for rk, rv in existing_ov["roles"].items():
-            if isinstance(rv, dict):
+    with _LAUNCH_LOCK:
+        existing = safe_read_json(ver_dir / "pipeline-state.json") or {}
+        rpid = existing.get("runner_pid")
+        if existing.get("status") == "running" and isinstance(rpid, int) and pid_alive(rpid):
+            return HTTPStatus.CONFLICT, {"error": f"Pipeline already running for {version} (pid={rpid})."}
+
+        launched_pid = _get_live_launched_pid(
+            orch_dir,
+            version,
+            ["__PIPELINE__", "PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"],
+        )
+        if launched_pid is not None:
+            return HTTPStatus.CONFLICT, {"error": f"Pipeline already running for {version} (pid={launched_pid})."}
+
+        active_dir = orch_dir / "active"
+        if active_dir.is_dir():
+            for primary_sid in ("PRODUCT-MANAGER", "PM-COLD-REVIEW", "SOFTWARE-ARCHITECT", "ARCHITECT-COLD-REVIEW", "ORCHESTRATOR"):
+                ameta = safe_read_json(active_dir / f"{primary_sid}.json")
+                if isinstance(ameta, dict) and _meta_matches_version(ameta, version):
+                    apid = ameta.get("pid")
+                    if isinstance(apid, int) and apid > 0 and pid_alive(apid):
+                        return HTTPStatus.CONFLICT, {
+                            "error": f"Pipeline stage {primary_sid} is already running for {version} (pid={apid})."
+                        }
+
+        existing_ov = safe_read_json(ver_dir / "run-overrides.json") or {}
+        existing_sources = (
+            existing_ov.get("sources") if isinstance(existing_ov, dict) and isinstance(existing_ov.get("sources"), dict) else {}
+        )
+        merged_roles: dict[str, Any] = {}
+        if isinstance(existing_ov, dict) and isinstance(existing_ov.get("roles"), dict):
+            for rk, rv in existing_ov["roles"].items():
+                if not isinstance(rv, dict):
+                    continue
+                if str(existing_sources.get(rk) or "custom").strip().lower() == "default":
+                    continue
                 merged_roles[rk] = dict(rv)
-    if isinstance(overrides, dict):
-        for rk, rv in overrides.items():
-            if isinstance(rv, dict):
-                merged_roles[rk] = dict(rv)
+        if isinstance(overrides, dict):
+            for rk, rv in overrides.items():
+                if not isinstance(rv, dict):
+                    continue
+                norm_rk = PIPELINE_ROLE_ALIASES.get(str(rk).strip().lower(), rk)
+                if _matches_role_default(rv, role_defaults.get(norm_rk)):
+                    merged_roles.pop(norm_rk, None)
+                    continue
+                merged_roles[norm_rk] = dict(rv)
 
-    ov_path = ver_dir / "ui-overrides.json"
-    ov_path.write_text(json.dumps({"roles": merged_roles}, indent=2) + "\n", encoding="utf-8")
+        ov_path = ver_dir / "ui-overrides.json"
+        tmp_ov = _unique_tmp_path(ov_path)
+        tmp_ov.write_text(json.dumps({"roles": merged_roles}, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_ov, ov_path)
 
-    cmd = [
-        sys.executable,
-        str(pipeline_script),
-        "run",
-        "--repo-root",
-        str(project_dir),
-        "--version",
-        version,
-        "--branch",
-        branch or f"{version}-spec",
-        "--overrides-json",
-        str(ov_path),
-    ]
-    if pr_number:
-        cmd.extend(["--pr", str(pr_number)])
-    if head_sha:
-        cmd.extend(["--head-sha", head_sha])
-    if skip_architect:
-        cmd.append("--skip-architect")
+        cmd = [
+            sys.executable,
+            str(pipeline_script),
+            "run",
+            "--repo-root",
+            str(project_dir),
+            "--version",
+            version,
+            "--branch",
+            branch or f"{version}-spec",
+            "--overrides-json",
+            str(ov_path),
+        ]
+        if pr_number:
+            cmd.extend(["--pr", str(pr_number)])
+        if head_sha:
+            cmd.extend(["--head-sha", head_sha])
+        if skip_architect:
+            cmd.append("--skip-architect")
 
-    runner_log = ver_dir / "pipeline-runner.log"
-    fh = runner_log.open("a", encoding="utf-8")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(project_dir),
-        stdin=subprocess.DEVNULL,
-        stdout=fh,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        close_fds=True,
-    )
-    fh.close()
+        runner_log = ver_dir / "pipeline-runner.log"
+        fh = runner_log.open("a", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(project_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                env=_clean_pi_child_env(),
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            fh.close()
+        _register_launched_proc(orch_dir, version, "__PIPELINE__", proc)
 
     with _CACHE_LOCK:
         _CACHE.clear()
@@ -1817,7 +2356,7 @@ def clear_run_overrides(
             if "sources" in existing or fname == "run-overrides.json":
                 payload["sources"] = sources_map
             payload["updated_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            tmp = fp.with_suffix(".json.tmp." + str(os.getpid()))
+            tmp = _unique_tmp_path(fp)
             tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, fp)
 
@@ -1865,14 +2404,30 @@ def _live_role_keys_for_version(orch_dir: Path, version: str) -> set[str]:
             meta = safe_read_json(af)
             if not isinstance(meta, dict):
                 continue
-            if version and meta.get("version") and str(meta.get("version")) != version:
+            if not _meta_matches_version(meta, version):
                 continue
             pid = meta.get("pid")
             if isinstance(pid, int) and pid > 0 and pid_alive(pid):
                 sid = str(meta.get("ticket_id") or af.stem)
-                for rk in stage_to_roles.get(sid, ()):
+                mapped_sid = match_post_impl_stage(sid, version) or sid
+                for rk in stage_to_roles.get(mapped_sid, ()):
                     live_roles.add(rk)
                 rk = PIPELINE_ROLE_ALIASES.get(str(meta.get("role") or "").strip().lower())
+                if rk:
+                    live_roles.add(rk)
+    orch_key = str(orch_dir.resolve())
+    with _LAUNCH_LOCK:
+        for (k_orch, k_ver, k_sid), entry in list(_ACTIVE_LAUNCHES.items()):
+            if k_orch != orch_key or k_ver != version:
+                continue
+            pid = entry.get("pid")
+            if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                if k_sid == "__PIPELINE__":
+                    return {"*"}
+                mapped_sid = match_post_impl_stage(k_sid, version) or k_sid
+                for rk in stage_to_roles.get(mapped_sid, ()):
+                    live_roles.add(rk)
+                rk = PIPELINE_ROLE_ALIASES.get(str(entry.get("role") or "").strip().lower())
                 if rk:
                     live_roles.add(rk)
     return live_roles
@@ -1975,7 +2530,7 @@ def save_run_overrides(
             "roles": roles_map,
             "sources": sources_map,
         }
-        tmp = ov_path.with_suffix(".json.tmp." + str(os.getpid()))
+        tmp = _unique_tmp_path(ov_path)
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, ov_path)
 
@@ -2027,7 +2582,11 @@ def _terminate_pgid_or_pid(pgid: Any, pid: Any) -> bool:
     return sent
 
 
-def _terminate_active_files(orch_dir: Path, stage_ids: set[str] | None = None) -> list[str]:
+def _terminate_active_files(
+    orch_dir: Path,
+    stage_ids: set[str] | None = None,
+    version: str | None = None,
+) -> list[str]:
     """Ensure active/<tid>.json processes are terminated and replaced with .exit.json markers."""
     active_dir = orch_dir / "active"
     stopped_ids: list[str] = []
@@ -2043,6 +2602,8 @@ def _terminate_active_files(orch_dir: Path, stage_ids: set[str] | None = None) -
         tid = str(meta.get("ticket_id") or mf.stem)
         if stage_ids is not None and tid not in stage_ids and mf.stem not in stage_ids:
             continue
+        if version and not _meta_matches_version(meta, version):
+            continue
         _terminate_pgid_or_pid(meta.get("pgid"), meta.get("pid"))
         log_file = str(meta.get("log_file") or "")
         if log_file and Path(log_file).is_file():
@@ -2053,7 +2614,7 @@ def _terminate_active_files(orch_dir: Path, stage_ids: set[str] | None = None) -
                 pass
         exit_path = active_dir / f"{tid}.exit.json"
         try:
-            tmp = exit_path.with_suffix(".json.tmp." + str(os.getpid()))
+            tmp = _unique_tmp_path(exit_path)
             tmp.write_text(
                 json.dumps(
                     {
@@ -2076,39 +2637,6 @@ def _terminate_active_files(orch_dir: Path, stage_ids: set[str] | None = None) -
     return stopped_ids
 
 
-def _find_live_stage_pid(orch_dir: Path, version: str, stage_id: str) -> int | None:
-    """Return a live PID if `stage_id` (or its nested cold review / active pipeline runner) is already running."""
-    check_ids = [stage_id]
-    if stage_id == "PRODUCT-MANAGER":
-        check_ids.append("PM-COLD-REVIEW")
-    elif stage_id == "SOFTWARE-ARCHITECT":
-        check_ids.append("ARCHITECT-COLD-REVIEW")
-
-    active_dir = orch_dir / "active"
-    if active_dir.is_dir():
-        for sid in check_ids:
-            meta = safe_read_json(active_dir / f"{sid}.json")
-            if isinstance(meta, dict):
-                pid = meta.get("pid")
-                if isinstance(pid, int) and pid > 0 and pid_alive(pid):
-                    return pid
-
-    pstate = safe_read_json(orch_dir / version / "pipeline-state.json")
-    if isinstance(pstate, dict):
-        stages = pstate.get("stages") or {}
-        for sid in check_ids:
-            st_obj = stages.get(sid)
-            if isinstance(st_obj, dict) and st_obj.get("status") == "running":
-                pid = st_obj.get("pid")
-                if isinstance(pid, int) and pid > 0 and pid_alive(pid):
-                    return pid
-        if pstate.get("status") == "running" and stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
-            rpid = pstate.get("runner_pid")
-            if isinstance(rpid, int) and rpid > 0 and pid_alive(rpid):
-                return rpid
-    return None
-
-
 def _stage_reset_id_set(stage_id: str, version: str) -> list[str]:
     ids = [stage_id]
     if stage_id == "PRODUCT-MANAGER":
@@ -2116,14 +2644,182 @@ def _stage_reset_id_set(stage_id: str, version: str) -> list[str]:
     elif stage_id == "SOFTWARE-ARCHITECT":
         ids.append("ARCHITECT-COLD-REVIEW")
     elif stage_id == "REVIEW-DESIGN":
-        ids.extend([f"DESIGN-REVIEW-{version}", f"REVIEW-DESIGN-{version}"])
+        ids.extend([f"DESIGN-REVIEW-{version}", f"REVIEW-DESIGN-{version}", "DESIGN-REVIEW"])
     elif stage_id == "REVIEW-ART":
-        ids.extend([f"ART-REVIEW-{version}", f"REVIEW-ART-{version}"])
+        ids.extend([f"ART-REVIEW-{version}", f"REVIEW-ART-{version}", "ART-REVIEW"])
     elif stage_id == "CODE-REVIEW":
         ids.append(f"CODE-REVIEW-{version}")
     elif stage_id == "STAGE1-GATES":
-        ids.extend([f"QUALITY-GATES-{version}", f"STAGE1-GATES-{version}"])
+        ids.extend([f"QUALITY-GATES-{version}", f"STAGE1-GATES-{version}", "QUALITY-GATES"])
+    elif stage_id == "RELEASE-LOCK":
+        ids.extend([f"RELEASE-LOCK-{version}", f"RELEASE-GATE-{version}", "RELEASE-GATE"])
     return ids
+
+
+def _terminate_pid_tree(pid: int) -> bool:
+    """Terminate a process and its process group (when isolated from this server's PGID)."""
+    if pid <= 0:
+        return False
+    pgid: int | None = None
+    try:
+        cand_pgid = os.getpgid(pid)
+        if cand_pgid > 0 and cand_pgid != os.getpgid(os.getpid()):
+            pgid = cand_pgid
+    except OSError:
+        pgid = None
+    return _terminate_pgid_or_pid(pgid, pid)
+
+
+def _parse_pipeline_cli_tokens(cmd: str) -> tuple[str, dict[str, str], str] | None:
+    """Parse a `pipeline.py` command line into `(subcommand, flags_map, script_token)` using exact tokens."""
+    if "pipeline.py" not in cmd:
+        return None
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    script_idx = -1
+    for i, tok in enumerate(tokens):
+        if tok == "pipeline.py" or tok.endswith("/pipeline.py") or tok.endswith("\\pipeline.py"):
+            script_idx = i
+            break
+    if script_idx < 0 or script_idx + 1 >= len(tokens):
+        return None
+    subcmd = tokens[script_idx + 1]
+    flags: dict[str, str] = {}
+    i = script_idx + 2
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.startswith("--"):
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                flags[k] = v
+            elif i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
+                flags[tok] = tokens[i + 1]
+                i += 1
+            else:
+                flags[tok] = "1"
+        i += 1
+    return subcmd, flags, tokens[script_idx]
+
+
+def _find_live_ps_stage_pid(
+    project_dir: Path | None,
+    version: str,
+    stage_id: str,
+    live_procs: list[dict[str, Any]] | None = None,
+    pipeline_state: dict[str, Any] | None = None,
+) -> int | None:
+    """Detect a running `pipeline.py stage-start` / `pipeline.py run` process matching exact `(project, version, stage_id)`."""
+    if not version:
+        return None
+    procs = live_procs if live_procs is not None else get_live_processes(project_dir.name if project_dir else "")
+    if not procs:
+        return None
+    repo_resolved = str(project_dir.resolve()) if project_dir is not None else ""
+    repo_raw = str(project_dir) if project_dir is not None else ""
+    stage_aliases = set(_stage_reset_id_set(stage_id, version))
+    pm_terminal = False
+    if stage_id == "PRODUCT-MANAGER" and isinstance(pipeline_state, dict):
+        pm_st = str(((pipeline_state.get("stages") or {}).get("PRODUCT-MANAGER") or {}).get("status") or "")
+        pm_terminal = pm_st in ("completed", "skipped", "failed")
+
+    for p in procs:
+        cmd = str(p.get("_full_cmd") or p.get("cmd") or "")
+        parsed = _parse_pipeline_cli_tokens(cmd)
+        if parsed is None:
+            continue
+        subcmd, flags, script_tok = parsed
+        if subcmd not in ("stage-start", "run"):
+            continue
+        if flags.get("--version") != version:
+            continue
+        if repo_raw:
+            flag_root = flags.get("--repo-root") or ""
+            matched_repo = False
+            if flag_root:
+                try:
+                    matched_repo = (flag_root == repo_raw) or (str(Path(flag_root).resolve()) == repo_resolved)
+                except OSError:
+                    matched_repo = flag_root == repo_raw
+            else:
+                try:
+                    script_p = Path(script_tok).resolve()
+                    matched_repo = str(script_p).startswith(repo_resolved + os.sep)
+                except OSError:
+                    matched_repo = False
+            if not matched_repo:
+                continue
+
+        is_match = False
+        if subcmd == "stage-start":
+            is_match = flags.get("--stage") in stage_aliases
+        elif subcmd == "run" and stage_id == "PRODUCT-MANAGER" and not pm_terminal:
+            if "--skip-pm" not in flags and "--skip-architect" not in flags:
+                is_match = True
+        if is_match:
+            pid = p.get("pid")
+            if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                return pid
+    return None
+
+
+def _find_live_stage_pid(
+    orch_dir: Path,
+    version: str,
+    stage_id: str,
+    project_dir: Path | None = None,
+    check_ps: bool = False,
+) -> int | None:
+    """Return a live PID if `stage_id` (or its mapped alias / nested cold review / active runner) is already running."""
+    check_ids = _stage_reset_id_set(stage_id, version)
+
+    launch_check_ids = list(check_ids)
+    if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "RELEASE-LOCK"):
+        launch_check_ids.append("__PIPELINE__")
+    if stage_id == "RELEASE-LOCK":
+        launch_check_ids.append("ORCHESTRATOR")
+    elif stage_id == "ORCHESTRATOR":
+        launch_check_ids.append("RELEASE-LOCK")
+
+    launched_pid = _get_live_launched_pid(orch_dir, version, launch_check_ids)
+    if launched_pid is not None:
+        return launched_pid
+
+    active_dir = orch_dir / "active"
+    if active_dir.is_dir():
+        active_check_ids = list(check_ids)
+        if stage_id == "RELEASE-LOCK" and "ORCHESTRATOR" not in active_check_ids:
+            active_check_ids.append("ORCHESTRATOR")
+        for sid in active_check_ids:
+            meta = safe_read_json(active_dir / f"{sid}.json")
+            if isinstance(meta, dict) and _meta_matches_version(meta, version):
+                pid = meta.get("pid")
+                if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                    return pid
+
+    pstate = safe_read_json(orch_dir / version / "pipeline-state.json")
+    if isinstance(pstate, dict):
+        stages = pstate.get("stages") or {}
+        state_check_ids = list(check_ids)
+        if stage_id == "RELEASE-LOCK" and "ORCHESTRATOR" not in state_check_ids:
+            state_check_ids.append("ORCHESTRATOR")
+        for sid in state_check_ids:
+            st_obj = stages.get(sid)
+            if isinstance(st_obj, dict) and st_obj.get("status") == "running":
+                pid = st_obj.get("pid")
+                if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+                    return pid
+        if pstate.get("status") == "running" and stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "RELEASE-LOCK"):
+            rpid = pstate.get("runner_pid")
+            if isinstance(rpid, int) and rpid > 0 and pid_alive(rpid):
+                return rpid
+
+    if check_ps:
+        ps_pid = _find_live_ps_stage_pid(project_dir, version, stage_id, pipeline_state=pstate if isinstance(pstate, dict) else None)
+        if ps_pid is not None:
+            return ps_pid
+    return None
 
 
 def _role_keys_for_stage(
@@ -2182,16 +2878,29 @@ def _reset_stage_fallback(
     removed_worktrees: list[str] = []
     cleared_overrides: list[str] = []
 
-    # 1. Stop active processes & remove active/<id>.json + active/<id>.exit.json
-    _terminate_active_files(orch_dir, stage_ids=id_set)
+    # 1. Stop active processes & remove version-matching active/<id>.json + active/<id>.exit.json
+    launch_kill_ids = set(id_set)
+    if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "RELEASE-LOCK"):
+        launch_kill_ids.add("__PIPELINE__")
+    if stage_id == "RELEASE-LOCK":
+        launch_kill_ids.add("ORCHESTRATOR")
+    _terminate_launched_procs(orch_dir, version=version, stage_ids=launch_kill_ids)
+    _terminate_active_files(orch_dir, stage_ids=id_set, version=version)
+    ps_pid = _find_live_ps_stage_pid(project_dir, version, stage_id)
+    if ps_pid is not None:
+        _terminate_pid_tree(ps_pid)
     active_dir = orch_dir / "active"
     if active_dir.is_dir():
         for sid in ids:
             for fname in (f"{sid}.json", f"{sid}.exit.json"):
                 fp = active_dir / fname
-                if fp.is_file():
-                    fp.unlink(missing_ok=True)
-                    removed_files.append(f"active/{fname}")
+                if not fp.is_file():
+                    continue
+                fmeta = safe_read_json(fp)
+                if isinstance(fmeta, dict) and not _meta_matches_version(fmeta, version):
+                    continue
+                fp.unlink(missing_ok=True)
+                removed_files.append(f"active/{fname}")
 
     # 2. Reset pipeline-state.json entry if present
     ver_dir = orch_dir / version
@@ -2203,9 +2912,11 @@ def _reset_stage_fallback(
             stage_was_running = any(
                 isinstance(stages.get(sid), dict) and stages[sid].get("status") == "running" for sid in ids
             )
+            mutated_state = False
             for sid in ids:
                 st_obj = stages.get(sid)
                 if isinstance(st_obj, dict):
+                    mutated_state = True
                     _terminate_pgid_or_pid(st_obj.get("pgid"), st_obj.get("pid"))
                     st_obj["status"] = "pending"
                     st_obj["pid"] = None
@@ -2216,10 +2927,10 @@ def _reset_stage_fallback(
                         st_obj["handoff_note"] = ""
                     if "run_id" in st_obj:
                         st_obj["run_id"] = ""
-            if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR"):
+            if mutated_state or stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "RELEASE-LOCK"):
                 rpid = state.get("runner_pid")
                 if stage_was_running and isinstance(rpid, int) and rpid > 0 and pid_alive(rpid):
-                    _terminate_pgid_or_pid(None, rpid)
+                    _terminate_pid_tree(rpid)
                 any_progressed = any(
                     isinstance(v, dict) and v.get("status") not in ("pending", "skipped", "", None)
                     for v in stages.values()
@@ -2232,7 +2943,7 @@ def _reset_stage_fallback(
                         state["status"] = "completed"
                         state["error"] = ""
                     state["updated_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    tmp = sp.with_suffix(".json.tmp." + str(os.getpid()))
+                    tmp = _unique_tmp_path(sp)
                     tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
                     os.replace(tmp, sp)
 
@@ -2257,7 +2968,7 @@ def _reset_stage_fallback(
                         fp.unlink(missing_ok=True)
                         removed_files.append(f"briefs/{fp.name}")
 
-    # 4. Clean up isolated ticket/spec worktree & unmerged ticket branch
+    # 4. Clean up isolated ticket/spec/review worktrees & unmerged stage branches
     if is_git_repo(project_dir):
         if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT"):
             other = "SOFTWARE-ARCHITECT" if stage_id == "PRODUCT-MANAGER" else "PRODUCT-MANAGER"
@@ -2269,14 +2980,30 @@ def _reset_stage_fallback(
                         shutil.rmtree(spec_wt, ignore_errors=True)
                     run_cmd(["git", "-C", str(project_dir), "worktree", "prune"], timeout=15.0)
                     removed_worktrees.append(str(spec_wt))
-        elif stage_id != "ORCHESTRATOR":
-            branch_name = f"{version}-impl-{stage_id}"
-            wt_cands = [(project_dir.parent / f"twom-{stage_id}").resolve()]
-            for wt in get_worktrees(project_dir):
-                if wt.get("branch") == branch_name and wt.get("path"):
-                    wp = Path(wt["path"]).resolve()
-                    if wp != project_dir.resolve() and wp not in wt_cands:
-                        wt_cands.append(wp)
+        elif stage_id not in ("ORCHESTRATOR", "RELEASE-LOCK"):
+            branch_names = {f"{version}-impl-{sid}" for sid in ids}
+            if stage_id == "CODE-REVIEW":
+                branch_names.add(f"{version}-impl-code-review")
+            protected_branches = {"main", "master", f"{version}-spec", f"{version}-impl"}
+            all_wts = get_worktrees(project_dir)
+            wt_branch_by_path: dict[Path, str] = {}
+            for wt in all_wts:
+                if wt.get("path"):
+                    wt_branch_by_path[Path(wt["path"]).resolve()] = str(wt.get("branch") or "")
+            wt_cands: list[Path] = []
+            for sid in ids:
+                cand = (project_dir.parent / f"twom-{sid}").resolve()
+                if cand == project_dir.resolve() or cand in wt_cands:
+                    continue
+                # Guard: never delete an unversioned worktree currently checked out on another version's branch
+                cand_br = wt_branch_by_path.get(cand, "")
+                cand_ver = _extract_version_from_text(cand_br) if cand_br else None
+                if cand_ver and cand_ver != version:
+                    continue
+                wt_cands.append(cand)
+            for wp, wbr in wt_branch_by_path.items():
+                if wbr in branch_names and wp != project_dir.resolve() and wp not in wt_cands:
+                    wt_cands.append(wp)
             for wp in wt_cands:
                 if wp.exists() and wp != project_dir.resolve():
                     run_cmd(["git", "-C", str(project_dir), "worktree", "remove", "--force", str(wp)], timeout=30.0)
@@ -2284,8 +3011,9 @@ def _reset_stage_fallback(
                         shutil.rmtree(wp, ignore_errors=True)
                     removed_worktrees.append(str(wp))
             run_cmd(["git", "-C", str(project_dir), "worktree", "prune"], timeout=15.0)
-            if branch_name not in ("main", f"{version}-spec", f"{version}-impl"):
-                run_cmd(["git", "-C", str(project_dir), "branch", "-D", branch_name], timeout=15.0)
+            for bname in sorted(branch_names):
+                if bname not in protected_branches:
+                    run_cmd(["git", "-C", str(project_dir), "branch", "-D", bname], timeout=15.0)
 
     # 5. Clear any per-run model overrides for this stage (and nested cold-review stage) back to defaults
     role_keys = _role_keys_for_stage(project_dir, orch_dir, version, stage_id, role=role)
@@ -2329,47 +3057,54 @@ def run_stage_action(
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid stage_id: {stage_id}"}
 
     if action == "reset":
-        proc = subprocess.run(
-            [
-                sys.executable,
-                str(pipeline_script),
-                "stage-reset",
-                "--repo-root",
-                str(project_dir),
-                "--version",
-                version,
-                "--stage",
-                stage_id,
-            ],
-            cwd=str(project_dir),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        data: dict[str, Any] = {}
-        if proc.returncode == 0:
-            try:
-                parsed = json.loads(proc.stdout)
-                if isinstance(parsed, dict):
-                    data = parsed
-            except json.JSONDecodeError:
-                pass
-        # Always run server-side fallback sweep to guarantee clean reset even on older branches
-        fb = _reset_stage_fallback(project_dir, orch_dir, version, stage_id, role=role)
-        if not data:
-            data = fb
-        else:
-            data["removed_files"] = sorted(set((data.get("removed_files") or []) + (fb.get("removed_files") or [])))
-            data["removed_worktrees"] = sorted(set((data.get("removed_worktrees") or []) + (fb.get("removed_worktrees") or [])))
-            data["cleared_overrides"] = sorted(set((data.get("cleared_overrides") or []) + (fb.get("cleared_overrides") or [])))
-        data["reset"] = True
-        data["action"] = "reset"
-        with _CACHE_LOCK:
-            _CACHE.clear()
-        return HTTPStatus.OK, data
+        reset_key = (str(orch_dir.resolve()), version, stage_id)
+        with _LAUNCH_LOCK:
+            _RESETTING_STAGES.add(reset_key)
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(pipeline_script),
+                    "stage-reset",
+                    "--repo-root",
+                    str(project_dir),
+                    "--version",
+                    version,
+                    "--stage",
+                    stage_id,
+                ],
+                cwd=str(project_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            data: dict[str, Any] = {}
+            if proc.returncode == 0:
+                try:
+                    parsed = json.loads(proc.stdout)
+                    if isinstance(parsed, dict):
+                        data = parsed
+                except json.JSONDecodeError:
+                    pass
+            # Always run server-side fallback sweep to guarantee clean reset even on older branches
+            fb = _reset_stage_fallback(project_dir, orch_dir, version, stage_id, role=role)
+            if not data:
+                data = fb
+            else:
+                data["removed_files"] = sorted(set((data.get("removed_files") or []) + (fb.get("removed_files") or [])))
+                data["removed_worktrees"] = sorted(set((data.get("removed_worktrees") or []) + (fb.get("removed_worktrees") or [])))
+                data["cleared_overrides"] = sorted(set((data.get("cleared_overrides") or []) + (fb.get("cleared_overrides") or [])))
+            data["reset"] = True
+            data["action"] = "reset"
+            with _CACHE_LOCK:
+                _CACHE.clear()
+            return HTTPStatus.OK, data
+        finally:
+            with _LAUNCH_LOCK:
+                _RESETTING_STAGES.discard(reset_key)
 
     if action == "stop":
         proc = subprocess.run(
@@ -2392,41 +3127,36 @@ def run_stage_action(
             timeout=20,
             check=False,
         )
+        # Safety net runs even if pipeline.py stage-stop failed (older branch / startup window / STAGE1-GATES)
+        cleanup_ids = set(_stage_reset_id_set(stage_id, version))
+        if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "RELEASE-LOCK"):
+            cleanup_ids.add("__PIPELINE__")
+        if stage_id == "RELEASE-LOCK":
+            cleanup_ids.add("ORCHESTRATOR")
+        launched_stopped = _terminate_launched_procs(orch_dir, version=version, stage_ids=cleanup_ids)
+        extra_stopped = _terminate_active_files(orch_dir, stage_ids=cleanup_ids, version=version)
+        ps_pid = _find_live_ps_stage_pid(project_dir, version, stage_id)
+        if ps_pid is not None and _terminate_pid_tree(ps_pid):
+            launched_stopped.append(stage_id)
         with _CACHE_LOCK:
             _CACHE.clear()
-        if proc.returncode != 0:
+        if proc.returncode != 0 and not extra_stopped and not launched_stopped:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": proc.stderr.strip() or proc.stdout.strip() or "Stage stop failed"}
         try:
             data = json.loads(proc.stdout)
         except json.JSONDecodeError:
             data = {"stopped": True, "version": version, "stage": stage_id}
-        # Safety net: guarantee active/<stage_id>.json (and nested cold review) is terminated even on older branches
-        cleanup_ids = {stage_id}
-        if stage_id == "PRODUCT-MANAGER":
-            cleanup_ids.add("PM-COLD-REVIEW")
-        elif stage_id == "SOFTWARE-ARCHITECT":
-            cleanup_ids.add("ARCHITECT-COLD-REVIEW")
-        extra_stopped = _terminate_active_files(orch_dir, stage_ids=cleanup_ids)
-        if extra_stopped:
+        if extra_stopped or launched_stopped:
             data["stopped"] = True
-            data["cleaned_active"] = extra_stopped
-        with _CACHE_LOCK:
-            _CACHE.clear()
+            if extra_stopped:
+                data["cleaned_active"] = extra_stopped
+            if launched_stopped:
+                data["stopped_launched"] = sorted(set(launched_stopped))
         data["action"] = "stop"
         return HTTPStatus.OK, data
 
-    # action in ("start", "resume"): reject duplicate launches if the stage is already running
-    live_pid = _find_live_stage_pid(orch_dir, version, stage_id)
-    if live_pid is not None:
-        return HTTPStatus.CONFLICT, {
-            "error": f"Stage {stage_id} is already running (PID {live_pid}). Stop it first before starting again.",
-            "already_running": True,
-            "pid": live_pid,
-            "stage": stage_id,
-            "version": version,
-        }
-
-    # Only persist/forward model overrides when they actually differ from the role's current default
+    # action in ("start", "resume"): perform potentially slow `ps` probe outside _LAUNCH_LOCK,
+    # then perform atomic fast check-and-spawn under _LAUNCH_LOCK.
     role_defaults = get_role_defaults(project_dir)
     norm_role = PIPELINE_ROLE_ALIASES.get(role.strip().lower()) if role else None
     req_cfg = {
@@ -2435,56 +3165,89 @@ def run_stage_action(
         if v
     }
     matches_default = bool(norm_role and req_cfg and _matches_role_default(req_cfg, role_defaults.get(norm_role)))
-    if role and req_cfg:
-        if not matches_default:
-            save_run_overrides(
-                orch_dir,
-                version,
-                {role: {"provider": provider, "model": model, "thinking": thinking}},
-                role_defaults=role_defaults,
-            )
 
-    ver_dir = orch_dir / version
-    ver_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        sys.executable,
-        str(pipeline_script),
-        "stage-start",
-        "--repo-root",
-        str(project_dir),
-        "--version",
+    ps_pstate = safe_read_json(orch_dir / version / "pipeline-state.json")
+    ps_live_pid = _find_live_ps_stage_pid(
+        project_dir,
         version,
-        "--stage",
         stage_id,
-        "--mode",
-        action,
-    ]
-    if branch:
-        cmd.extend(["--branch", branch])
-    if pr_number:
-        cmd.extend(["--pr", str(pr_number)])
-    if role:
-        cmd.extend(["--role", role])
-    if not matches_default:
-        if provider:
-            cmd.extend(["--provider", provider])
-        if model:
-            cmd.extend(["--model", model])
-        if thinking:
-            cmd.extend(["--thinking", thinking])
-
-    runner_log = ver_dir / f"stage-action-{stage_id}.log"
-    fh = runner_log.open("a", encoding="utf-8")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(project_dir),
-        stdin=subprocess.DEVNULL,
-        stdout=fh,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-        close_fds=True,
+        pipeline_state=ps_pstate if isinstance(ps_pstate, dict) else None,
     )
-    fh.close()
+    if ps_live_pid is not None:
+        return HTTPStatus.CONFLICT, {
+            "error": f"Stage {stage_id} is already running (PID {ps_live_pid}). Stop it first before starting again.",
+            "already_running": True,
+            "pid": ps_live_pid,
+            "stage": stage_id,
+            "version": version,
+        }
+
+    with _LAUNCH_LOCK:
+        live_pid = _find_live_stage_pid(orch_dir, version, stage_id, project_dir=project_dir, check_ps=False)
+        if live_pid is not None:
+            return HTTPStatus.CONFLICT, {
+                "error": f"Stage {stage_id} is already running (PID {live_pid}). Stop it first before starting again.",
+                "already_running": True,
+                "pid": live_pid,
+                "stage": stage_id,
+                "version": version,
+            }
+
+        # Only persist/forward model overrides when they actually differ from the role's current default
+        if role and req_cfg:
+            if not matches_default:
+                save_run_overrides(
+                    orch_dir,
+                    version,
+                    {role: {"provider": provider, "model": model, "thinking": thinking}},
+                    role_defaults=role_defaults,
+                )
+
+        ver_dir = orch_dir / version
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            sys.executable,
+            str(pipeline_script),
+            "stage-start",
+            "--repo-root",
+            str(project_dir),
+            "--version",
+            version,
+            "--stage",
+            stage_id,
+            "--mode",
+            action,
+        ]
+        if branch:
+            cmd.extend(["--branch", branch])
+        if pr_number:
+            cmd.extend(["--pr", str(pr_number)])
+        if role:
+            cmd.extend(["--role", role])
+        if not matches_default:
+            if provider:
+                cmd.extend(["--provider", provider])
+            if model:
+                cmd.extend(["--model", model])
+            if thinking:
+                cmd.extend(["--thinking", thinking])
+
+        runner_log = ver_dir / f"stage-action-{stage_id}.log"
+        fh = runner_log.open("a", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(project_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                env=_clean_pi_child_env(),
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            fh.close()
+        _register_launched_proc(orch_dir, version, stage_id, proc, role=role)
     with _CACHE_LOCK:
         _CACHE.clear()
     return HTTPStatus.OK, {
@@ -2872,7 +3635,7 @@ def _write_pm_history(orch_dir: Path, data: dict[str, Any]) -> None:
     cdir = _pm_chat_dir(orch_dir)
     cdir.mkdir(parents=True, exist_ok=True)
     hist_p = cdir / "history.json"
-    tmp = hist_p.with_suffix(".json.tmp." + str(os.getpid()))
+    tmp = _unique_tmp_path(hist_p)
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, hist_p)
 
@@ -3042,7 +3805,7 @@ def send_pm_chat_message(
     cmd.extend(["--", msg])
 
     def _worker() -> None:
-        env = os.environ.copy()
+        env = _clean_pi_child_env()
         if eff_provider == "antigravity":
             env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
             env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
@@ -3253,7 +4016,8 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
         return []
 
     started_events: list[dict[str, Any]] = []
-    for proj in config.get_projects():
+    all_projects = config.get_projects()
+    for proj in all_projects:
         if not proj.get("local_cloned") or not proj.get("path"):
             continue
         p_dir = Path(proj["path"])
@@ -3262,8 +4026,14 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
         o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
         if not o_dir.is_dir():
             continue
+        o_dir_key = str(o_dir.resolve())
+        gh_slug = (proj.get("github_slug") or "").strip() or _parse_github_slug(p_dir)
+        active_gh_versions: set[str] | None = None
+        if gh_slug:
+            gh_snap = fetch_github_spec_prs(p_dir, o_dir, force_refresh=False, github_slug=gh_slug)
+            active_gh_versions = set(gh_snap.get("github_versions") or [])
         for ver_dir in sorted(o_dir.iterdir()):
-            if not ver_dir.is_dir() or ver_dir.name == "active":
+            if not ver_dir.is_dir() or ver_dir.name == "active" or not VERSION_DIR_RE.match(ver_dir.name):
                 continue
             pstate = safe_read_json(ver_dir / "pipeline-state.json")
             pstate_dict = pstate if isinstance(pstate, dict) else {}
@@ -3272,9 +4042,21 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                 continue
             stages = pstate_dict.get("stages") or {}
             version = str(pstate_dict.get("version") or ver_dir.name)
+            if not VERSION_DIR_RE.match(version):
+                continue
+            # Fast-path: on GitHub-backed repos, skip historical/closed version dirs before invoking collect_state
+            if active_gh_versions is not None and version not in active_gh_versions:
+                continue
+            if _get_live_launched_pid(o_dir, version, ["__PIPELINE__"]) is not None:
+                continue
             branch = str(pstate_dict.get("branch") or f"{version}-spec")
             pr_num = pstate_dict.get("pr_number")
-            pr_int = int(pr_num) if pr_num not in (None, "") else None
+            pr_int: int | None = None
+            if pr_num not in (None, ""):
+                try:
+                    pr_int = int(pr_num)
+                except (TypeError, ValueError):
+                    pr_int = None
 
             candidates: list[tuple[str, str, str, str]] = []
             if pstate_dict:
@@ -3282,30 +4064,60 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                 sa_st = stages.get("SOFTWARE-ARCHITECT") or {}
                 orch_st = stages.get("ORCHESTRATOR") or {}
 
-                if sa_auto and pm_st.get("status") == "completed" and str(sa_st.get("status") or "pending") in ("pending", ""):
+                if (
+                    sa_auto
+                    and pm_st.get("status") == "completed"
+                    and str(sa_st.get("status") or "pending") in ("pending", "")
+                    and _find_live_stage_pid(o_dir, version, "SOFTWARE-ARCHITECT", project_dir=p_dir) is None
+                ):
                     candidates.append(
                         ("SOFTWARE-ARCHITECT", "software-architect", branch, str(pm_st.get("run_id") or pstate_dict.get("updated_utc") or ""))
                     )
-                elif orch_auto and sa_st.get("status") == "completed" and str(orch_st.get("status") or "pending") in ("pending", ""):
+                elif (
+                    orch_auto
+                    and sa_st.get("status") == "completed"
+                    and str(orch_st.get("status") or "pending") in ("pending", "")
+                    and _find_live_stage_pid(o_dir, version, "ORCHESTRATOR", project_dir=p_dir) is None
+                ):
                     candidates.append(
                         ("ORCHESTRATOR", "orchestrator", branch, str(sa_st.get("run_id") or pstate_dict.get("updated_utc") or ""))
                     )
 
-            if post_auto and VERSION_DIR_RE.match(version):
+            if post_auto:
                 try:
-                    st = collect_state(p_dir, o_dir, version)
+                    st = collect_state(
+                        project_dir=p_dir,
+                        project_id=str(proj["id"]),
+                        projects_list=all_projects,
+                        requested_version=version,
+                        explicit_orch_rel=config.explicit_orch_rel,
+                        github_slug=proj.get("github_slug") or None,
+                        local_cloned=True,
+                        project_name_override=proj.get("name"),
+                        github_url=str(proj.get("github_url") or ""),
+                    )
+                    # Guard: on GitHub-backed repos, closed/stale local version dirs must NOT evaluate an active PR's state
+                    if str((st.get("project") or {}).get("version") or "") != version:
+                        st = None
+                except Exception:
+                    st = None
+                if isinstance(st, dict):
                     by_id = {n["id"]: n for n in (st.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
                     for sid in post_auto:
                         node = by_id.get(sid)
                         if not node or node.get("status") != "ready" or node.get("runs"):
                             continue
-                        if _find_live_stage_pid(o_dir, version, sid) is not None:
+                        if _find_live_stage_pid(o_dir, version, sid, project_dir=p_dir) is not None:
                             continue
                         deps = sorted(str(d) for d in (node.get("depends_on") or []))
-                        dep_sig = ",".join(
-                            f"{d}:{(by_id.get(d) or {}).get('status', '')}:{len((by_id.get(d) or {}).get('runs') or [])}"
-                            for d in deps
-                        )
+                        dep_parts: list[str] = []
+                        for d in deps:
+                            dn = by_id.get(d) or {}
+                            d_runs = dn.get("runs") or []
+                            last_r = d_runs[-1] if d_runs else {}
+                            last_tok = str(last_r.get("run_id") or last_r.get("completed_utc") or len(d_runs))
+                            dep_parts.append(f"{d}:{dn.get('status', '')}:{len(d_runs)}:{last_tok}")
+                        dep_sig = ",".join(dep_parts)
                         candidates.append(
                             (
                                 sid,
@@ -3314,10 +4126,11 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                                 dep_sig or version,
                             )
                         )
-                except Exception:
-                    pass
 
             for target_stage, role_key, target_branch, upstream_token in candidates:
+                with _LAUNCH_LOCK:
+                    if (o_dir_key, version, target_stage) in _RESETTING_STAGES:
+                        continue
                 hkey = f"{proj['id']}:{version}:{target_stage}:{upstream_token}"
                 with _AUTO_START_LOCK:
                     seen_h = _AUTO_START_STATE.setdefault("handoff_seen_keys", set())
@@ -3334,6 +4147,10 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                     pr_number=pr_int,
                     role=role_key,
                 )
+                if status_code == HTTPStatus.CONFLICT:
+                    with _AUTO_START_LOCK:
+                        _AUTO_START_STATE.get("handoff_seen_keys", set()).discard(hkey)
+                    continue
                 ev = {
                     "time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "project": proj["id"],
@@ -3400,16 +4217,20 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
 
 
 def _automation_watcher_loop(config: MonitorConfig, stop_event: threading.Event) -> None:
-    while not stop_event.wait(AUTO_START_POLL_SEC):
+    last_pr_poll = 0.0
+    while not stop_event.wait(HANDOFF_POLL_SEC):
         try:
-            check_and_auto_start_new_prs(config, force_refresh=True)
+            now = time.monotonic()
+            if (now - last_pr_poll) >= AUTO_START_POLL_SEC:
+                last_pr_poll = now
+                check_and_auto_start_new_prs(config, force_refresh=True)
             check_and_auto_start_handoffs(config)
         except Exception:
             continue
 
 
 def stop_pipeline_run(project_dir: Path, version: str, orch_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
-    """Invoke `tools/orchestrator/pipeline.py stop` to halt an active pipeline and all active ticket workers."""
+    """Invoke `tools/orchestrator/pipeline.py stop` to halt an active pipeline and its version-scoped workers."""
     pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
     if not pipeline_script.is_file():
         return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found: {pipeline_script}"}
@@ -3427,22 +4248,58 @@ def stop_pipeline_run(project_dir: Path, version: str, orch_dir: Path | None = N
         check=False,
     )
     eff_orch_dir = orch_dir or resolve_orch_dir(project_dir, None)
-    extra_stopped = _terminate_active_files(eff_orch_dir, stage_ids=None)
+    launched_stopped = _terminate_launched_procs(eff_orch_dir, version=version, stage_ids=None)
+    extra_stopped = _terminate_active_files(eff_orch_dir, stage_ids=None, version=version)
     with _CACHE_LOCK:
         _CACHE.clear()
-    if proc.returncode != 0 and not extra_stopped:
+    if proc.returncode != 0 and not extra_stopped and not launched_stopped:
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": proc.stderr.strip() or proc.stdout.strip() or "Failed to stop pipeline"}
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
         data = {"stopped": True, "version": version}
-    if extra_stopped:
+    if extra_stopped or launched_stopped:
         data["stopped"] = True
-        data["stopped_workers"] = extra_stopped
+        if extra_stopped:
+            data["stopped_workers"] = extra_stopped
+        if launched_stopped:
+            data["stopped_launched"] = sorted(set(launched_stopped))
     return HTTPStatus.OK, data
 
 
-def read_tech_spec_text(project_dir: Path, worktrees: list[dict[str, str]], version: str) -> tuple[str | None, str]:
+def _collect_git_refs(project_dir: Path) -> tuple[dict[str, str], dict[str, str], set[str]]:
+    """Fetch all local branches, remote tracking branches, and tags in one fast `git for-each-ref` call."""
+    local_branches: dict[str, str] = {}
+    remote_branches: dict[str, str] = {}
+    tags: set[str] = set()
+    if not is_git_repo(project_dir):
+        return local_branches, remote_branches, tags
+    out = run_cmd(
+        ["git", "-C", str(project_dir), "for-each-ref", "--format=%(refname)\t%(objectname)"],
+        timeout=3.0,
+    )
+    for line in out.splitlines():
+        if "\t" not in line:
+            continue
+        ref, sha = line.split("\t", 1)
+        ref = ref.strip()
+        sha = sha.strip()
+        if ref.startswith("refs/heads/"):
+            local_branches[ref[len("refs/heads/"):]] = sha
+        elif ref.startswith("refs/remotes/"):
+            remote_branches[ref[len("refs/remotes/"):]] = sha
+        elif ref.startswith("refs/tags/"):
+            tags.add(ref[len("refs/tags/"):])
+    return local_branches, remote_branches, tags
+
+
+def read_tech_spec_text(
+    project_dir: Path,
+    worktrees: list[dict[str, str]],
+    version: str,
+    local_branches: dict[str, str] | None = None,
+    remote_branches: dict[str, str] | None = None,
+) -> tuple[str | None, str]:
     rel_candidates = (
         Path("docs") / "specs" / f"{version}-technical-spec.md",
         Path("docs") / "specs" / f"{version}-spec.md",
@@ -3464,7 +4321,12 @@ def read_tech_spec_text(project_dir: Path, worktrees: list[dict[str, str]], vers
                 pass
 
     if is_git_repo(project_dir):
+        known_refs: set[str] | None = None
+        if local_branches is not None or remote_branches is not None:
+            known_refs = set(local_branches or ()) | set(remote_branches or ())
         for ref in (f"{version}-impl", f"{version}-spec", f"origin/{version}-impl", f"origin/{version}-spec", "main", "HEAD"):
+            if known_refs is not None and ref != "HEAD" and ref not in known_refs:
+                continue
             for rel in rel_candidates:
                 rel_posix = rel.as_posix()
                 out = run_cmd(
@@ -3474,6 +4336,100 @@ def read_tech_spec_text(project_dir: Path, worktrees: list[dict[str, str]], vers
                 if out and "## Implementation Tickets" in out:
                     return f"git:{ref}:{rel_posix}", out
     return None, ""
+
+
+def _load_and_parse_tech_spec(
+    project_dir: Path,
+    worktrees: list[dict[str, str]],
+    version: str,
+    local_branches: dict[str, str],
+    remote_branches: dict[str, str],
+) -> tuple[str | None, str, list[dict[str, Any]], list[dict[str, Any]], list[Any], dict[str, Any] | None]:
+    """Read, parse, and toolkit-enrich a version's technical spec with fingerprint caching."""
+    rel_candidates = (
+        Path("docs") / "specs" / f"{version}-technical-spec.md",
+        Path("docs") / "specs" / f"{version}-spec.md",
+        Path("specs") / f"{version}-technical-spec.md",
+    )
+    file_fp: str | None = None
+    for rel in rel_candidates:
+        for wt in worktrees:
+            br = wt.get("branch", "")
+            if br in (f"{version}-impl", f"{version}-spec") or br.startswith(f"{version}-"):
+                cand = Path(wt["path"]) / rel
+                if cand.is_file():
+                    try:
+                        st = cand.stat()
+                        file_fp = f"file:{cand}:{st.st_mtime_ns}:{st.st_size}"
+                        break
+                    except OSError:
+                        pass
+        if file_fp:
+            break
+        cand = project_dir / rel
+        if cand.is_file():
+            try:
+                st = cand.stat()
+                file_fp = f"file:{cand}:{st.st_mtime_ns}:{st.st_size}"
+                break
+            except OSError:
+                pass
+
+    if file_fp is None:
+        head_sha = next((w.get("head") or "" for w in worktrees if Path(w.get("path", "")).resolve() == project_dir.resolve()), "")
+        ref_parts = [
+            f"{r}={local_branches.get(r) or remote_branches.get(r) or ''}"
+            for r in (f"{version}-impl", f"{version}-spec", f"origin/{version}-impl", f"origin/{version}-spec", "main")
+        ]
+        ref_parts.append(f"HEAD={head_sha}")
+        file_fp = "git:" + "|".join(ref_parts)
+
+    cache_key = (str(project_dir.resolve()), version, file_fp)
+    with _SPEC_PARSE_CACHE_LOCK:
+        cached = _SPEC_PARSE_CACHE.get(cache_key)
+    if cached is not None:
+        c_path, c_text, c_tickets, c_groups, c_parsed = cached
+        mods = load_orchestrator_modules(project_dir)
+        tickets_copy = [
+            {
+                **t,
+                "depends_on": list(t.get("depends_on") or []),
+                "checks": list(t.get("checks") or []),
+                "owns": list(t.get("owns") or []),
+                "shared_edits": list(t.get("shared_edits") or []),
+            }
+            for t in c_tickets
+        ]
+        groups_copy = [{**g, "tickets": list(g.get("tickets") or [])} for g in c_groups]
+        return c_path, c_text, tickets_copy, groups_copy, list(c_parsed), mods
+
+    spec_path, spec_text = read_tech_spec_text(
+        project_dir,
+        worktrees,
+        version,
+        local_branches=local_branches,
+        remote_branches=remote_branches,
+    )
+    spec_tickets, spec_groups = parse_tech_spec(spec_text)
+    parsed_toolkit_specs, orch_mods = enrich_tickets_with_toolkit(project_dir, spec_path, spec_text, spec_tickets)
+
+    stored_tickets = [
+        {
+            **t,
+            "depends_on": list(t.get("depends_on") or []),
+            "checks": list(t.get("checks") or []),
+            "owns": list(t.get("owns") or []),
+            "shared_edits": list(t.get("shared_edits") or []),
+        }
+        for t in spec_tickets
+    ]
+    stored_groups = [{**g, "tickets": list(g.get("tickets") or [])} for g in spec_groups]
+    with _SPEC_PARSE_CACHE_LOCK:
+        if len(_SPEC_PARSE_CACHE) >= _SPEC_PARSE_CACHE_MAX:
+            _SPEC_PARSE_CACHE.clear()
+        _SPEC_PARSE_CACHE[cache_key] = (spec_path, spec_text, stored_tickets, stored_groups, list(parsed_toolkit_specs))
+
+    return spec_path, spec_text, spec_tickets, spec_groups, parsed_toolkit_specs, orch_mods
 
 
 def strip_md_links(text: str) -> str:
@@ -3518,7 +4474,7 @@ def parse_tech_spec(spec_text: str) -> tuple[list[dict[str, Any]], list[dict[str
                     owner = strip_md_links(cells[2])
                     scope_raw = strip_md_links(cells[3])
                     deps_raw = strip_md_links(cells[4])
-                    deps = [d for d in re.findall(r"\b[A-Z]{2,10}-\d+\b", deps_raw) if d != tid]
+                    deps = [d for d in re.findall(r"\b[A-Z]{2,10}-\d+(?:[A-Z0-9-]*[A-Z0-9])?\b", deps_raw) if d != tid]
                     acs = re.findall(r"\b(?:AC|F|ART|REQ)-\d+\b", cells[5]) if len(cells) > 5 else []
                     checks = (
                         re.findall(r"\b(?:T-CORE|T-ENG|T-TOOL|LINT-ART|PT|TEST|QA|CHK)-\d+\b", cells[6])
@@ -3544,7 +4500,7 @@ def parse_tech_spec(spec_text: str) -> tuple[list[dict[str, Any]], list[dict[str
             if len(cells) >= 3:
                 gname_raw = strip_md_links(cells[0]).strip("`* ")
                 if re.match(r"^(?:(?:Group|Stage|Wave|Phase)\s*#?\s*\d+|\d+)(?:\b|$)", gname_raw, re.I):
-                    gtickets = re.findall(r"\b[A-Z]{2,10}-\d+\b", cells[1])
+                    gtickets = re.findall(r"\b[A-Z]{2,10}-\d+(?:[A-Z0-9-]*[A-Z0-9])?\b", cells[1])
                     if gtickets:
                         gname = f"Group {gname_raw}" if re.fullmatch(r"\d+", gname_raw) else gname_raw
                         parallel = cells[2].strip().lower() in ("yes", "true", "parallel")
@@ -3610,14 +4566,38 @@ def parse_log_metadata(
     """Extract dispatch header and exit footer from orchestrator child logs (v5.0 & v5.1+ formats)."""
     stat = log_path.stat()
     size = stat.st_size
+    mtime_ns = stat.st_mtime_ns
+    try:
+        resolved_log = str(log_path.resolve())
+        resolved_orch = str(orch_dir.resolve())
+    except OSError:
+        resolved_log = str(log_path)
+        resolved_orch = str(orch_dir)
+
+    marker_sig = ""
+    if exit_markers:
+        parts = [
+            f"{em_tid}:{em_val.get('run_id')}:{em_val.get('exit_code')}:{em_val.get('completed_utc')}"
+            for em_tid, em_val in exit_markers.items()
+            if isinstance(em_val, dict)
+        ]
+        if parts:
+            marker_sig = "|".join(sorted(parts))
+
+    cache_key = (f"{resolved_orch}|{resolved_log}", mtime_ns, size, marker_sig)
+    with _LOG_META_CACHE_LOCK:
+        cached_meta = _LOG_META_CACHE.get(cache_key)
+    if cached_meta is not None:
+        return dict(cached_meta)
+
     head_text = ""
     tail_text = ""
     try:
         with log_path.open("rb") as f:
-            head_text = f.read(4096).decode("utf-8", errors="replace")
-            if size > 4096:
-                f.seek(max(0, size - 4096))
-                tail_text = f.read(4096).decode("utf-8", errors="replace")
+            head_text = f.read(8192).decode("utf-8", errors="replace")
+            if size > 8192:
+                f.seek(max(0, size - 8192))
+                tail_text = f.read(8192).decode("utf-8", errors="replace")
             else:
                 tail_text = head_text
     except Exception:
@@ -3627,13 +4607,13 @@ def parse_log_metadata(
         m = re.search(rf"^{re.escape(key)}:\s*(.+)$", text, re.M)
         return m.group(1).strip() if m else None
 
-    ticket_id = find_field(head_text, "Ticket ID")
-    if not ticket_id:
-        m = re.match(r"^([A-Z0-9][A-Z0-9._-]+?)-\d{8}-\d{6}\.log$", log_path.name)
-        ticket_id = m.group(1) if m else log_path.stem
+    raw_ticket_id = find_field(head_text, "Ticket ID")
+    ts_name_match = re.match(r"^([A-Z0-9][A-Z0-9._-]+?)-\d{8}-\d{6}\.log$", log_path.name)
+    ticket_id = raw_ticket_id or (ts_name_match.group(1) if ts_name_match else log_path.stem)
 
     dispatch_utc = find_field(head_text, "Dispatch UTC")
-    run_id = find_field(head_text, "Run ID") or log_path.stem
+    raw_run_id = find_field(head_text, "Run ID")
+    run_id = raw_run_id or log_path.stem
     attempt_str = find_field(head_text, "Attempt")
     role_raw = find_field(head_text, "Role Profile") or ""
     runtime_raw = find_field(head_text, "Runtime") or ""
@@ -3709,13 +4689,27 @@ def parse_log_metadata(
     start_ts = parse_iso_utc(dispatch_utc)
     end_ts = parse_iso_utc(completed_utc)
     duration_sec = int(end_ts - start_ts) if (start_ts and end_ts and end_ts >= start_ts) else None
+    output_truncated = bool(
+        OUTPUT_TRUNCATED_RE.search(head_text) or OUTPUT_TRUNCATED_RE.search(tail_text)
+    )
+    exit_reason = "output_token_limit" if (output_truncated and exit_code != 0) else ""
+    is_dispatch_log = bool(
+        "=== ORCHESTRATOR CHILD DISPATCH ===" in head_text
+        or raw_ticket_id is not None
+        or raw_run_id is not None
+        or dispatch_utc is not None
+        or bool(role_raw)
+        or bool(footer_matches)
+        or exit_code is not None
+        or ts_name_match is not None
+    )
 
     try:
         rel_log = str(log_path.relative_to(orch_dir))
     except ValueError:
         rel_log = log_path.name
 
-    return {
+    result = {
         "ticket_id": ticket_id,
         "run_id": run_id,
         "attempt": attempt_str or "",
@@ -3731,29 +4725,49 @@ def parse_log_metadata(
         "completed_utc": completed_utc,
         "duration_sec": duration_sec,
         "exit_code": exit_code,
+        "output_truncated": output_truncated,
+        "exit_reason": exit_reason,
+        "is_dispatch_log": is_dispatch_log,
         "size_bytes": size,
         "mtime": stat.st_mtime,
         "rel_path": rel_log,
     }
+    with _LOG_META_CACHE_LOCK:
+        if len(_LOG_META_CACHE) >= _LOG_META_CACHE_MAX:
+            _LOG_META_CACHE.clear()
+        _LOG_META_CACHE[cache_key] = dict(result)
+    return result
 
 
 def get_worktree_git_info(
-    project_dir: Path,
+    project_dir: Path | None,
     wt_path: Path | None,
     branch_name: str,
     base_sha: str | None = None,
+    existing_branches: set[str] | None = None,
+    wt_status_cache: dict[str, list[dict[str, str]]] | None = None,
 ) -> dict[str, Any]:
     changes: list[dict[str, str]] = []
     has_wt = bool(wt_path and wt_path.is_dir())
     if has_wt and wt_path is not None:
-        status_out = run_cmd(["git", "-C", str(wt_path), "status", "--short"], timeout=3.0)
-        for line in status_out.splitlines():
-            if len(line) >= 4:
-                code = line[:2].strip() or "?"
-                fpath = line[3:].strip()
-                changes.append({"status": code, "path": fpath})
+        wt_key = str(wt_path)
+        if wt_status_cache is not None and wt_key in wt_status_cache:
+            changes = list(wt_status_cache[wt_key])
+        else:
+            status_out = run_cmd(["git", "-C", wt_key, "status", "--short"], timeout=3.0)
+            for line in status_out.splitlines():
+                if len(line) >= 4:
+                    code = line[:2].strip() or "?"
+                    fpath = line[3:].strip()
+                    changes.append({"status": code, "path": fpath})
+            if wt_status_cache is not None:
+                wt_status_cache[wt_key] = list(changes)
 
-    if not has_wt and not is_git_repo(project_dir):
+    if not has_wt and (project_dir is None or not is_git_repo(project_dir)):
+        return {"exists": False}
+
+    # Fast-path: skip spawning `git log` for branches that don't exist locally
+    if not has_wt and existing_branches is not None and branch_name not in existing_branches:
         return {"exists": False}
 
     git_root = str(wt_path) if has_wt else str(project_dir)
@@ -3976,11 +4990,21 @@ def _read_latest_run_log(orch_dir: Path, runs: list[dict[str, Any]], max_bytes: 
     if not lp.is_file():
         return ""
     try:
-        size = lp.stat().st_size
+        st = lp.stat()
+        key = (str(lp.resolve()), st.st_mtime_ns, st.st_size, max_bytes)
+        with _LOG_TAIL_CACHE_LOCK:
+            cached = _LOG_TAIL_CACHE.get(key)
+        if cached is not None:
+            return cached
         with lp.open("rb") as fh:
-            if size > max_bytes:
-                fh.seek(size - max_bytes)
-            return fh.read().decode("utf-8", errors="replace")
+            if st.st_size > max_bytes:
+                fh.seek(st.st_size - max_bytes)
+            text = fh.read().decode("utf-8", errors="replace")
+        with _LOG_TAIL_CACHE_LOCK:
+            if len(_LOG_TAIL_CACHE) >= _LOG_TAIL_CACHE_MAX:
+                _LOG_TAIL_CACHE.clear()
+            _LOG_TAIL_CACHE[key] = text
+        return text
     except OSError:
         return ""
 
@@ -4024,7 +5048,14 @@ def _extract_gate_results(log_text: str) -> tuple[dict[str, dict[str, Any]], int
             key = "PS"
         else:
             key = gname[:12]
-        gates_map[key] = {"key": key, "name": gname, "decision": decision, "findings": findings}
+        has_warnings = bool(decision == "PASS" and findings and findings.get("medium", 0) > 0)
+        gates_map[key] = {
+            "key": key,
+            "name": gname,
+            "decision": decision,
+            "findings": findings,
+            "has_warnings": has_warnings,
+        }
         gate_runs += 1
     return gates_map, gate_runs
 
@@ -4099,7 +5130,14 @@ def parse_ticket_substeps(
         all_pass = all(g["decision"] == "PASS" for g in gates_map.values())
         any_fail = any(g["decision"] in ("FAIL", "BLOCKED") for g in gates_map.values())
         g_st = "completed" if all_pass else ("running" if (st == "running" and any_fail) else "failed")
-        g_det = " · ".join(f"{k}: {g['decision']}" for k, g in gates_map.items())
+        parts: list[str] = []
+        for k, g in gates_map.items():
+            med = int((g.get("findings") or {}).get("medium", 0) or 0)
+            if g["decision"] == "PASS" and med > 0:
+                parts.append(f"{k}: PASS ({med} MED)")
+            else:
+                parts.append(f"{k}: {g['decision']}")
+        g_det = " · ".join(parts)
     elif "run_gates.py" in log_text and st == "running":
         g_st = "running"
         g_det = "Running CQ/RC/SP..."
@@ -4223,6 +5261,7 @@ def parse_review_stage_substeps(
     orch_dir: Path,
     version: str,
     node: dict[str, Any],
+    known_tags: set[str] | None = None,
 ) -> dict[str, Any]:
     """Extract live gate/review/release sub-steps for STAGE1-GATES, REVIEW-DESIGN, REVIEW-ART, CODE-REVIEW, RELEASE-LOCK."""
     sid = node["id"]
@@ -4351,7 +5390,10 @@ def parse_review_stage_substeps(
         }
 
     # RELEASE-LOCK (Stage 3 Automated PR, Merge, Win64 Shipping Build, Release & Cleanup)
-    has_tag = bool(run_cmd(["git", "-C", str(project_dir), "tag", "-l", version], timeout=2.0).strip()) if version else False
+    if known_tags is not None:
+        has_tag = bool(version and version in known_tags)
+    else:
+        has_tag = bool(run_cmd(["git", "-C", str(project_dir), "tag", "-l", version], timeout=2.0).strip()) if (version and is_git_repo(project_dir)) else False
     s_done = st == "completed" or has_tag
     substeps = [
         {"id": "pr-merge", "label": "PR & Merge to main", "status": "completed" if s_done else ("running" if st == "running" else "pending"), "detail": "spec + impl -> main"},
@@ -4680,7 +5722,7 @@ def match_post_impl_stage(ticket_id: str, version: str) -> str | None:
     """Map real orchestrator post-impl run IDs (e.g. CODE-REVIEW-v0.2.0) to canonical milestone nodes."""
     up = ticket_id.upper()
     v_up = version.upper()
-    if up in ("STAGE1-GATES", "QUALITY-GATES", f"QUALITY-GATES-{v_up}"):
+    if up in ("STAGE1-GATES", "QUALITY-GATES", f"QUALITY-GATES-{v_up}", f"STAGE1-GATES-{v_up}"):
         return "STAGE1-GATES"
     if (
         up in ("REVIEW-DESIGN", "DESIGN-REVIEW", f"DESIGN-REVIEW-{v_up}", f"REVIEW-DESIGN-{v_up}")
@@ -4694,6 +5736,12 @@ def match_post_impl_stage(ticket_id: str, version: str) -> str | None:
         return "REVIEW-ART"
     if up in ("CODE-REVIEW", f"CODE-REVIEW-{v_up}") or up.startswith("CODE-REVIEW-"):
         return "CODE-REVIEW"
+    if (
+        up in ("RELEASE-LOCK", "RELEASE-GATE", f"RELEASE-LOCK-{v_up}", f"RELEASE-GATE-{v_up}")
+        or up.startswith("RELEASE-LOCK-")
+        or up.startswith("RELEASE-GATE-")
+    ):
+        return "RELEASE-LOCK"
     return None
 
 
@@ -4708,17 +5756,50 @@ def collect_state(
     project_name_override: str | None = None,
     github_url: str = "",
 ) -> dict[str, Any]:
+    # Defensive compatibility if callers accidentally pass (project_dir, orch_dir_path, version_str)
+    if isinstance(project_id, Path):
+        if explicit_orch_rel is None:
+            explicit_orch_rel = str(project_id)
+        if isinstance(projects_list, str) and requested_version is None:
+            requested_version = projects_list
+            projects_list = []
+        project_id = project_dir.name if isinstance(project_dir, Path) else project_id.name
+    elif isinstance(projects_list, str):
+        if requested_version is None:
+            requested_version = projects_list
+        projects_list = []
+
     now = time.time()
-    cache_key = f"{github_slug or project_dir}:{requested_version or 'auto'}"
+    cache_key = f"{github_slug or project_dir}:{explicit_orch_rel or ''}:{requested_version or 'auto'}"
     with _CACHE_LOCK:
         cached = _CACHE.get(cache_key)
         if cached and (now - cached[0]) < CACHE_TTL_SEC:
+            if projects_list:
+                return {**cached[1], "projects": projects_list}
             return cached[1]
 
     has_local = bool(local_cloned and project_dir is not None and project_dir.is_dir())
     effective_dir = project_dir if (project_dir is not None) else Path.home()
     orch_dir = resolve_orch_dir(effective_dir, explicit_orch_rel) if has_local else Path("/nonexistent-remote-orch")
     worktrees = get_worktrees(effective_dir) if has_local else []
+    local_branches, remote_branches, git_tags = _collect_git_refs(effective_dir) if has_local else ({}, {}, set())
+    existing_branch_names = set(local_branches.keys())
+    wt_status_cache: dict[str, list[dict[str, str]]] = {}
+    git_info_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def _cached_git_info(wt_p: Path | None, br_name: str, b_sha: str | None) -> dict[str, Any]:
+        gkey = (str(wt_p) if wt_p else "", br_name, b_sha or "")
+        if gkey not in git_info_cache:
+            git_info_cache[gkey] = get_worktree_git_info(
+                effective_dir if has_local else None,
+                wt_p,
+                br_name,
+                b_sha,
+                existing_branches=existing_branch_names if has_local else None,
+                wt_status_cache=wt_status_cache,
+            )
+        return git_info_cache[gkey]
+
     gh_slug = (github_slug or "").strip() or (_parse_github_slug(effective_dir) if has_local else None)
     if gh_slug:
         gh_snapshot = fetch_github_spec_prs(effective_dir if has_local else None, orch_dir if has_local else None, force_refresh=False, github_slug=gh_slug)
@@ -4796,14 +5877,19 @@ def collect_state(
                 continue
             if f.name.endswith(".exit.json"):
                 tid = f.name[: -len(".exit.json")]
-                exit_markers[tid] = data
+                if _meta_matches_version(data, version):
+                    exit_markers[tid] = data
             elif data.get("ticket_id"):
+                if not _meta_matches_version(data, version):
+                    continue
+                raw_pid = data.get("pid")
+                if isinstance(raw_pid, int) and raw_pid > 0 and not pid_alive(raw_pid):
+                    continue
                 active_meta[str(data["ticket_id"])] = data
 
     # Parse version logs (or root orchestrator logs if no version folder exists)
     ver_log_dir = orch_dir / version if (orch_dir / version).is_dir() else orch_dir
-    runs_by_ticket: dict[str, list[dict[str, Any]]] = {}
-    all_runs: list[dict[str, Any]] = []
+    raw_log_metas: list[dict[str, Any]] = []
     if ver_log_dir.is_dir():
         for log_file in sorted(ver_log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime):
             if (
@@ -4811,15 +5897,17 @@ def collect_state(
                 or log_file.name.startswith("stage-action-")
             ):
                 continue
-            meta = parse_log_metadata(log_file, orch_dir, exit_markers=exit_markers)
-            runs_by_ticket.setdefault(meta["ticket_id"], []).append(meta)
-            all_runs.append(meta)
+            raw_log_metas.append(parse_log_metadata(log_file, orch_dir, exit_markers=exit_markers))
 
-    # Parse technical spec & enrich with project's tools/orchestrator toolkit when present
+    # Parse technical spec & enrich with project's tools/orchestrator toolkit (cached by file mtime / git SHA)
     if has_local:
-        spec_path, spec_text = read_tech_spec_text(effective_dir, worktrees, version)
-        spec_tickets, spec_groups = parse_tech_spec(spec_text)
-        parsed_toolkit_specs, orch_mods = enrich_tickets_with_toolkit(effective_dir, spec_path, spec_text, spec_tickets)
+        spec_path, spec_text, spec_tickets, spec_groups, parsed_toolkit_specs, orch_mods = _load_and_parse_tech_spec(
+            effective_dir,
+            worktrees,
+            version,
+            local_branches=local_branches,
+            remote_branches=remote_branches,
+        )
     else:
         spec_path, spec_text, spec_tickets, spec_groups, parsed_toolkit_specs, orch_mods = None, "", [], [], [], None
 
@@ -4832,20 +5920,50 @@ def collect_state(
                 "parallel": g["parallel"],
             }
 
-    # Find impl branch HEAD to check merged tickets
+    # Find impl branch HEAD to check merged tickets (reusing single git for-each-ref snapshot)
     impl_wt = next((w for w in worktrees if w.get("branch") == f"{version}-impl"), None)
     impl_merged_branches: set[str] = set()
-    impl_base_sha: str | None = impl_wt.get("head") if impl_wt else None
-    if not impl_base_sha and has_local and is_git_repo(effective_dir):
-        sha = run_cmd(["git", "-C", str(effective_dir), "rev-parse", "--verify", f"{version}-impl"], timeout=3.0).strip()
-        if sha:
-            impl_base_sha = sha
+    impl_merge_by_parent: dict[str, dict[str, Any]] = {}
+    impl_merge_by_branch: dict[str, dict[str, Any]] = {}
+    impl_base_sha: str | None = (impl_wt.get("head") if impl_wt else None) or local_branches.get(f"{version}-impl")
     if impl_base_sha and has_local and is_git_repo(effective_dir):
         merged_out = run_cmd(["git", "-C", str(effective_dir), "branch", "--merged", f"{version}-impl"], timeout=3.0)
         for line in merged_out.splitlines():
             b = line.strip().lstrip("*+ ").strip()
             if b:
                 impl_merged_branches.add(b)
+        merges_out = run_cmd(
+            [
+                "git",
+                "-C",
+                str(effective_dir),
+                "log",
+                "--merges",
+                "--first-parent",
+                "--format=%h|%P|%ct|%s",
+                "-n",
+                "200",
+                f"{version}-impl",
+            ],
+            timeout=3.0,
+        )
+        for line in merges_out.splitlines():
+            parts = line.split("|", 3)
+            if len(parts) != 4:
+                continue
+            m_sha, parents_str, epoch_str, subj = parts
+            parents = [p.strip() for p in parents_str.split() if p.strip()]
+            try:
+                m_epoch = int(epoch_str.strip())
+            except ValueError:
+                m_epoch = 0
+            mc_info = {"sha": m_sha.strip(), "subject": subj.strip(), "epoch": m_epoch}
+            for p_sha in parents[1:]:
+                impl_merge_by_parent.setdefault(p_sha, mc_info)
+                impl_merge_by_parent.setdefault(p_sha[:8], mc_info)
+            bm = MERGE_BRANCH_SUBJECT_RE.match(subj.strip())
+            if bm:
+                impl_merge_by_branch.setdefault(bm.group(1), mc_info)
 
     spec_ids = {t["id"] for t in spec_tickets}
     pre_exec_ids = {
@@ -4855,7 +5973,20 @@ def collect_state(
         "ARCHITECT-COLD-REVIEW",
         "ORCHESTRATOR",
     }
-    stage_ticket_map: dict[str, str] = {}
+    runs_by_ticket: dict[str, list[dict[str, Any]]] = {}
+    all_runs: list[dict[str, Any]] = []
+    for meta in raw_log_metas:
+        tid = meta["ticket_id"]
+        if not meta.get("is_dispatch_log") and (
+            tid not in spec_ids
+            and tid not in pre_exec_ids
+            and tid not in active_meta
+            and not match_post_impl_stage(tid, version)
+        ):
+            continue
+        runs_by_ticket.setdefault(tid, []).append(meta)
+        all_runs.append(meta)
+    stage_ticket_ids: dict[str, list[str]] = {}
     extra_tickets: list[dict[str, Any]] = []
     seen_extra: set[str] = set()
     for tid in list(runs_by_ticket.keys()) + list(active_meta.keys()):
@@ -4863,7 +5994,9 @@ def collect_state(
             continue
         stage_key = match_post_impl_stage(tid, version)
         if stage_key:
-            stage_ticket_map[stage_key] = tid
+            stage_ticket_ids.setdefault(stage_key, [])
+            if tid not in stage_ticket_ids[stage_key]:
+                stage_ticket_ids[stage_key].append(tid)
             continue
         seen_extra.add(tid)
         runs = runs_by_ticket.get(tid, [])
@@ -4948,6 +6081,26 @@ def collect_state(
                     continue
             status_tickets[st_tid] = st_val
 
+    live_processes_raw = get_live_processes(project_name_override or effective_dir.name) if has_local else []
+
+    def _has_live_stage_process(sid: str) -> bool:
+        if not has_local or not version:
+            return False
+        alias_ids = _stage_reset_id_set(sid, version)
+        if _get_live_launched_pid(orch_dir, version, alias_ids) is not None:
+            return True
+        if _find_live_ps_stage_pid(
+            effective_dir,
+            version,
+            sid,
+            live_procs=live_processes_raw,
+            pipeline_state=pipeline_state if isinstance(pipeline_state, dict) else None,
+        ) is not None:
+            return True
+        return False
+
+    live_processes = [{k: v for k, v in p.items() if k != "_full_cmd"} for p in live_processes_raw]
+
     nodes: list[dict[str, Any]] = []
     node_status_map: dict[str, str] = {}
 
@@ -4965,22 +6118,69 @@ def collect_state(
         )
         wt = wt_by_branch.get(branch_name)
         wt_path = Path(wt["path"]) if wt else (Path(act["worktree"]) if act and act.get("worktree") else None)
-        base_sha = (act or {}).get("base_sha") or (latest_run or {}).get("base_sha") or impl_base_sha
+        run_base_sha = (act or {}).get("base_sha") or (latest_run or {}).get("base_sha") or ""
+        base_sha = run_base_sha or impl_base_sha
 
-        git_info = get_worktree_git_info(project_dir, wt_path, branch_name, base_sha)
+        git_info = _cached_git_info(wt_path, branch_name, base_sha)
+        branch_tip_sha = local_branches.get(branch_name) or ""
+        merge_commit = (
+            impl_merge_by_parent.get(branch_tip_sha)
+            or (impl_merge_by_parent.get(branch_tip_sha[:8]) if branch_tip_sha else None)
+            or impl_merge_by_branch.get(branch_name)
+        )
+        latest_commit_subject = (
+            str(git_info["commits"][0].get("subject") or "")
+            if git_info.get("commits")
+            else ""
+        )
+        is_wip_tip = bool(WIP_COMMIT_RE.match(latest_commit_subject))
 
-        is_running = bool(act or live_stat)
+        is_running = bool(act or live_stat or _has_live_stage_process(tid))
         has_clean_exit = bool(latest_run and latest_run.get("exit_code") == 0)
         has_failed_exit = bool(
             latest_run
             and not is_running
             and (latest_run.get("exit_code") is None or latest_run.get("exit_code") != 0)
         )
-        is_merged = bool(
+        clean_merged = bool(
             branch_name in impl_merged_branches
             and has_clean_exit
-            and git_info.get("ahead_count", 0) == 0
+            and git_info.get("dirty_count", 0) == 0
         )
+        # Safeguard: only promote a non-zero-exit ticket to merged when Git proves non-WIP work
+        # from this run landed on <version>-impl with a clean working tree (blocks 0-commit
+        # branches sitting at base_sha, unmerged truncated runs, WIP commits, and failed re-runs).
+        has_verified_commits = bool(
+            not is_wip_tip
+            and (
+                (bool(run_base_sha) and git_info.get("ahead_count", 0) > 0)
+                or (
+                    not run_base_sha
+                    and bool(branch_tip_sha)
+                    and (
+                        branch_tip_sha in impl_merge_by_parent
+                        or branch_tip_sha[:8] in impl_merge_by_parent
+                    )
+                )
+            )
+        )
+        run_dispatch_ts = parse_iso_utc((latest_run or {}).get("dispatch_utc")) if latest_run else None
+        deleted_branch_merged = bool(
+            not git_info.get("exists")
+            and branch_name not in local_branches
+            and merge_commit is not None
+            and run_dispatch_ts is not None
+            and int(merge_commit.get("epoch") or 0) >= int(run_dispatch_ts) - 5
+        )
+        merged_after_nonzero_exit = bool(
+            has_failed_exit
+            and git_info.get("dirty_count", 0) == 0
+            and (
+                (branch_name in impl_merged_branches and has_verified_commits)
+                or deleted_branch_merged
+            )
+        )
+        is_merged = clean_merged or merged_after_nonzero_exit
 
         if is_running:
             status = "running"
@@ -5037,6 +6237,14 @@ def collect_state(
             "group_name": grp["name"],
             "parallel": grp["parallel"],
             "status": status,
+            "merged_with_warning": bool(merged_after_nonzero_exit),
+            "output_truncated": bool(latest_run and latest_run.get("output_truncated")),
+            "exit_reason": str((latest_run or {}).get("exit_reason") or ""),
+            "merge_commit": (
+                {"sha": merge_commit["sha"], "subject": merge_commit["subject"]}
+                if (is_merged and merge_commit)
+                else None
+            ),
             "branch": branch_name,
             "worktree": str(wt_path) if wt_path else "",
             "live": live_stat,
@@ -5139,23 +6347,6 @@ def collect_state(
         }
     )
 
-    live_processes_raw = get_live_processes(project_name_override or effective_dir.name) if has_local else []
-
-    def _has_live_ps_for_pre_stage(sid: str) -> bool:
-        if not live_processes_raw or not version:
-            return False
-        repo_str = str(effective_dir)
-        stage_flag = f"--stage {sid}"
-        ver_flag = f"--version {version}"
-        for p in live_processes_raw:
-            cmd = str(p.get("_full_cmd") or p.get("cmd") or "")
-            if "pipeline.py" in cmd and ver_flag in cmd and (stage_flag in cmd or (sid == "PRODUCT-MANAGER" and " run " in cmd)):
-                if not repo_str or repo_str in cmd:
-                    return True
-        return False
-
-    live_processes = [{k: v for k, v in p.items() if k != "_full_cmd"} for p in live_processes_raw]
-
     # Pre-execution pipeline stages (Product Manager -> Software Architect -> Orchestrator)
     has_pre_exec = bool(
         version
@@ -5254,7 +6445,7 @@ def collect_state(
             br = (act or {}).get("branch") or (latest or {}).get("branch") or default_branch
             wt = wt_by_branch.get(br)
             wt_path = Path(wt["path"]) if wt else (Path(act["worktree"]) if act and act.get("worktree") else None)
-            git_info = get_worktree_git_info(project_dir, wt_path, br, (act or {}).get("base_sha")) if (runs or act or wt) else {"exists": False}
+            git_info = _cached_git_info(wt_path, br, (act or {}).get("base_sha")) if (runs or act or wt) else {"exists": False}
 
             return {
                 "id": sid,
@@ -5319,7 +6510,7 @@ def collect_state(
             (matching_pr or {}).get("branch") or pipeline_state.get("branch") or f"{version}-spec",
             fallback_completed=bool((spec_tickets or arch_state.get("status") in ("running", "completed")) and not pm_state),
             prereq_done=bool(matching_pr or has_prod_spec_file),
-            extra_running=pm_cold_running or _has_live_ps_for_pre_stage("PRODUCT-MANAGER"),
+            extra_running=pm_cold_running or _has_live_stage_process("PRODUCT-MANAGER"),
             extra_live=pm_cold_live if pm_cold_running else None,
         )
         pm_telemetry = parse_pm_substeps(
@@ -5390,7 +6581,7 @@ def collect_state(
             f"{version}-spec",
             fallback_completed=bool(spec_tickets and not arch_state),
             prereq_done=pm_done,
-            extra_running=cold_stage_running or _has_live_ps_for_pre_stage("SOFTWARE-ARCHITECT"),
+            extra_running=cold_stage_running or _has_live_stage_process("SOFTWARE-ARCHITECT"),
             extra_live=cold_live if cold_stage_running else None,
         )
         arch_telemetry = parse_architect_substeps(
@@ -5451,7 +6642,7 @@ def collect_state(
             f"{version}-impl",
             fallback_completed=all_tickets_done and not orch_state,
             prereq_done=(node_status_map.get("SOFTWARE-ARCHITECT") in done_states),
-            extra_running=_has_live_ps_for_pre_stage("ORCHESTRATOR"),
+            extra_running=_has_live_stage_process("ORCHESTRATOR"),
         )
         if orch_node["status"] == "ready" and any_ticket_activity and not orch_state:
             orch_node["status"] = "running"
@@ -5510,27 +6701,44 @@ def collect_state(
             default_branch: str,
             prereqs_done: bool,
         ) -> dict[str, Any]:
-            mapped_tid = stage_ticket_map.get(stage_id, stage_id)
-            runs = runs_by_ticket.get(mapped_tid, [])
+            mapped_tids = stage_ticket_ids.get(stage_id) or [stage_id]
+            runs: list[dict[str, Any]] = []
+            for mtid in mapped_tids:
+                runs.extend(runs_by_ticket.get(mtid, []))
+            runs.sort(key=lambda r: (float(r.get("mtime") or 0.0), str(r.get("dispatch_utc") or r.get("run_id") or "")))
             latest = runs[-1] if runs else None
-            act = active_meta.get(mapped_tid)
-            live_stat = status_tickets.get(mapped_tid) if (watchdog_health["healthy"] or status_json.get("state") == "RUNNING") else None
+            act = None
+            live_stat = None
+            primary_tid = mapped_tids[-1]
+            for mtid in mapped_tids:
+                if act is None and active_meta.get(mtid):
+                    act = active_meta[mtid]
+                    primary_tid = mtid
+                if live_stat is None and (watchdog_health["healthy"] or status_json.get("state") == "RUNNING"):
+                    ls = status_tickets.get(mtid)
+                    if ls:
+                        live_stat = ls
+                        primary_tid = mtid
             br = (act or {}).get("branch") or (latest or {}).get("branch") or default_branch
             wt = wt_by_branch.get(br)
             wt_path = Path(wt["path"]) if wt else (Path(act["worktree"]) if act and act.get("worktree") else None)
             git_info = (
-                get_worktree_git_info(project_dir, wt_path, br, (act or {}).get("base_sha") or impl_base_sha)
+                _cached_git_info(wt_path, br, (act or {}).get("base_sha") or impl_base_sha)
                 if (runs or act or wt)
                 else {"exists": False}
             )
-            brief_rel, brief_bytes = find_brief_file(orch_dir, version, mapped_tid, act)
+            brief_rel, brief_bytes = find_brief_file(orch_dir, version, primary_tid, act)
+            stage_running = bool(act or live_stat or _has_live_stage_process(stage_id))
+            release_tagged = bool(stage_id == "RELEASE-LOCK" and version and version in git_tags and prereqs_done)
 
-            if act or live_stat:
+            if stage_running:
                 st = "running"
             elif latest and latest.get("exit_code") == 0:
                 st = "completed"
             elif latest and (latest.get("exit_code") is None or latest.get("exit_code") != 0):
                 st = "failed"
+            elif release_tagged:
+                st = "completed"
             elif prereqs_done:
                 st = "ready"
             else:
@@ -5693,7 +6901,7 @@ def collect_state(
             n["substeps"] = td["substeps"]
             n["stage_details"] = td
         elif n["kind"] == "milestone":
-            md = parse_review_stage_substeps(project_dir, orch_dir, version, n)
+            md = parse_review_stage_substeps(effective_dir, orch_dir, version, n, known_tags=git_tags)
             n["substeps"] = md["substeps"]
             n["stage_details"] = md
 
@@ -5713,13 +6921,20 @@ def collect_state(
         if r.get("completed_utc"):
             ok = r.get("exit_code") == 0
             dur = f" in {r['duration_sec']}s" if r.get("duration_sec") is not None else ""
+            reason_note = " (output token limit)" if (not ok and r.get("output_truncated")) else ""
+            latest_for_tid = (runs_by_ticket.get(r["ticket_id"]) or [None])[-1]
+            merged_note = (
+                " — verified merged"
+                if (not ok and latest_for_tid is r and node_status_map.get(r["ticket_id"]) == "merged")
+                else ""
+            )
             timeline.append({
                 "time": r["completed_utc"],
-                "type": "complete" if ok else "fail",
+                "type": "complete" if (ok or bool(merged_note)) else "fail",
                 "ticket": r["ticket_id"],
                 "role": r.get("role", ""),
                 "model": r.get("model", ""),
-                "message": f"{r['ticket_id']} exited with code {r.get('exit_code')}{dur}",
+                "message": f"{r['ticket_id']} exited with code {r.get('exit_code')}{dur}{reason_note}{merged_note}",
             })
     timeline.sort(key=lambda e: e["time"], reverse=True)
 
@@ -5779,6 +6994,17 @@ def collect_state(
         "watchdog": status_json,
         "watchdog_health": watchdog_health,
         "pipeline": pipeline,
+        "audits": collect_audit_pipeline_state(effective_dir, orch_dir, nodes) if has_local else {
+            "has_perf_auditor": False,
+            "has_art_auditor": False,
+            "has_perf_harness": False,
+            "perf_branch_hint": "",
+            "reports": [],
+            "latest_profile": None,
+            "medium_debt": [],
+            "total_medium_debt": 0,
+            "recent_runs": [],
+        },
         "pipeline_state": pipeline_state,
         "role_defaults": role_defaults,
         "run_overrides": run_overrides,
@@ -6126,7 +7352,12 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/log":
             rel = qs.get("file", [""])[0]
-            tail = min(int(qs.get("tail", ["200"])[0] or 200), 1000)
+            raw_tail = qs.get("tail", ["200"])[0] or "200"
+            try:
+                tail = max(1, min(int(raw_tail), 1000))
+            except (TypeError, ValueError):
+                self.send_json({"error": f"Invalid tail parameter: {raw_tail}"}, status=HTTPStatus.BAD_REQUEST)
+                return
             target = self._resolve_orch_file(project_id, rel)
             if target is None:
                 self.send_json({"error": "Log file not found"}, status=HTTPStatus.NOT_FOUND)
@@ -6280,7 +7511,13 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             version = str(body.get("version") or "").strip()
             branch = str(body.get("branch") or f"{version}-spec").strip()
             pr_num = body.get("pr_number")
-            pr_int = int(pr_num) if pr_num not in (None, "") else None
+            pr_int: int | None = None
+            if pr_num not in (None, ""):
+                try:
+                    pr_int = int(pr_num)
+                except (TypeError, ValueError):
+                    self.send_json({"error": f"Invalid pr_number: {pr_num}"}, status=HTTPStatus.BAD_REQUEST)
+                    return
             head_sha = str(body.get("head_sha") or "").strip()
             overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
             skip_arch = bool(body.get("skip_architect"))
@@ -6323,13 +7560,25 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(resp, status=status_code)
             return
 
+        if path == "/api/audit/run":
+            kind = str(body.get("kind") or "").strip().lower()
+            status_code, resp = start_audit_run(project_dir, orch_dir, kind)
+            self.send_json(resp, status=status_code)
+            return
+
         if path == "/api/stage/action":
             version = str(body.get("version") or "").strip()
             stage_id = str(body.get("stage_id") or "").strip()
             action = str(body.get("action") or "").strip().lower()
             branch = str(body.get("branch") or "").strip()
             pr_num = body.get("pr_number")
-            pr_int = int(pr_num) if pr_num not in (None, "") else None
+            pr_int: int | None = None
+            if pr_num not in (None, ""):
+                try:
+                    pr_int = int(pr_num)
+                except (TypeError, ValueError):
+                    self.send_json({"error": f"Invalid pr_number: {pr_num}"}, status=HTTPStatus.BAD_REQUEST)
+                    return
             status_code, resp = run_stage_action(
                 project_dir=project_dir,
                 orch_dir=orch_dir,
@@ -6402,6 +7651,9 @@ def resolve_cli_paths(args: argparse.Namespace) -> tuple[list[Path], list[Path]]
 
 
 def main() -> None:
+    cleaned = _clean_pi_child_env()
+    os.environ.clear()
+    os.environ.update(cleaned)
     parser = build_arg_parser()
     args = parser.parse_args()
     explicit_projects, scan_roots = resolve_cli_paths(args)

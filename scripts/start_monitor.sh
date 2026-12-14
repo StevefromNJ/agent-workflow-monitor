@@ -148,6 +148,16 @@ case "${ACTION}" in
 esac
 
 mkdir -p "${STATE_DIR}"
+# Strip ephemeral pi-profile instance env vars when launched from inside a Pi session
+# so dispatched child agents always resolve the real ~/.pi/agent directory.
+if [[ "${PI_CODING_AGENT_DIR:-}" == *"/.pi-profile-switch/instances/"* ]]; then
+  unset PI_CODING_AGENT_DIR
+fi
+unset PI_SESSION_FILE PI_SESSION_ID PI_PROVIDER PI_MODEL PI_REASONING_LEVEL PI_CODING_AGENT AI_AGENT
+if [[ "${PATH:-}" == *"/.pi-profile-switch/instances/"* ]]; then
+  PATH="$(python3 -c 'import os; print(os.pathsep.join(p for p in os.environ.get("PATH","").split(os.pathsep) if "/.pi-profile-switch/instances/" not in p))')"
+  export PATH
+fi
 nohup python3 "${REPO_DIR}/server.py" \
   --host "${HOST}" \
   --port "${PORT}" \
