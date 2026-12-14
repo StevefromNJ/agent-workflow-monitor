@@ -5300,14 +5300,26 @@ def parse_review_stage_substeps(
         doc_text = review_doc.read_text(encoding="utf-8", errors="replace") if review_doc.is_file() else ""
         pass_cnt = len(re.findall(r"\|\s*PASS\s*\|", doc_text, re.I))
         fail_cnt = len(re.findall(r"\|\s*FAIL\s*\|", doc_text, re.I))
+        verdict_matches = re.findall(r"\b(?:Verdict|Overall)\s*[:*]+\s*(PASS|FAIL)\b", doc_text, re.I)
+        post_rem_pass = bool(verdict_matches and verdict_matches[-1].upper() == "PASS")
         baselines_dir = project_dir / "tests" / "playtest" / "baselines" / version
         bl_count = len(list(baselines_dir.glob("*.png"))) if baselines_dir.is_dir() else 0
 
         s_ref = "completed" if (doc_text or st == "completed") else ("running" if st == "running" else "pending")
-        s_doc = "completed" if (doc_text and fail_cnt == 0) else ("failed" if fail_cnt > 0 else ("running" if st == "running" else "pending"))
-        doc_det = f"{pass_cnt} PASS · {fail_cnt} FAIL" if (pass_cnt or fail_cnt) else ("Written" if doc_text else "visual-review.md")
+        if doc_text and (fail_cnt == 0 or post_rem_pass):
+            s_doc = "completed"
+        elif fail_cnt > 0:
+            s_doc = "failed"
+        else:
+            s_doc = "running" if st == "running" else "pending"
+        if post_rem_pass and fail_cnt > 0:
+            doc_det = f"PASS (post-remediation · {pass_cnt} PASS / {fail_cnt} initial FAIL)"
+        elif pass_cnt or fail_cnt:
+            doc_det = f"{pass_cnt} PASS · {fail_cnt} FAIL"
+        else:
+            doc_det = "Written" if doc_text else "visual-review.md"
         s_bl = "completed" if bl_count > 0 else "pending"
-        bl_det = f"{bl_count} locked" if bl_count > 0 else "Awaiting Art Reviewer"
+        bl_det = f"{bl_count} locked" if bl_count > 0 else "Awaiting remediation / lock"
 
         substeps = [
             {"id": "boards", "label": "Side-by-Side Boards", "status": s_ref, "detail": "Look-Dev vs PT-N"},
@@ -5319,7 +5331,7 @@ def parse_review_stage_substeps(
             "substeps": substeps,
             "gates": [],
             "metrics": [
-                {"label": "PT-N PASS / FAIL", "value": f"{pass_cnt} / {fail_cnt}" if (pass_cnt or fail_cnt) else "—"},
+                {"label": "PT-N PASS / FAIL", "value": "PASS (post-remediation)" if (post_rem_pass and fail_cnt > 0) else (f"{pass_cnt} / {fail_cnt}" if (pass_cnt or fail_cnt) else "—")},
                 {"label": "Locked Baselines", "value": str(bl_count)},
             ],
             "notes": notes,
@@ -5328,14 +5340,19 @@ def parse_review_stage_substeps(
     if sid == "REVIEW-ART":
         art_docs = sorted((project_dir / "tests" / "playtest").glob(f"{version}-art-review*.md")) if (project_dir / "tests" / "playtest").is_dir() else []
         doc_text = art_docs[-1].read_text(encoding="utf-8", errors="replace") if art_docs else ""
-        verdict_m = re.search(r"\b(?:Verdict|Overall)\s*[:*]+\s*(PASS|FAIL)\b", doc_text or log_text, re.I)
-        verdict = verdict_m.group(1).upper() if verdict_m else ""
+        verdict_matches = re.findall(r"\b(?:Verdict|Overall)\s*[:*]+\s*(PASS|FAIL)\b", doc_text or log_text, re.I)
+        verdict = verdict_matches[-1].upper() if verdict_matches else ""
         pass_cnt = len(re.findall(r"\|\s*PASS\s*\|", doc_text, re.I))
         fail_cnt = len(re.findall(r"\|\s*FAIL\s*\|", doc_text, re.I))
 
         c_st = "completed" if (runs or doc_text or st == "completed") else "pending"
         l_st = "completed" if verdict == "PASS" else ("failed" if verdict == "FAIL" else ("running" if st == "running" else "pending"))
-        l_det = f"{pass_cnt} PASS · {fail_cnt} FAIL" if (pass_cnt or fail_cnt) else (verdict or "PROC-004 check")
+        if verdict == "PASS" and fail_cnt > 0:
+            l_det = f"PASS (post-remediation · {pass_cnt} PASS / {fail_cnt} initial FAIL)"
+        elif pass_cnt or fail_cnt:
+            l_det = f"{pass_cnt} PASS · {fail_cnt} FAIL"
+        else:
+            l_det = verdict or "PROC-004 check"
         p_st = "completed" if (verdict == "PASS" or st == "completed") else ("failed" if verdict == "FAIL" else "pending")
 
         substeps = [

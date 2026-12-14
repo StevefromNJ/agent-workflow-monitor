@@ -3031,6 +3031,43 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(dag_overlaps[0]["tickets"], ["ARCH-001", "ARCH-002"])
             self.assertEqual(dag_overlaps[0]["groups"], ["1", "2"])
 
+    def test_review_design_and_review_art_post_remediation_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            playtest_dir = proj / "tests" / "playtest"
+            playtest_dir.mkdir(parents=True)
+            (playtest_dir / "v0.3.0-visual-review.md").write_text(
+                "| PT-01 | ART-001 | Vista | PASS | ok |\n"
+                "| PT-02 | ART-002 | Street | FAIL | lighting |\n"
+                "\n## Post-Remediation Addendum\nOverall: PASS\n",
+                encoding="utf-8",
+            )
+            (playtest_dir / "v0.3.0-art-review-v1.md").write_text(
+                "Overall: FAIL\n"
+                "| PT-01 | ART-001 | Vista | PASS | ok |\n"
+                "| PT-02 | ART-002 | Street | FAIL | lighting |\n"
+                "\n## Post-Remediation Addendum\nOverall: PASS\n",
+                encoding="utf-8",
+            )
+
+            orch_dir = proj / "Saved" / "Logs" / "orchestrator"
+            orch_dir.mkdir(parents=True)
+            design_bd = server.parse_review_stage_substeps(
+                proj, orch_dir, "v0.3.0", {"id": "REVIEW-DESIGN", "status": "completed"}
+            )
+            design_doc_step = next(s for s in design_bd["substeps"] if s["id"] == "review-doc")
+            self.assertEqual(design_doc_step["status"], "completed")
+            self.assertIn("post-remediation", design_doc_step["detail"])
+
+            art_bd = server.parse_review_stage_substeps(
+                proj, orch_dir, "v0.3.0", {"id": "REVIEW-ART", "status": "completed"}
+            )
+            art_likeness = next(s for s in art_bd["substeps"] if s["id"] == "likeness")
+            art_prov = next(s for s in art_bd["substeps"] if s["id"] == "provenance")
+            self.assertEqual(art_likeness["status"], "completed")
+            self.assertEqual(art_prov["status"], "completed")
+            self.assertEqual(art_bd["metrics"][0]["value"], "PASS")
+
 
 if __name__ == "__main__":
     unittest.main()

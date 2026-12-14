@@ -884,6 +884,9 @@ test("HTML/CSS/JS structural integrity and removal of top-right PM Chat button a
   assert.doesNotMatch(INDEX_HTML, /id="agent-hub-view"|id="page-switch"/);
   assert.doesNotMatch(APP_JS, /\/api\/agent-chat|agent-hub-view|page-switch/);
   assert.doesNotMatch(STYLES_CSS, /\.agent-hub-view|\.page-switch|\.hub-slash-menu/);
+  assert.doesNotMatch(INDEX_HTML, /data-mode="audits"|id="audits-view"/);
+  assert.doesNotMatch(APP_JS, /getElementById\("audits-view"\)|renderAuditsView/);
+  assert.doesNotMatch(STYLES_CSS, /\.audits-view|\.audits-shell/);
 
   // 2. Every static getElementById in app.js (excluding dynamically rendered ones) exists in index.html
   const dynamicIds = new Set([
@@ -893,7 +896,6 @@ test("HTML/CSS/JS structural integrity and removal of top-right PM Chat button a
     "insp-log-box",
     "btn-refresh-usage",
     "pr-picker-select",
-    "audit-action-status",
   ]);
   const idMatches = [...APP_JS.matchAll(/document\.getElementById\("([^"]+)"\)/g)].map((m) => m[1]);
   assert.ok(idMatches.length > 20, "Expected static element lookups in app.js");

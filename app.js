@@ -132,7 +132,6 @@
     dagEdges: document.getElementById("dag-edges"),
     dagColumns: document.getElementById("dag-columns"),
     dagScroll: document.getElementById("dag-scroll"),
-    auditsView: document.getElementById("audits-view"),
     pipelineViewSwitch: document.getElementById("pipeline-view-switch"),
     canvasHint: document.getElementById("canvas-hint"),
     delegationView: document.getElementById("delegation-view"),
@@ -2073,136 +2072,6 @@
     }
   }
 
-  function renderAuditsView(d) {
-    if (!els.auditsView) return;
-    const au = (d && d.audits) || {};
-    const debt = au.medium_debt || [];
-    const reports = au.reports || [];
-    const runs = au.recent_runs || [];
-    const prof = au.latest_profile || null;
-    const totalMed = Number(au.total_medium_debt || 0);
-
-    const branchBanner = au.perf_branch_hint
-      ? `<div class="audit-banner">Performance Auditor &amp; profiling harness are committed on branch <code>${esc(au.perf_branch_hint)}</code> (isolated from the active milestone). Merge it to <code>main</code> / active branch to enable one-click Perf Profile &amp; Performance Auditor runs here.</div>`
-      : "";
-
-    const debtRows = debt.length
-      ? `<table class="gate-mini-table">
-          <thead><tr><th>Ticket</th><th>Gate</th><th>Decision</th><th>MED</th><th>LOW</th></tr></thead>
-          <tbody>
-            ${debt.map((r) => `<tr>
-              <td><code>${esc(r.ticket_id)}</code></td>
-              <td>${esc(r.gate_name || r.gate_key)}</td>
-              <td class="gate-warn">${esc(r.decision)} (${r.medium} MED)</td>
-              <td><strong>${r.medium}</strong></td>
-              <td>${r.low}</td>
-            </tr>`).join("")}
-          </tbody>
-        </table>`
-      : `<div class="audit-empty">No advisory MEDIUM/LOW gate findings recorded in the current milestone.</div>`;
-
-    const reportsHtml = reports.length
-      ? `<div class="audit-list">
-          ${reports.map((rep) => `
-            <div class="audit-item">
-              <span class="audit-pill ${rep.kind === "perf" ? "pill-perf" : "pill-art"}">${rep.kind === "perf" ? "PERF" : "ART"}</span>
-              <span class="audit-name">${esc(rep.name)}</span>
-              <span class="audit-meta">${esc(rep.size_kb)} KB · ${esc(rep.mtime_utc)}</span>
-            </div>`).join("")}
-        </div>`
-      : `<div class="audit-empty">No audit reports found yet under <code>docs/*_audit_findings_*.md</code>.</div>`;
-
-    const runsHtml = runs.length
-      ? `<div class="audit-list">
-          ${runs.map((r) => `
-            <div class="audit-item">
-              <span class="audit-pill pill-${esc(r.status)}">${esc(r.status.toUpperCase())}</span>
-              <span class="audit-name">${esc(r.name)}</span>
-              <span class="audit-meta">${esc(r.mtime_utc)}</span>
-            </div>`).join("")}
-        </div>`
-      : `<div class="audit-empty">No standalone audit runs launched from the monitor yet.</div>`;
-
-    const profHtml = prof
-      ? `<div class="audit-profile-meta">Latest profile: <strong>${esc(prof.version)}</strong> (<code>${esc(prof.git_sha)}</code> · ${esc(prof.timestamp_utc)}) — Buckets: ${Object.keys(prof.telemetry || {}).length}, Advisory MED: ${(prof.tech_debt && prof.tech_debt.total_medium) || 0}</div>`
-      : `<div class="audit-empty">No <code>Saved/Perf/*/profile-summary.json</code> captured yet.</div>`;
-
-    els.auditsView.innerHTML = `
-      <div class="audits-shell">
-        <div class="audits-header">
-          <div>
-            <h2>⚡ Optimization &amp; Audit Pipeline <span class="audit-proc-tag">PROC-006</span></h2>
-            <p>Separate from the Feature &amp; Design pipeline. Runs read-only profiling, art audits, and accumulated MEDIUM tech-debt triage on dedicated branches.</p>
-          </div>
-          <div class="audits-actions">
-            <button class="audit-btn" data-audit-kind="perf-profile" ${au.has_perf_harness ? "" : "disabled"} title="${au.has_perf_harness ? "Run tools/perf/run_perf_profile.py" : "Merge feat/perf-audit-pipeline to enable"}">▶ Run Perf Profile</button>
-            <button class="audit-btn" data-audit-kind="perf-audit" ${au.has_perf_auditor ? "" : "disabled"} title="${au.has_perf_auditor ? "Dispatch Performance Auditor (Mode A)" : "Merge feat/perf-audit-pipeline to enable"}">⚡ Performance Auditor</button>
-            <button class="audit-btn" data-audit-kind="art-audit" ${au.has_art_auditor ? "" : "disabled"} title="${au.has_art_auditor ? "Dispatch Art Auditor" : "agents/art-auditor.md not found"}">🎨 Art Auditor</button>
-          </div>
-        </div>
-        ${branchBanner}
-        <div id="audit-action-status" class="audit-status-line"></div>
-        <div class="audits-grid">
-          <div class="audit-card">
-            <div class="audit-card-head">
-              <h3>Accumulated MEDIUM Gate Debt (Current Milestone)</h3>
-              <span class="audit-count-badge ${totalMed > 0 ? "warn" : ""}">${totalMed} MED</span>
-            </div>
-            ${debtRows}
-          </div>
-          <div class="audit-card">
-            <div class="audit-card-head">
-              <h3>Audit Reports (<code>docs/</code>)</h3>
-              <span class="audit-count-badge">${reports.length}</span>
-            </div>
-            ${reportsHtml}
-          </div>
-          <div class="audit-card">
-            <div class="audit-card-head">
-              <h3>Performance Telemetry Snapshot</h3>
-              <span class="audit-count-badge">${au.has_perf_harness ? "READY" : "BRANCH"}</span>
-            </div>
-            ${profHtml}
-          </div>
-          <div class="audit-card">
-            <div class="audit-card-head">
-              <h3>Recent Standalone Audit Runs</h3>
-              <span class="audit-count-badge">${runs.length}</span>
-            </div>
-            ${runsHtml}
-          </div>
-        </div>
-      </div>
-    `;
-
-    els.auditsView.querySelectorAll(".audit-btn[data-audit-kind]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const kind = btn.dataset.auditKind;
-        const statusEl = document.getElementById("audit-action-status");
-        if (statusEl) statusEl.textContent = `Starting ${kind}...`;
-        btn.disabled = true;
-        try {
-          const resp = await fetch("/api/audit/run", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-            body: JSON.stringify({ project: state.project, kind }),
-          });
-          const res = await resp.json().catch(() => ({}));
-          if (statusEl) {
-            statusEl.textContent = resp.ok && res.ok
-              ? `Started ${kind} (PID ${res.pid}) → ${res.log}`
-              : `Error: ${res.error || `HTTP ${resp.status}`}`;
-          }
-          setTimeout(() => fetchState(true), 1000);
-        } catch (err) {
-          if (statusEl) statusEl.textContent = `Error: ${err.message || err}`;
-        } finally {
-          btn.disabled = false;
-        }
-      });
-    });
-  }
-
   function setPipelineViewMode(mode) {
     state.pipelineViewMode = mode;
     if (els.pipelineViewSwitch) {
@@ -2211,24 +2080,17 @@
       });
     }
     const isDeleg = mode === "delegation";
-    const isDag = mode === "dag";
-    const isAudits = mode === "audits";
     if (els.delegationView) els.delegationView.style.display = isDeleg ? "flex" : "none";
-    if (els.dagScroll) els.dagScroll.style.display = isDag ? "" : "none";
-    if (els.auditsView) els.auditsView.style.display = isAudits ? "block" : "none";
+    if (els.dagScroll) els.dagScroll.style.display = isDeleg ? "none" : "";
     if (els.canvasHint) {
       els.canvasHint.textContent = isDeleg
         ? "Drag to orbit 3D office · Click any agent or floating HUD row to inspect & control"
-        : isAudits
-          ? "Separate Optimization & Audit pipeline (PROC-006) — profiling, art audits & MEDIUM tech-debt triage"
-          : "Hover a card to trace lines (cyan = upstream · amber = downstream) · Click to inspect";
+        : "Hover a card to trace lines (cyan = upstream · amber = downstream) · Click to inspect";
     }
     if (state.data) {
       if (isDeleg) {
         renderDelegationView(state.data);
         if (state.office3d) setTimeout(() => state.office3d.resize(), 40);
-      } else if (isAudits) {
-        renderAuditsView(state.data);
       } else {
         renderDAG(state.data);
       }
@@ -2423,7 +2285,6 @@
       renderPrLaunchBar();
       renderDelegationView(d);
       renderDAG(d);
-      if (state.pipelineViewMode === "audits") renderAuditsView(d);
       renderInspector(d);
     }
     renderBottomTabs(d);
