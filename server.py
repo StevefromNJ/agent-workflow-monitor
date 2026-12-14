@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import fnmatch
 import hashlib
 import importlib.util
 import json
@@ -4986,6 +4987,7 @@ def parse_log_metadata(
     branch = find_field(head_text, "Branch")
     worktree = find_field(head_text, "Worktree")
     base_sha = find_field(head_text, "Base SHA") or ""
+    caused_by = find_field(head_text, "Caused By") or find_field(head_text, "Attached To") or ""
 
     role = ""
     if role_raw:
@@ -5105,6 +5107,7 @@ def parse_log_metadata(
         "branch": branch or "",
         "worktree": worktree or "",
         "base_sha": base_sha,
+        "caused_by": caused_by,
         "dispatch_utc": dispatch_utc,
         "completed_utc": completed_utc,
         "duration_sec": duration_sec,
@@ -6251,6 +6254,39 @@ _REM_ROLE_TOKENS: dict[str, str] = {
 }
 
 
+def _owns_patterns_overlap(a: str, b: str) -> bool:
+    """Return True when two normalized owns/path patterns overlap (exact, prefix, or glob)."""
+    pa = a.strip().strip("`'\"").replace("\\", "/").rstrip("/")
+    pb = b.strip().strip("`'\"").replace("\\", "/").rstrip("/")
+    if not pa or not pb:
+        return False
+    if pa == pb:
+        return True
+    if pa.startswith(pb + "/") or pb.startswith(pa + "/"):
+        return True
+    if any(ch in pa for ch in "*?[") and fnmatch.fnmatchcase(pb, pa):
+        return True
+    if any(ch in pb for ch in "*?[") and fnmatch.fnmatchcase(pa, pb):
+        return True
+    pa_base = re.split(r"[*?\[]", pa, maxsplit=1)[0].rstrip("/")
+    pb_base = re.split(r"[*?\[]", pb, maxsplit=1)[0].rstrip("/")
+    if pa_base and pb_base and (pa_base == pb_base or pa_base.startswith(pb_base + "/") or pb_base.startswith(pa_base + "/")):
+        return True
+    return False
+
+
+def _extract_prompt_focus_text(prompt_text: str) -> str:
+    """Prioritize task-specific metadata & orchestrator instructions over role boilerplate."""
+    parts: list[str] = []
+    for marker in ("ADDITIONAL ORCHESTRATOR INSTRUCTIONS:", "ASSIGNMENT METADATA:"):
+        idx = prompt_text.find(marker)
+        if idx != -1:
+            parts.append(prompt_text[idx:idx + 12288])
+    if parts:
+        return "\n".join(parts)
+    return prompt_text[:16384]
+
+
 def _infer_remediation_parent(
     tid: str,
     act: dict[str, Any],
@@ -6260,17 +6296,34 @@ def _infer_remediation_parent(
     available_stage_ids: set[str],
     orch_dir: Path,
     version: str,
+    extra_parent_map: dict[str, str] | None = None,
 ) -> str:
     """Infer the causing ticket or pipeline stage ID for an error/blocker/remediation task."""
     spec_ids = [t["id"] for t in spec_tickets]
     spec_id_set = set(spec_ids)
     valid_parents = spec_id_set | available_stage_ids
+    extra_parents = extra_parent_map or {}
 
-    # 1. Explicit metadata from watchdog/dispatch
-    for key in ("attached_to", "parent_ticket", "caused_by"):
-        val = str(act.get(key) or "").strip()
-        if val and val in valid_parents and val != tid:
+    def _resolve_candidate(raw_val: str) -> str:
+        val = raw_val.strip()
+        if not val or val == tid:
+            return ""
+        if val in valid_parents:
             return val
+        if val in extra_parents and extra_parents[val] in valid_parents:
+            return extra_parents[val]
+        return ""
+
+    # 1. Explicit metadata from watchdog/dispatch (active JSON or dispatch log header)
+    for key in ("attached_to", "parent_ticket", "caused_by"):
+        resolved = _resolve_candidate(str(act.get(key) or ""))
+        if resolved:
+            return resolved
+    for run in reversed(runs):
+        for key in ("caused_by", "attached_to", "parent_ticket"):
+            resolved = _resolve_candidate(str(run.get(key) or ""))
+            if resolved:
+                return resolved
 
     up = tid.upper()
 
@@ -6314,35 +6367,38 @@ def _infer_remediation_parent(
             if len(grp_candidates) == 1:
                 return grp_candidates[0]["id"]
 
-    # 4. Prompt / brief / log text inspection (first 4 KiB) for a referenced spec ticket ID
+    # 4. Prompt / log / brief text inspection (task-focused prompt sections + full prompt up to 64 KiB)
+    task_texts: list[str] = []
+    brief_texts: list[str] = []
+    last_run = runs[-1] if runs else {}
+    if last_run.get("rel_path"):
+        lp = orch_dir / str(last_run["rel_path"])
+        if lp.is_file():
+            try:
+                task_texts.append(lp.read_text(encoding="utf-8", errors="replace")[:8192])
+            except OSError:
+                pass
+    if version:
+        pdir = orch_dir / version / "prompts"
+        if pdir.is_dir():
+            for pf in sorted(pdir.glob(f"{tid}*.prompt.txt"), reverse=True)[:1]:
+                try:
+                    raw_prompt = pf.read_text(encoding="utf-8", errors="replace")[:65536]
+                    task_texts.append(_extract_prompt_focus_text(raw_prompt))
+                except OSError:
+                    pass
+        bpath = orch_dir / version / "briefs" / f"{tid}.md"
+        if bpath.is_file():
+            try:
+                brief_texts.append(bpath.read_text(encoding="utf-8", errors="replace")[:4096])
+            except OSError:
+                pass
+
     if spec_ids:
-        probe_texts: list[str] = []
-        last_run = runs[-1] if runs else {}
-        if last_run.get("rel_path"):
-            lp = orch_dir / str(last_run["rel_path"])
-            if lp.is_file():
-                try:
-                    probe_texts.append(lp.read_text(encoding="utf-8", errors="replace")[:4096])
-                except OSError:
-                    pass
-        if version:
-            pdir = orch_dir / version / "prompts"
-            if pdir.is_dir():
-                for pf in sorted(pdir.glob(f"{tid}*.prompt.txt"), reverse=True)[:1]:
-                    try:
-                        probe_texts.append(pf.read_text(encoding="utf-8", errors="replace")[:4096])
-                    except OSError:
-                        pass
-            bpath = orch_dir / version / "briefs" / f"{tid}.md"
-            if bpath.is_file():
-                try:
-                    probe_texts.append(bpath.read_text(encoding="utf-8", errors="replace")[:4096])
-                except OSError:
-                    pass
-        combined_probe = "\n".join(probe_texts)
+        combined_probe = "\n".join(task_texts + brief_texts)
         if combined_probe:
             kw_m = re.search(
-                r"(?:fix(?:es|ing)?|remediat\w*|block(?:er|ed|ing)?|caused\s+by|failed|from\s+ticket|parent)\b[^\n]{0,60}?\b("
+                r"(?:fix(?:es|ing)?|remediat\w*|block(?:er|ed|ing)?|caused\s+by|failed|from\s+ticket|parent|sync\w*)\b[^\n]{0,80}?\b("
                 + "|".join(re.escape(sid) for sid in sorted(spec_ids, key=len, reverse=True))
                 + r")\b",
                 combined_probe,
@@ -6353,23 +6409,48 @@ def _infer_remediation_parent(
                 for sid in spec_ids:
                     if sid.upper() == matched_up:
                         return sid
-            mentioned: list[str] = []
-            for sid in spec_ids:
-                if re.search(rf"(?<![A-Z0-9]){re.escape(sid)}(?![A-Z0-9])", combined_probe, re.I):
-                    mentioned.append(sid)
-            if len(mentioned) == 1:
-                return mentioned[0]
+            for corpus in ("\n".join(task_texts), combined_probe):
+                if not corpus:
+                    continue
+                mentioned: list[str] = []
+                for sid in spec_ids:
+                    if re.search(rf"(?<![A-Z0-9]){re.escape(sid)}(?![A-Z0-9])", corpus, re.I):
+                        mentioned.append(sid)
+                if len(mentioned) == 1:
+                    return mentioned[0]
 
-    # 5. Owns path overlap with a unique spec ticket
-    rem_owns = {p.strip().rstrip("/") for p in (act.get("owns") or []) if isinstance(p, str) and p.strip()}
+    # 4b. Chained remediation reference (e.g., REM0-TA-SYNC referencing REM0-IMP-LAYOUT)
+    if extra_parents and task_texts:
+        task_blob = "\n".join(task_texts)
+        for other_id in sorted(extra_parents.keys(), key=len, reverse=True):
+            if other_id == tid:
+                continue
+            parent_val = extra_parents[other_id]
+            if parent_val in valid_parents and re.search(
+                rf"(?<![A-Z0-9]){re.escape(other_id)}(?![A-Z0-9])", task_blob, re.I
+            ):
+                return parent_val
+
+    # 5. Owns path overlap scoring (exact, prefix, or glob; unique strict winner, role tie-break)
+    rem_owns = [p.strip().rstrip("/") for p in (act.get("owns") or []) if isinstance(p, str) and p.strip()]
     if rem_owns:
-        owner_hits: list[str] = []
+        raw_role = str(act.get("role") or (runs[-1].get("role") if runs else "") or "").strip().lower()
+        rem_role = PIPELINE_ROLE_ALIASES.get(raw_role, raw_role)
+        scored: list[tuple[int, int, str]] = []
         for t in spec_tickets:
-            t_owns = {p.strip().rstrip("/") for p in (t.get("owns") or []) if isinstance(p, str) and p.strip()}
-            if rem_owns & t_owns:
-                owner_hits.append(t["id"])
-        if len(owner_hits) == 1:
-            return owner_hits[0]
+            t_owns = [p.strip().rstrip("/") for p in (t.get("owns") or []) if isinstance(p, str) and p.strip()]
+            if not t_owns:
+                continue
+            overlap_cnt = sum(1 for rp in rem_owns if any(_owns_patterns_overlap(rp, tp) for tp in t_owns))
+            if overlap_cnt > 0:
+                t_role = t.get("role_key") or PIPELINE_ROLE_ALIASES.get(str(t.get("owner") or "").strip().lower(), "")
+                role_match = 1 if (rem_role and t_role == rem_role) else 0
+                scored.append((overlap_cnt, role_match, t["id"]))
+        if scored:
+            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            best_cnt, best_role, best_id = scored[0]
+            if len(scored) == 1 or scored[1][0] < best_cnt or (scored[1][0] == best_cnt and scored[1][1] < best_role):
+                return best_id
 
     # 6. Stage-level remediation prefixes
     if up.startswith(("CR-FIX", "CODE-REVIEW-FIX", "REM-CR")) and "CODE-REVIEW" in available_stage_ids:
@@ -6381,6 +6462,8 @@ def _infer_remediation_parent(
             return "REVIEW-DESIGN"
     if up.startswith(("QG-FIX", "QG-", "GATE-FIX")) and "STAGE1-GATES" in available_stage_ids:
         return "STAGE1-GATES"
+    if up.startswith(("REM0-", "REM0_")) and "ORCHESTRATOR" in available_stage_ids:
+        return "ORCHESTRATOR"
 
     return ""
 
@@ -6658,6 +6741,21 @@ def collect_state(
     )
 
     available_stage_ids: set[str] = set()
+    if (
+        version
+        and (
+            pipeline.get("has_pipeline_runner")
+            or pipeline_state
+            or "PRODUCT-MANAGER" in runs_by_ticket
+            or "SOFTWARE-ARCHITECT" in runs_by_ticket
+            or "ORCHESTRATOR" in runs_by_ticket
+            or "PRODUCT-MANAGER" in active_meta
+            or "SOFTWARE-ARCHITECT" in active_meta
+            or "ORCHESTRATOR" in active_meta
+            or matching_pr
+        )
+    ):
+        available_stage_ids.add("ORCHESTRATOR")
     if spec_tickets:
         if pipeline["has_quality_gates"]:
             available_stage_ids.add("STAGE1-GATES")
@@ -6668,6 +6766,7 @@ def collect_state(
         if pipeline["has_code_review"]:
             available_stage_ids.add("CODE-REVIEW")
 
+    extra_parent_map: dict[str, str] = {}
     for tid in list(runs_by_ticket.keys()) + list(active_meta.keys()):
         if tid in spec_ids or tid in pre_exec_ids or tid in seen_extra:
             continue
@@ -6690,7 +6789,10 @@ def collect_state(
             available_stage_ids,
             orch_dir,
             version,
+            extra_parent_map=extra_parent_map,
         )
+        if attached_parent:
+            extra_parent_map[tid] = attached_parent
         if attached_parent and attached_parent in ticket_group_map:
             parent_grp = ticket_group_map[attached_parent]
             ticket_group_map[tid] = {
@@ -6712,6 +6814,36 @@ def collect_state(
             "verification_cmd": "",
             "attached_to": attached_parent,
         })
+
+    # Second pass for chained remediations whose parent remediation appeared later in iteration order
+    if extra_parent_map:
+        for et in extra_tickets:
+            if et.get("attached_to"):
+                continue
+            tid = et["id"]
+            runs = runs_by_ticket.get(tid, [])
+            act = active_meta.get(tid) or {}
+            attached_parent = _infer_remediation_parent(
+                tid,
+                act,
+                runs,
+                spec_tickets,
+                ticket_group_map,
+                available_stage_ids,
+                orch_dir,
+                version,
+                extra_parent_map=extra_parent_map,
+            )
+            if attached_parent:
+                et["attached_to"] = attached_parent
+                extra_parent_map[tid] = attached_parent
+                if attached_parent in ticket_group_map:
+                    parent_grp = ticket_group_map[attached_parent]
+                    ticket_group_map[tid] = {
+                        "index": parent_grp["index"],
+                        "name": parent_grp["name"],
+                        "parallel": parent_grp["parallel"],
+                    }
 
     combined_tickets = spec_tickets + extra_tickets
 
@@ -7388,7 +7520,7 @@ def collect_state(
         if not leaf_ticket_ids:
             leaf_ticket_ids = [spec_tickets[-1]["id"]]
         impl_remediation_blocking = any(
-            (not et.get("attached_to") or et.get("attached_to") in spec_ids)
+            (not et.get("attached_to") or et.get("attached_to") in spec_ids or et.get("attached_to") == "ORCHESTRATOR")
             and node_status_map.get(et["id"]) not in done_states
             for et in extra_tickets
         )
@@ -7645,14 +7777,6 @@ def collect_state(
         )
 
         nodes.extend(review_nodes)
-        review_by_id = {rn["id"]: rn for rn in review_nodes}
-        for n in nodes:
-            parent_id = n.get("attached_to")
-            if parent_id and parent_id in review_by_id:
-                pnode = review_by_id[parent_id]
-                n["group_index"] = pnode["group_index"]
-                n["group_name"] = pnode["group_name"]
-                n["parallel"] = pnode["parallel"]
         for rn in review_nodes:
             for dep in rn["depends_on"]:
                 edges.append({
@@ -7661,6 +7785,16 @@ def collect_state(
                     "active": rn["status"] in ("running", "ready") and node_status_map.get(dep) in done_states,
                     "done": rn["status"] in done_states and node_status_map.get(dep) in done_states,
                 })
+
+    # Ensure every attached remediation inherits its parent node's column group metadata
+    parent_by_id = {pn["id"]: pn for pn in nodes}
+    for n in nodes:
+        parent_id = n.get("attached_to")
+        if parent_id and parent_id in parent_by_id:
+            pnode = parent_by_id[parent_id]
+            n["group_index"] = pnode["group_index"]
+            n["group_name"] = pnode["group_name"]
+            n["parallel"] = pnode["parallel"]
 
     # Attach live gate/verification/review sub-steps to every pipeline stage node
     ticket_nodes_all = [n for n in nodes if n["kind"] == "ticket"]

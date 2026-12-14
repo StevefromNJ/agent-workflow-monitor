@@ -3686,6 +3686,129 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         self.assertTrue(resp.get("reset"))
         self.assertEqual(resp.get("action"), "reset")
 
+    def test_remediation_attachment_explicit_log_header_long_prompt_owns_scoring_and_rem0(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "rem-attach-advanced"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.6.0"
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "agents").mkdir(parents=True)
+            (repo / "quality-gates").mkdir(parents=True)
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            (repo / "agents" / "orchestrator.md").write_text("# orchestrator\n", encoding="utf-8")
+            (repo / "quality-gates" / "run_gates.py").write_text("# gates\n", encoding="utf-8")
+            (repo / "tools" / "orchestrator" / "pipeline.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            (ver / "prompts").mkdir(parents=True)
+            (orch / "active").mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (repo / "docs" / "specs" / "v0.6.0-technical-spec.md").write_text(
+                "# Technical Spec v0.6.0\n\n"
+                "## Implementation Tickets\n\n"
+                "| ID | Title | Owner | Scope | Depends On | ACs | Checks |\n"
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+                "| ARCH-001 | Layout | Implementer | Owns: tools/city/ | None | AC-01 | T-01 |\n"
+                "| ARCH-004 | Terrain | Technical Artist | Owns: tools/dcc/common.py, Staging/Terrain/, Staging/Catalog/ | ARCH-001 | AC-04 | T-04 |\n"
+                "| ARCH-007 | Streets | Technical Artist | Owns: Staging/Streets/ | ARCH-004 | AC-07 | T-07 |\n\n"
+                "### Execution Plan\n\n"
+                "| Group | Tickets | Parallel | Notes |\n"
+                "| :--- | :--- | :--- | :--- |\n"
+                "| Group 1 | ARCH-001 | No | Layout |\n"
+                "| Group 2 | ARCH-004 | No | Terrain |\n"
+                "| Group 3 | ARCH-007 | No | Streets |\n",
+                encoding="utf-8",
+            )
+            # 1. Explicit Caused By header in dispatch log (no active JSON remaining) -> attaches to ARCH-007
+            (ver / "REM0-EXPLICIT-20261214-210000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    REM0-EXPLICIT\n"
+                "Run ID:       REM0-EXPLICIT-1\n"
+                "Caused By:    ARCH-007\n"
+                "Role Profile: agents/technical-artist.md (technical-artist)\n"
+                "Dispatch UTC: 2026-12-14T21:00:00Z\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T21:05:00Z ===\n",
+                encoding="utf-8",
+            )
+            # 2. Long prompt (>5 KiB boilerplate) with ADDITIONAL ORCHESTRATOR INSTRUCTIONS at tail -> attaches to ARCH-001
+            (ver / "REM0-LONG-PROMPT-20261214-211000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    REM0-LONG-PROMPT\n"
+                "Run ID:       REM0-LONG-PROMPT-1\n"
+                "Role Profile: agents/implementer.md (implementer)\n"
+                "Dispatch UTC: 2026-12-14T21:10:00Z\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T21:12:00Z ===\n",
+                encoding="utf-8",
+            )
+            (ver / "prompts" / "REM0-LONG-PROMPT-1.prompt.txt").write_text(
+                ("Role boilerplate instructions. " * 250)
+                + "\nADDITIONAL ORCHESTRATOR INSTRUCTIONS:\n"
+                + "Fix layout regressions caused by ARCH-001 berth spacing.\n",
+                encoding="utf-8",
+            )
+            # 3. Chained remediation referencing REM0-LONG-PROMPT -> inherits ARCH-001
+            (ver / "REM0-CHAINED-20261214-211500.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    REM0-CHAINED\n"
+                "Run ID:       REM0-CHAINED-1\n"
+                "Role Profile: agents/technical-artist.md (technical-artist)\n"
+                "Dispatch UTC: 2026-12-14T21:15:00Z\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T21:18:00Z ===\n",
+                encoding="utf-8",
+            )
+            (ver / "prompts" / "REM0-CHAINED-1.prompt.txt").write_text(
+                "ADDITIONAL ORCHESTRATOR INSTRUCTIONS:\n"
+                "Sync staging artifacts after merged REM0-LONG-PROMPT.\n",
+                encoding="utf-8",
+            )
+            # 4. Unmatched REM0-* remediation -> attaches to ORCHESTRATOR instead of orphan column
+            (ver / "REM0-ORCH-CLEANUP-20261214-212000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    REM0-ORCH-CLEANUP\n"
+                "Run ID:       REM0-ORCH-CLEANUP-1\n"
+                "Role Profile: agents/technical-artist.md (technical-artist)\n"
+                "Dispatch UTC: 2026-12-14T21:20:00Z\n"
+                "===================================\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T21:22:00Z ===\n",
+                encoding="utf-8",
+            )
+
+            projects = server.discover_projects([repo], [])
+            state = server.collect_state(repo, projects[0]["id"], projects, requested_version="v0.6.0")
+            nodes = {n["id"]: n for n in state["nodes"]}
+
+            self.assertEqual(nodes["REM0-EXPLICIT"]["attached_to"], "ARCH-007")
+            self.assertEqual(nodes["REM0-LONG-PROMPT"]["attached_to"], "ARCH-001")
+            self.assertEqual(nodes["REM0-CHAINED"]["attached_to"], "ARCH-001")
+            self.assertEqual(nodes["REM0-ORCH-CLEANUP"]["attached_to"], "ORCHESTRATOR")
+            self.assertEqual(nodes["REM0-ORCH-CLEANUP"]["group_index"], nodes["ORCHESTRATOR"]["group_index"])
+            self.assertFalse(any(n["group_name"] == "Tasks / Remediation" for n in state["nodes"]))
+
+            # 5. Multi-ticket owns overlap selects the unique strict winner (ARCH-004: 3 vs ARCH-007: 1)
+            inferred = server._infer_remediation_parent(
+                "REM0-TA-SYNC",
+                {
+                    "role": "technical-artist",
+                    "owns": [
+                        "tools/dcc/common.py",
+                        "Staging/Terrain/T_Map.png",
+                        "Staging/Catalog/Catalog.json",
+                        "Staging/Streets/Road.fbx",
+                    ],
+                },
+                [],
+                [
+                    {"id": "ARCH-004", "owner": "Technical Artist", "owns": ["tools/dcc/common.py", "Staging/Terrain/", "Staging/Catalog/"]},
+                    {"id": "ARCH-007", "owner": "Technical Artist", "owns": ["Staging/Streets/"]},
+                ],
+                {},
+                {"ORCHESTRATOR", "STAGE1-GATES"},
+                orch,
+                "v0.6.0",
+            )
+            self.assertEqual(inferred, "ARCH-004")
+
 
 if __name__ == "__main__":
     unittest.main()
