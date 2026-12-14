@@ -286,7 +286,7 @@ _PM_CHAT_LOCK = threading.Lock()
 _PM_CHAT_ACTIVE: dict[str, dict[str, Any]] = {}
 
 _MODELS_CACHE_LOCK = threading.Lock()
-_MODELS_CACHE: tuple[float, dict[str, Any]] | None = None
+_MODELS_CACHE: tuple[float, tuple[Any, ...], dict[str, Any]] | None = None
 MODELS_CACHE_TTL_SEC = 300.0
 
 _ORCH_MODS_LOCK = threading.Lock()
@@ -298,7 +298,7 @@ MODEL_OVERRIDE_HEADING_RE = re.compile(
     r"^#{2,3}\s+(?:Workflow\s+Model\s+Overrides|Agent\s+Model\s+Overrides|Model\s+Overrides|Model\s+Routing)\b",
     re.IGNORECASE,
 )
-VALID_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh")
+VALID_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 PIPELINE_ROLE_ALIASES: dict[str, str] = {
     "product manager": "product-manager",
     "product-manager": "product-manager",
@@ -391,12 +391,12 @@ TICKET_ID_RE = re.compile(r"^[A-Z]{2,10}-\d+[A-Z0-9-]*$")
 VERSION_DIR_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
 
 
-def run_cmd(cmd: list[str], timeout: float = 4.0) -> str:
+def run_cmd(cmd: list[str], timeout: float = 4.0, *, env: dict[str, str] | None = None) -> str:
     try:
-        env: dict[str, str] | None = None
+        run_env: dict[str, str] | None = env
         if cmd and os.path.basename(str(cmd[0])).lower() in ("git", "git.exe"):
-            env = dict(os.environ)
-            env["GIT_OPTIONAL_LOCKS"] = "0"
+            run_env = dict(os.environ if run_env is None else run_env)
+            run_env["GIT_OPTIONAL_LOCKS"] = "0"
         proc = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
@@ -404,7 +404,7 @@ def run_cmd(cmd: list[str], timeout: float = 4.0) -> str:
             text=True,
             timeout=timeout,
             check=False,
-            env=env,
+            env=run_env,
         )
         return proc.stdout or ""
     except Exception:
@@ -1811,21 +1811,234 @@ def collect_usage_snapshot(project_dir: Path, force_refresh: bool = False) -> di
     }
 
 
+def _pi_agent_dir() -> Path:
+    """Resolve the real Pi agent configuration directory (~/.pi/agent or PI_CODING_AGENT_DIR)."""
+    env = _clean_pi_child_env()
+    raw = str(env.get("PI_CODING_AGENT_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".pi" / "agent"
+
+
+def _file_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _split_model_thinking_suffix(pattern: str) -> tuple[str, str | None]:
+    """Split an optional ':<thinking>' suffix from a Pi model pattern."""
+    if ":" not in pattern:
+        return pattern, None
+    base, suffix = pattern.rsplit(":", 1)
+    lvl = suffix.strip().lower()
+    if lvl in VALID_THINKING_LEVELS:
+        return base, lvl
+    return pattern, None
+
+
+def _load_pi_model_metadata(agent_dir: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    """Load per-model reasoning and thinkingLevelMap metadata from Pi's models-store.json and models.json."""
+    meta: dict[tuple[str, str], dict[str, Any]] = {}
+
+    store_data = safe_read_json(agent_dir / "models-store.json")
+    if isinstance(store_data, dict):
+        for prov_name, prov_cfg in store_data.items():
+            if not isinstance(prov_cfg, dict):
+                continue
+            models_arr = prov_cfg.get("models")
+            if not isinstance(models_arr, list):
+                continue
+            for item in models_arr:
+                if not isinstance(item, dict):
+                    continue
+                mod_id = str(item.get("id") or "").strip()
+                prov = str(item.get("provider") or prov_name or "").strip()
+                if not prov or not mod_id:
+                    continue
+                entry: dict[str, Any] = {"reasoning": bool(item.get("reasoning", False))}
+                if isinstance(item.get("thinkingLevelMap"), dict):
+                    entry["thinkingLevelMap"] = dict(item["thinkingLevelMap"])
+                meta[(prov.lower(), mod_id.lower())] = entry
+
+    models_json = safe_read_json(agent_dir / "models.json")
+    if isinstance(models_json, dict) and isinstance(models_json.get("providers"), dict):
+        for prov_name, prov_cfg in models_json["providers"].items():
+            if not isinstance(prov_cfg, dict):
+                continue
+            prov = str(prov_name).strip()
+            if not prov:
+                continue
+            custom_models = prov_cfg.get("models")
+            if isinstance(custom_models, list):
+                for item in custom_models:
+                    if not isinstance(item, dict):
+                        continue
+                    mod_id = str(item.get("id") or "").strip()
+                    if not mod_id:
+                        continue
+                    key = (prov.lower(), mod_id.lower())
+                    cur = dict(meta.get(key) or {"reasoning": bool(item.get("reasoning", False))})
+                    if "reasoning" in item:
+                        cur["reasoning"] = bool(item["reasoning"])
+                    if isinstance(item.get("thinkingLevelMap"), dict):
+                        merged_tmap = dict(cur.get("thinkingLevelMap") or {})
+                        merged_tmap.update(item["thinkingLevelMap"])
+                        cur["thinkingLevelMap"] = merged_tmap
+                    meta[key] = cur
+            overrides = prov_cfg.get("modelOverrides")
+            if isinstance(overrides, dict):
+                for mod_id, ov in overrides.items():
+                    if not isinstance(ov, dict):
+                        continue
+                    key = (prov.lower(), str(mod_id).strip().lower())
+                    cur = dict(meta.get(key) or {"reasoning": True})
+                    if "reasoning" in ov:
+                        cur["reasoning"] = bool(ov["reasoning"])
+                    if isinstance(ov.get("thinkingLevelMap"), dict):
+                        merged_tmap = dict(cur.get("thinkingLevelMap") or {})
+                        merged_tmap.update(ov["thinkingLevelMap"])
+                        cur["thinkingLevelMap"] = merged_tmap
+                    meta[key] = cur
+
+    return meta
+
+
+def _compute_model_thinking_levels(
+    meta: dict[str, Any] | None,
+    *,
+    fallback_thinking: bool = True,
+) -> list[str]:
+    """Compute supported thinking levels for a model, matching Pi's getSupportedThinkingLevels."""
+    if meta is not None:
+        if not meta.get("reasoning", False):
+            return ["off"]
+        tmap = meta.get("thinkingLevelMap")
+        if isinstance(tmap, dict):
+            levels: list[str] = []
+            for lvl in VALID_THINKING_LEVELS:
+                if lvl in tmap and tmap[lvl] is None:
+                    continue
+                if lvl in ("xhigh", "max") and lvl not in tmap:
+                    continue
+                levels.append(lvl)
+            return levels or ["off"]
+        return ["off", "minimal", "low", "medium", "high"]
+    if not fallback_thinking:
+        return ["off"]
+    return ["off", "minimal", "low", "medium", "high", "xhigh"]
+
+
+def _load_pi_enabled_models(agent_dir: Path) -> list[str]:
+    """Load Pi's scoped/enabled models list from settings.json (the /models selector scope)."""
+    settings = safe_read_json(agent_dir / "settings.json")
+    if not isinstance(settings, dict):
+        return []
+    raw = settings.get("enabledModels")
+    if not isinstance(raw, list):
+        return []
+    return [str(item).strip() for item in raw if isinstance(item, str) and str(item).strip()]
+
+
+def _filter_models_by_pi_scope(
+    models_list: list[dict[str, Any]],
+    enabled_patterns: list[str],
+    meta_map: dict[tuple[str, str], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Filter available models to those matching Pi's enabledModels (/models) scope."""
+    if not enabled_patterns:
+        return list(models_list)
+
+    scoped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(entry: dict[str, Any]) -> None:
+        key = (str(entry["provider"]).lower(), str(entry["model"]).lower())
+        if key not in seen:
+            seen.add(key)
+            scoped.append(entry)
+
+    for raw_pattern in enabled_patterns:
+        base, _ = _split_model_thinking_suffix(raw_pattern.strip())
+        if not base:
+            continue
+        base_low = base.lower()
+        is_glob = any(ch in base for ch in ("*", "?", "["))
+        matches: list[dict[str, Any]] = []
+
+        if models_list:
+            if is_glob:
+                # Exact match first (handles model IDs containing brackets)
+                exact = [
+                    m for m in models_list
+                    if f"{m['provider']}/{m['model']}".lower() == base_low
+                    or str(m["model"]).lower() == base_low
+                ]
+                if exact:
+                    matches = exact
+                else:
+                    matches = [
+                        m for m in models_list
+                        if fnmatch.fnmatchcase(f"{m['provider']}/{m['model']}".lower(), base_low)
+                        or fnmatch.fnmatchcase(str(m["model"]).lower(), base_low)
+                    ]
+            elif "/" in base:
+                matches = [
+                    m for m in models_list
+                    if f"{m['provider']}/{m['model']}".lower() == base_low
+                ]
+            else:
+                exact = [m for m in models_list if str(m["model"]).lower() == base_low]
+                if exact:
+                    matches = exact
+                else:
+                    matches = [m for m in models_list if base_low in str(m["model"]).lower()]
+
+            for m in matches:
+                _add(m)
+        elif "/" in base and not is_glob:
+            # Fallback when `pi` binary isn't installed in this environment: synthesize literal provider/model
+            prov, mod = base.split("/", 1)
+            prov, mod = prov.strip(), mod.strip()
+            if prov and mod:
+                meta = meta_map.get((prov.lower(), mod.lower()))
+                t_levels = _compute_model_thinking_levels(meta, fallback_thinking=True)
+                _add(
+                    {
+                        "provider": prov,
+                        "model": mod,
+                        "thinking": t_levels != ["off"],
+                        "thinking_levels": t_levels,
+                    }
+                )
+
+    return scoped
+
+
 def list_available_models(project_dir: Path) -> dict[str, Any]:
-    """Return available providers/models from `pi --list-models` + project role defaults."""
+    """Return available providers/models limited to Pi's /models catalog (enabledModels scope when set)."""
     global _MODELS_CACHE
     now = time.time()
+    agent_dir = _pi_agent_dir()
+    cache_sig = (
+        str(agent_dir),
+        _file_mtime_ns(agent_dir / "settings.json"),
+        _file_mtime_ns(agent_dir / "models-store.json"),
+        _file_mtime_ns(agent_dir / "models.json"),
+    )
     catalog: dict[str, Any] | None = None
     with _MODELS_CACHE_LOCK:
-        if _MODELS_CACHE and (now - _MODELS_CACHE[0]) < MODELS_CACHE_TTL_SEC:
-            catalog = _MODELS_CACHE[1]
+        if _MODELS_CACHE and _MODELS_CACHE[1] == cache_sig and (now - _MODELS_CACHE[0]) < MODELS_CACHE_TTL_SEC:
+            catalog = _MODELS_CACHE[2]
 
     if catalog is None:
-        providers: dict[str, list[str]] = {}
-        models_list: list[dict[str, Any]] = []
+        meta_map = _load_pi_model_metadata(agent_dir)
+        enabled_patterns = _load_pi_enabled_models(agent_dir)
+        raw_models: list[dict[str, Any]] = []
         pi_bin = shutil.which("pi")
         if pi_bin:
-            out = run_cmd([pi_bin, "--list-models"], timeout=8.0)
+            out = run_cmd([pi_bin, "--list-models"], timeout=8.0, env=_clean_pi_child_env())
             for line in out.splitlines():
                 stripped = line.strip()
                 if not stripped or stripped.lower().startswith("provider "):
@@ -1833,33 +2046,62 @@ def list_available_models(project_dir: Path) -> dict[str, Any]:
                 parts = stripped.split()
                 if len(parts) >= 2:
                     prov, mod = parts[0], parts[1]
-                    providers.setdefault(prov, [])
-                    if mod not in providers[prov]:
-                        providers[prov].append(mod)
-                    models_list.append({
-                        "provider": prov,
-                        "model": mod,
-                        "thinking": (parts[4].lower() == "yes") if len(parts) >= 5 else True,
-                    })
-        catalog = {"providers": providers, "models": models_list}
+                    cli_thinking = (parts[4].lower() == "yes") if len(parts) >= 5 else True
+                    meta = meta_map.get((prov.lower(), mod.lower()))
+                    t_levels = _compute_model_thinking_levels(meta, fallback_thinking=cli_thinking)
+                    raw_models.append(
+                        {
+                            "provider": prov,
+                            "model": mod,
+                            "thinking": t_levels != ["off"],
+                            "thinking_levels": t_levels,
+                        }
+                    )
+
+        filtered_models = _filter_models_by_pi_scope(raw_models, enabled_patterns, meta_map)
+        providers: dict[str, list[str]] = {}
+        model_thinking_levels: dict[str, list[str]] = {}
+        union_thinking: set[str] = set()
+        for entry in filtered_models:
+            prov, mod = entry["provider"], entry["model"]
+            providers.setdefault(prov, [])
+            if mod not in providers[prov]:
+                providers[prov].append(mod)
+            t_levels = list(entry.get("thinking_levels") or ["off"])
+            model_thinking_levels[f"{prov}/{mod}"] = t_levels
+            union_thinking.update(t_levels)
+
+        ordered_thinking = [lvl for lvl in VALID_THINKING_LEVELS if lvl in union_thinking] or list(VALID_THINKING_LEVELS)
+        catalog = {
+            "providers": providers,
+            "models": filtered_models,
+            "model_thinking_levels": model_thinking_levels,
+            "thinking_levels": ordered_thinking,
+            "scoped": bool(enabled_patterns),
+        }
         with _MODELS_CACHE_LOCK:
-            _MODELS_CACHE = (now, catalog)
+            _MODELS_CACHE = (now, cache_sig, catalog)
 
     builtin_defaults = get_builtin_role_defaults(project_dir)
     saved_defaults = load_user_default_models()
     defaults = get_role_defaults(project_dir)
-    # Ensure every default provider/model appears in the catalog even if pi CLI wasn't found
-    providers_merged: dict[str, list[str]] = {k: list(v) for k, v in catalog["providers"].items()}
-    for cfg in list(defaults.values()) + list(builtin_defaults.values()):
-        p, m = cfg["provider"], cfg["model"]
-        providers_merged.setdefault(p, [])
-        if m not in providers_merged[p]:
-            providers_merged[p].append(m)
+
+    providers_out: dict[str, list[str]] = {k: list(v) for k, v in catalog["providers"].items()}
+    model_thinking_out: dict[str, list[str]] = {k: list(v) for k, v in catalog["model_thinking_levels"].items()}
+    # Only fall back to role defaults if Pi's /models catalog could not be discovered at all
+    if not providers_out:
+        for cfg in list(defaults.values()) + list(builtin_defaults.values()):
+            p, m = cfg["provider"], cfg["model"]
+            providers_out.setdefault(p, [])
+            if m not in providers_out[p]:
+                providers_out[p].append(m)
 
     return {
-        "providers": providers_merged,
+        "providers": providers_out,
         "models": catalog["models"],
-        "thinking_levels": list(VALID_THINKING_LEVELS),
+        "model_thinking_levels": model_thinking_out,
+        "thinking_levels": list(catalog["thinking_levels"]),
+        "scoped": bool(catalog.get("scoped", False)),
         "defaults": defaults,
         "builtin_defaults": builtin_defaults,
         "saved_defaults": saved_defaults,
@@ -8391,6 +8633,9 @@ class WorkflowHandler(BaseHTTPRequestHandler):
                         "saved_defaults": catalog["saved_defaults"],
                         "defaults_path": catalog["defaults_path"],
                         "providers": catalog["providers"],
+                        "models": catalog["models"],
+                        "model_thinking_levels": catalog["model_thinking_levels"],
+                        "thinking_levels": catalog["thinking_levels"],
                     }
                 )
             self.send_json(resp, status=status_code)

@@ -2351,4 +2351,96 @@ test("REVIEW-DESIGN and REVIEW-ART render remediation passes toggle in DAG, Insp
   );
 });
 
+test("Every provider/model/thinking selector is strictly limited to /models catalog and per-model thinking levels", async () => {
+  const restrictedCatalog = {
+    providers: {
+      antigravity: ["gemini-4-neon"],
+      "opencode-go": ["deepseek-v4.1-flash"],
+    },
+    model_thinking_levels: {
+      "antigravity/gemini-4-neon": ["low", "medium", "high", "xhigh"],
+      "opencode-go/deepseek-v4.1-flash": ["low", "high", "max"],
+    },
+    thinking_levels: ["low", "medium", "high", "xhigh", "max"],
+    scoped: true,
+    defaults: {
+      "product-manager": { provider: "unlisted-prov", model: "unlisted-model", thinking: "off" },
+      "software-architect": { provider: "antigravity", model: "gemini-4-hydrogen", thinking: "minimal" },
+      "architect-cold-review": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      orchestrator: { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "medium" },
+      implementer: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+    },
+    builtin_defaults: {},
+    saved_defaults: {},
+    defaults_path: "~/.config/agent-workflow-monitor/default-models.json",
+  };
+
+  const { doc, flush } = createMockRuntime({}, ({ url }) => {
+    if (url.startsWith("/api/models")) {
+      return { ok: true, status: 200, json: async () => restrictedCatalog };
+    }
+    if (url.startsWith("/api/pm-chat")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          busy: false,
+          messages: [],
+          defaults: { provider: "unlisted-prov", model: "unlisted-model", thinking: "off" },
+        }),
+      };
+    }
+    return undefined;
+  });
+  await flush();
+
+  const optVals = (selEl) => selEl.querySelectorAll("option").map((o) => o.value);
+
+  // 1. DAG stage card selector for SOFTWARE-ARCHITECT: unlisted model 'gemini-4-hydrogen' & thinking 'minimal' must NOT appear
+  const archCard = doc.getElementById("dag-columns").querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"]');
+  assert.ok(archCard, "Expected SOFTWARE-ARCHITECT DAG card");
+  const archProv = archCard.querySelector('.pr-sel-provider[data-role="software-architect"]');
+  const archMod = archCard.querySelector('.pr-sel-model[data-role="software-architect"]');
+  const archThink = archCard.querySelector('.pr-sel-thinking[data-role="software-architect"]');
+  assert.deepEqual(optVals(archProv), ["antigravity", "opencode-go"]);
+  assert.deepEqual(optVals(archMod), ["gemini-4-neon"]);
+  assert.deepEqual(optVals(archThink), ["low", "medium", "high", "xhigh"]);
+  assert.equal(archMod.value, "gemini-4-neon");
+  assert.equal(archThink.value, "low", "minimal must clamp to nearest supported level 'low'");
+
+  // 2. Switching provider on DAG card to opencode-go updates model & thinking options strictly to deepseek-v4.1-flash's levels
+  archProv.value = "opencode-go";
+  archProv.dispatchEvent({ type: "change" });
+  await flush();
+  const archCardAfter = doc.getElementById("dag-columns").querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"]');
+  assert.deepEqual(
+    optVals(archCardAfter.querySelector('.pr-sel-model[data-role="software-architect"]')),
+    ["deepseek-v4.1-flash"]
+  );
+  assert.deepEqual(
+    optVals(archCardAfter.querySelector('.pr-sel-thinking[data-role="software-architect"]')),
+    ["low", "high", "max"]
+  );
+
+  // 3. Default Models drawer must never list unlisted providers/models/thinking levels
+  doc.getElementById("btn-default-models").click();
+  await flush();
+  const drawer = doc.getElementById("defaults-drawer-body");
+  const pmRow = drawer.querySelector('.defaults-role-row[data-default-role="product-manager"]');
+  assert.ok(pmRow, "Expected product-manager row in Default Models drawer");
+  assert.deepEqual(optVals(pmRow.querySelector(".def-sel-provider")), ["antigravity", "opencode-go"]);
+  assert.deepEqual(optVals(pmRow.querySelector(".def-sel-model")), ["gemini-4-neon"]);
+  assert.deepEqual(optVals(pmRow.querySelector(".def-sel-thinking")), ["low", "medium", "high", "xhigh"]);
+
+  const orchRow = drawer.querySelector('.defaults-role-row[data-default-role="orchestrator"]');
+  assert.ok(orchRow, "Expected orchestrator row in Default Models drawer");
+  assert.deepEqual(optVals(orchRow.querySelector(".def-sel-thinking")), ["low", "high", "max"]);
+  assert.equal(orchRow.querySelector(".def-sel-thinking").value, "high", "medium must clamp to 'high' for deepseek-v4.1-flash");
+
+  // 4. PM Chat selectors must also clamp unlisted defaults strictly to catalog
+  assert.deepEqual(optVals(doc.getElementById("pm-sel-provider")), ["antigravity", "opencode-go"]);
+  assert.deepEqual(optVals(doc.getElementById("pm-sel-model")), ["gemini-4-neon"]);
+  assert.deepEqual(optVals(doc.getElementById("pm-sel-thinking")), ["low", "medium", "high", "xhigh"]);
+});
+
 

@@ -417,16 +417,16 @@
     if (!els.pmSelProvider || !els.pmSelModel || !els.pmSelThinking) return;
     const def = (state.pmChatData && state.pmChatData.defaults) || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
     const sel = state.pmChatModel || { provider: def.provider, model: def.model, thinking: def.thinking };
-    state.pmChatModel = sel;
-    const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
+    const { providerNames, modelsForProv, thinkingLevels, selected } = buildSelectOptionsHtml(sel);
+    state.pmChatModel = { ...selected };
     els.pmSelProvider.innerHTML = providerNames
-      .map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`)
+      .map((p) => `<option value="${esc(p)}" ${p === selected.provider ? "selected" : ""}>${esc(p)}</option>`)
       .join("");
     els.pmSelModel.innerHTML = modelsForProv
-      .map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`)
+      .map((m) => `<option value="${esc(m)}" ${m === selected.model ? "selected" : ""}>${esc(m)}</option>`)
       .join("");
     els.pmSelThinking.innerHTML = thinkingLevels
-      .map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`)
+      .map((t) => `<option value="${esc(t)}" ${t === selected.thinking ? "selected" : ""}>${esc(t)}</option>`)
       .join("");
   }
 
@@ -618,11 +618,12 @@
     const draft = {};
     for (const r of ALL_PIPELINE_ROLES) {
       const cfg = defaults[r.key] || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
-      draft[r.key] = {
+      const { selected } = buildSelectOptionsHtml({
         provider: cfg.provider || "antigravity",
         model: cfg.model || "gemini-4-neon",
         thinking: cfg.thinking || "high",
-      };
+      });
+      draft[r.key] = { ...selected };
     }
     state.defaultsDraft = draft;
     state.defaultsDirty = false;
@@ -655,7 +656,8 @@
       const rowsHtml = grp.roles
         .map((rk) => {
           const sel = state.defaultsDraft[rk] || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
-          const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
+          const { providerNames, modelsForProv, thinkingLevels, selected } = buildSelectOptionsHtml(sel);
+          state.defaultsDraft[rk] = { ...selected };
           const isSaved = Boolean(savedDefaults[rk]);
           const badgeText = isSaved ? "Saved Default" : "Repo Default";
           return `
@@ -669,13 +671,13 @@
               </div>
               <div class="defaults-select-grid">
                 <select class="pr-select def-sel-provider" data-role="${esc(rk)}" title="Default Provider">
-                  ${providerNames.map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
+                  ${providerNames.map((p) => `<option value="${esc(p)}" ${p === selected.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
                 </select>
                 <select class="pr-select def-sel-model" data-role="${esc(rk)}" title="Default Model">
-                  ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
+                  ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === selected.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
                 </select>
                 <select class="pr-select def-sel-thinking" data-role="${esc(rk)}" title="Default Thinking">
-                  ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
+                  ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === selected.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
                 </select>
               </div>
             </div>
@@ -708,18 +710,19 @@
         if (!provEl || !modEl || !thinkEl) return;
         const prov = provEl.value;
         let mod = modEl.value;
-        const think = thinkEl.value;
+        let think = thinkEl.value;
         if (selEl.classList.contains("def-sel-provider")) {
           const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
           if (provModels.length && !provModels.includes(mod)) {
             mod = provModels[0];
           }
         }
+        think = clampThinkingLevel(getThinkingLevelsForModel(prov, mod), think);
         state.defaultsDraft[rk] = { provider: prov, model: mod, thinking: think };
         state.defaultsDirty = true;
         state.defaultsStatusText = "";
         state.defaultsStatusKind = "";
-        if (selEl.classList.contains("def-sel-provider")) {
+        if (selEl.classList.contains("def-sel-provider") || selEl.classList.contains("def-sel-model")) {
           renderDefaultModelsDrawer();
         } else {
           updateDefaultsStatusLine();
@@ -772,6 +775,9 @@
       if (data.saved_defaults !== undefined) state.modelCatalog.saved_defaults = data.saved_defaults;
       if (data.defaults_path) state.modelCatalog.defaults_path = data.defaults_path;
       if (data.providers) state.modelCatalog.providers = data.providers;
+      if (data.models) state.modelCatalog.models = data.models;
+      if (data.model_thinking_levels) state.modelCatalog.model_thinking_levels = data.model_thinking_levels;
+      if (data.thinking_levels) state.modelCatalog.thinking_levels = data.thinking_levels;
 
       state.defaultsDirty = false;
       state.defaultsStatusText = reset
@@ -1031,7 +1037,8 @@
     const model = (customOv && customOv.model) || (savedOv && savedOv.model) || (specOv && specOv.model) || defCfg.model;
     const thinking = (customOv && customOv.thinking) || (savedOv && savedOv.thinking) || (specOv && specOv.thinking) || defCfg.thinking;
     const source = customOv ? "custom" : savedOv ? savedSources[roleKey] || "custom" : specOv ? "spec" : "default";
-    return { provider, model, thinking, source };
+    const { selected } = buildSelectOptionsHtml({ provider, model, thinking });
+    return { provider: selected.provider, model: selected.model, thinking: selected.thinking, source };
   }
 
   async function persistRoleOverride(version, roleKey, cfg) {
@@ -1140,21 +1147,90 @@
     syncAllViews();
   }
 
+  const THINKING_LEVEL_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+  function getThinkingLevelsForModel(provider, model) {
+    const catalog = state.modelCatalog || {};
+    const perModelMap = catalog.model_thinking_levels || {};
+    const key = provider && model ? `${provider}/${model}` : "";
+    if (key && Array.isArray(perModelMap[key]) && perModelMap[key].length) {
+      return [...perModelMap[key]];
+    }
+    if (key && Array.isArray(catalog.models)) {
+      const found = catalog.models.find((m) => m && m.provider === provider && m.model === model);
+      if (found) {
+        if (Array.isArray(found.thinking_levels) && found.thinking_levels.length) {
+          return [...found.thinking_levels];
+        }
+        if (found.thinking === false) {
+          return ["off"];
+        }
+      }
+    }
+    if (Array.isArray(catalog.thinking_levels) && catalog.thinking_levels.length) {
+      return [...catalog.thinking_levels];
+    }
+    return ["off", "minimal", "low", "medium", "high", "xhigh"];
+  }
+
+  function clampThinkingLevel(levels, requested) {
+    const avail = Array.isArray(levels) && levels.length ? levels : ["off"];
+    const req = String(requested || "").trim().toLowerCase();
+    if (req && avail.includes(req)) return req;
+    const reqIdx = THINKING_LEVEL_ORDER.indexOf(req);
+    if (reqIdx !== -1) {
+      for (let i = reqIdx; i < THINKING_LEVEL_ORDER.length; i++) {
+        if (avail.includes(THINKING_LEVEL_ORDER[i])) return THINKING_LEVEL_ORDER[i];
+      }
+      for (let i = reqIdx - 1; i >= 0; i--) {
+        if (avail.includes(THINKING_LEVEL_ORDER[i])) return THINKING_LEVEL_ORDER[i];
+      }
+    }
+    return avail[0];
+  }
+
   function buildSelectOptionsHtml(sel) {
     const providersMap = (state.modelCatalog && state.modelCatalog.providers) || {};
     const providerNames = Object.keys(providersMap);
-    if (sel.provider && !providerNames.includes(sel.provider)) providerNames.unshift(sel.provider);
 
-    const modelsForProv = [...(providersMap[sel.provider] || [])];
-    if (sel.model && !modelsForProv.includes(sel.model)) modelsForProv.unshift(sel.model);
+    if (providerNames.length > 0) {
+      const effectiveProvider = providerNames.includes(sel.provider) ? sel.provider : providerNames[0];
+      const modelsForProv = [...(providersMap[effectiveProvider] || [])];
+      const effectiveModel = modelsForProv.includes(sel.model) ? sel.model : (modelsForProv[0] || "");
+      const thinkingLevels = getThinkingLevelsForModel(effectiveProvider, effectiveModel);
+      const effectiveThinking = clampThinkingLevel(thinkingLevels, sel.thinking);
+      return {
+        providerNames,
+        modelsForProv,
+        thinkingLevels,
+        selected: {
+          provider: effectiveProvider,
+          model: effectiveModel,
+          thinking: effectiveThinking,
+        },
+      };
+    }
 
-    const thinkingLevels = (state.modelCatalog && state.modelCatalog.thinking_levels) || ["off", "minimal", "low", "medium", "high", "xhigh"];
-    return { providerNames, modelsForProv, thinkingLevels };
+    // Catalog not loaded yet: render current selection until /api/models returns
+    const fallbackProviders = sel.provider ? [sel.provider] : [];
+    const fallbackModels = sel.model ? [sel.model] : [];
+    const thinkingLevels = getThinkingLevelsForModel(sel.provider, sel.model);
+    const effectiveThinking = clampThinkingLevel(thinkingLevels, sel.thinking);
+    return {
+      providerNames: fallbackProviders,
+      modelsForProv: fallbackModels,
+      thinkingLevels,
+      selected: {
+        provider: sel.provider || "",
+        model: sel.model || "",
+        thinking: effectiveThinking,
+      },
+    };
   }
 
   function buildRolePickerHtml(pr, roleDef) {
     const sel = resolveRoleSelection(pr, roleDef.key);
-    const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
+    const { providerNames, modelsForProv, thinkingLevels, selected } = buildSelectOptionsHtml(sel);
     const srcLabel = sel.source === "custom" ? "Custom" : sel.source === "spec" ? "From Spec" : "Default";
     const srcClass = `src-${sel.source}`;
 
@@ -1166,13 +1242,13 @@
         </div>
         <div class="pr-select-row">
           <select class="pr-select stage-model-select pr-sel-provider" data-role="${esc(roleDef.key)}" title="Provider">
-            ${providerNames.map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
+            ${providerNames.map((p) => `<option value="${esc(p)}" ${p === selected.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
           </select>
           <select class="pr-select stage-model-select pr-sel-model" data-role="${esc(roleDef.key)}" title="Model">
-            ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
+            ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === selected.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
           </select>
           <select class="pr-select stage-model-select pr-sel-thinking" data-role="${esc(roleDef.key)}" title="Thinking level">
-            ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
+            ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === selected.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -1622,13 +1698,14 @@
         if (!provEl || !modEl || !thinkEl) return;
         const prov = provEl.value;
         let mod = modEl.value;
-        const think = thinkEl.value;
+        let think = thinkEl.value;
         if (selEl.classList.contains("pr-sel-provider")) {
           const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
           if (provModels.length && !provModels.includes(mod)) {
             mod = provModels[0];
           }
         }
+        think = clampThinkingLevel(getThinkingLevelsForModel(prov, mod), think);
         persistRoleOverride(version, roleKey, { provider: prov, model: mod, thinking: think });
       });
     });
@@ -2722,7 +2799,7 @@
     if (!n.role_key) return "";
     const activePr = (state.githubPrs || []).find((p) => p.version === (state.data && state.data.project && state.data.project.version)) || null;
     const sel = resolveRoleSelection(activePr, n.role_key);
-    const { providerNames, modelsForProv, thinkingLevels } = buildSelectOptionsHtml(sel);
+    const { providerNames, modelsForProv, thinkingLevels, selected } = buildSelectOptionsHtml(sel);
     const srcLabel = sel.source === "custom" ? "Custom" : sel.source === "spec" ? "From Spec" : "Default";
     const srcClass = `src-${sel.source}`;
     const locked = n.status === "running";
@@ -2736,13 +2813,13 @@
         </div>
         <div class="node-select-row">
           <select class="node-select stage-model-select pr-sel-provider" data-role="${esc(n.role_key)}" title="Provider" ${disAttr}>
-            ${providerNames.map((p) => `<option value="${esc(p)}" ${p === sel.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
+            ${providerNames.map((p) => `<option value="${esc(p)}" ${p === selected.provider ? "selected" : ""}>${esc(p)}</option>`).join("")}
           </select>
           <select class="node-select stage-model-select pr-sel-model" data-role="${esc(n.role_key)}" title="Model" ${disAttr}>
-            ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === sel.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
+            ${modelsForProv.map((m) => `<option value="${esc(m)}" ${m === selected.model ? "selected" : ""}>${esc(m)}</option>`).join("")}
           </select>
           <select class="node-select stage-model-select pr-sel-thinking" data-role="${esc(n.role_key)}" title="Thinking" ${disAttr}>
-            ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === sel.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
+            ${thinkingLevels.map((t) => `<option value="${esc(t)}" ${t === selected.thinking ? "selected" : ""}>${esc(t)}</option>`).join("")}
           </select>
         </div>
       </div>
@@ -4074,11 +4151,12 @@
       el.addEventListener("change", () => {
         const prov = els.pmSelProvider.value;
         let mod = els.pmSelModel.value;
-        const think = els.pmSelThinking.value;
+        let think = els.pmSelThinking.value;
         if (el === els.pmSelProvider) {
           const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
           if (provModels.length && !provModels.includes(mod)) mod = provModels[0];
         }
+        think = clampThinkingLevel(getThinkingLevelsForModel(prov, mod), think);
         state.pmChatModel = { provider: prov, model: mod, thinking: think };
         syncPmModelSelectors();
       });

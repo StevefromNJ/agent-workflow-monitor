@@ -3809,6 +3809,151 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             )
             self.assertEqual(inferred, "ARCH-004")
 
+    def test_list_available_models_limits_to_pi_enabled_models_and_per_model_thinking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            agent_dir = root / "pi-agent"
+            agent_dir.mkdir()
+
+            (agent_dir / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "enabledModels": [
+                            "antigravity/gemini-4-neon",
+                            "openai-codex/gpt-6.3-astra:high",
+                            "opencode-go/deepseek-*",
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (agent_dir / "models-store.json").write_text(
+                json.dumps(
+                    {
+                        "antigravity": {
+                            "models": [
+                                {
+                                    "id": "gemini-4-neon",
+                                    "provider": "antigravity",
+                                    "reasoning": True,
+                                    "thinkingLevelMap": {
+                                        "off": None,
+                                        "minimal": None,
+                                        "low": "low",
+                                        "medium": "medium",
+                                        "high": "high",
+                                        "xhigh": "xhigh",
+                                        "max": None,
+                                    },
+                                },
+                                {
+                                    "id": "claude-opus-5-5",
+                                    "provider": "antigravity",
+                                    "reasoning": True,
+                                },
+                            ]
+                        },
+                        "openai-codex": {
+                            "models": [
+                                {
+                                    "id": "gpt-6.3-astra",
+                                    "provider": "openai-codex",
+                                    "reasoning": True,
+                                    "thinkingLevelMap": {
+                                        "off": None,
+                                        "minimal": "low",
+                                        "low": "low",
+                                        "medium": "medium",
+                                        "high": "high",
+                                        "xhigh": "xhigh",
+                                        "max": "max",
+                                    },
+                                }
+                            ]
+                        },
+                        "opencode-go": {
+                            "models": [
+                                {
+                                    "id": "deepseek-v4.1-flash",
+                                    "provider": "opencode-go",
+                                    "reasoning": True,
+                                    "thinkingLevelMap": {
+                                        "off": None,
+                                        "minimal": None,
+                                        "low": "low",
+                                        "medium": None,
+                                        "high": "high",
+                                        "xhigh": None,
+                                        "max": "max",
+                                    },
+                                },
+                                {
+                                    "id": "grok-4.7",
+                                    "provider": "opencode-go",
+                                    "reasoning": False,
+                                },
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            cli_output = "\n".join(
+                [
+                    "provider         model                 context  max-out  thinking  images",
+                    "antigravity      claude-opus-5-5       250K     128K     yes       yes",
+                    "antigravity      gemini-4-neon         1.0M     65.5K    yes       yes",
+                    "antigravity      gemini-4-hydrogen     1.0M     262.1K   yes       yes",
+                    "openai-codex     gpt-6.3-astra         1M       128K     yes       yes",
+                    "openai-codex     gpt-5.6-luna          272K     128K     yes       yes",
+                    "opencode-go      deepseek-v4.1-flash   1.0M     384K     yes       yes",
+                    "opencode-go      grok-4.7              500K     500K     no        yes",
+                ]
+            )
+
+            prev_cache = server._MODELS_CACHE
+            server._MODELS_CACHE = None
+            with mock.patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(agent_dir)}), \
+                 mock.patch.object(server.shutil, "which", return_value="/usr/bin/pi"), \
+                 mock.patch.object(server, "run_cmd", return_value=cli_output):
+                try:
+                    res = server.list_available_models(repo)
+                    self.assertTrue(res["scoped"])
+                    # Strictly limited to enabledModels (defaults like gemini-4-hydrogen must NOT be re-injected)
+                    self.assertEqual(
+                        res["providers"],
+                        {
+                            "antigravity": ["gemini-4-neon"],
+                            "openai-codex": ["gpt-6.3-astra"],
+                            "opencode-go": ["deepseek-v4.1-flash"],
+                        },
+                    )
+                    self.assertEqual(
+                        res["model_thinking_levels"]["antigravity/gemini-4-neon"],
+                        ["low", "medium", "high", "xhigh"],
+                    )
+                    self.assertEqual(
+                        res["model_thinking_levels"]["openai-codex/gpt-6.3-astra"],
+                        ["minimal", "low", "medium", "high", "xhigh", "max"],
+                    )
+                    self.assertEqual(
+                        res["model_thinking_levels"]["opencode-go/deepseek-v4.1-flash"],
+                        ["low", "high", "max"],
+                    )
+
+                    # Updating settings.json to empty enabledModels invalidates cache and exposes full pi --list-models
+                    time.sleep(0.01)
+                    (agent_dir / "settings.json").write_text(json.dumps({"enabledModels": []}), encoding="utf-8")
+                    res_all = server.list_available_models(repo)
+                    self.assertFalse(res_all["scoped"])
+                    self.assertIn("claude-opus-5-5", res_all["providers"]["antigravity"])
+                    self.assertEqual(res_all["model_thinking_levels"]["opencode-go/grok-4.7"], ["off"])
+                finally:
+                    server._MODELS_CACHE = prev_cache
+
 
 if __name__ == "__main__":
     unittest.main()
