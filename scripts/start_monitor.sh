@@ -9,7 +9,7 @@ STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-workflow-monitor"
 PID_FILE="${STATE_DIR}/server.pid"
 LOG_FILE="${STATE_DIR}/server.log"
 
-# Optional persisted machine config written by scripts/install-pi.sh
+# Optional persisted machine config (~/.config/agent-workflow-monitor/env)
 CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workflow-monitor/env"
 if [[ -f "${CONFIG_FILE}" ]]; then
   set -a
@@ -22,6 +22,7 @@ ACTION="start"
 HOST="${WORKFLOW_MONITOR_HOST:-127.0.0.1}"
 PORT="${WORKFLOW_MONITOR_PORT:-8765}"
 SCAN_ROOT="${WORKFLOW_SCAN_ROOTS:-}"
+AGENTS_DIR="${WORKFLOW_AGENTS_DIR:-}"
 NO_OPEN=0
 
 if [[ $# -gt 0 ]]; then
@@ -38,9 +39,10 @@ while [[ $# -gt 0 ]]; do
     --host) HOST="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --scan-root) SCAN_ROOT="$2"; shift 2 ;;
+    --agents-dir) AGENTS_DIR="$2"; shift 2 ;;
     --no-open) NO_OPEN=1; shift ;;
     -h|--help)
-      echo "Usage: $0 [start|restart|stop|status] [--host 127.0.0.1] [--port 8765] [--scan-root DIR] [--no-open]"
+      echo "Usage: $0 [start|restart|stop|status] [--host 127.0.0.1] [--port 8765] [--scan-root DIR] [--agents-dir DIR] [--no-open]"
       exit 0
       ;;
     *)
@@ -160,10 +162,16 @@ if [[ "${PATH:-}" == *"/.pi-profile-switch/instances/"* ]]; then
   PATH="$(python3 -c 'import os; print(os.pathsep.join(p for p in os.environ.get("PATH","").split(os.pathsep) if "/.pi-profile-switch/instances/" not in p))')"
   export PATH
 fi
+SERVER_ARGS=(
+  --host "${HOST}"
+  --port "${PORT}"
+  --scan-root "${SCAN_ROOT}"
+)
+if [[ -n "${AGENTS_DIR}" ]]; then
+  SERVER_ARGS+=(--agents-dir "${AGENTS_DIR}")
+fi
 nohup python3 "${REPO_DIR}/server.py" \
-  --host "${HOST}" \
-  --port "${PORT}" \
-  --scan-root "${SCAN_ROOT}" \
+  "${SERVER_ARGS[@]}" \
   >> "${LOG_FILE}" 2>&1 < /dev/null &
 SERVER_PID=$!
 echo "${SERVER_PID}" > "${PID_FILE}"

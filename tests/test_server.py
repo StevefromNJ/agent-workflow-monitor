@@ -4210,7 +4210,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             # 1. Verify default models: Overseer = DeepSeek V4.1 Flash (opencode-go/deepseek-v4.1-flash), Remediator = higher-capable
             with mock.patch.dict(os.environ, {"WORKFLOW_DEFAULT_MODELS_FILE": str(root / "no-defaults.json")}, clear=False):
                 ov_cfg, rem_cfg = server._resolve_overseer_models(repo, orch_dir, "v0.9.0")
-                self.assertEqual(ov_cfg, {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"})
+                self.assertEqual(ov_cfg, {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "low"})
                 self.assertEqual(rem_cfg, {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"})
 
                 # 2. Starts sleeping before PM grabs a PR

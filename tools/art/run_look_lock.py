@@ -21,6 +21,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+MONITOR_ROOT = SCRIPT_DIR.parent.parent
+ORCH_DIR = MONITOR_ROOT / "orchestrator"
+if str(ORCH_DIR) not in sys.path:
+    sys.path.insert(0, str(ORCH_DIR))
+
+import agent_registry  # noqa: E402
 
 DEFAULT_PROVIDER = "openai-codex"
 DEFAULT_MODEL = "gpt-6.3-astra"
@@ -49,6 +55,9 @@ def _find_repo_root(explicit: Path | None) -> Path:
 
 
 def _load_designer_instructions(repo_root: Path) -> str:
+    rendered = agent_registry.render_role_profile("designer", repo_root).get("rendered") or ""
+    if rendered.strip():
+        return rendered.strip()
     candidates = [
         repo_root / ".pi" / "profiles" / "designer.json",
         Path(os.environ.get("PI_PROFILE_SWITCH_DIR") or (Path.home() / ".pi-profile-switch")) / "profiles" / "designer.json",
@@ -67,9 +76,6 @@ def _load_designer_instructions(repo_root: Path) -> str:
 
 
 def _resolve_pdf_builder(repo_root: Path) -> Path:
-    local_builder = repo_root / "tools" / "art" / "build_look_lock_pdf.py"
-    if local_builder.is_file():
-        return local_builder
     return SCRIPT_DIR / "build_look_lock_pdf.py"
 
 

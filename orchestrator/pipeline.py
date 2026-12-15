@@ -1,0 +1,2993 @@
+#!/usr/bin/env python3
+"""End-to-end Autonomous Spec -> Architect -> Orchestrator Pipeline Controller.
+
+Triggered by `agent-workflow-monitor` (or CLI) once a `vX.Y.Z-spec` PR is detected:
+1. Resolves effective role model routing (`UI overrides` > `Product Spec overrides` > `ROLE_ROUTES` defaults)
+   and writes gitignored `Saved/Logs/orchestrator/<version>/run-overrides.json`.
+2. Ensures Watchdog v5.1 is running (`orchestrator/watchdog.py ensure`).
+3. Stage 1 (`SOFTWARE-ARCHITECT`, Single-Agent Self-Loop):
+   - Cuts an isolated selective-LFS worktree on `vX.Y.Z-spec`
+   - Dispatches headless `pi-profile software-architect` (with `subagent` enabled for cold read-only review)
+   - Grants delegated authority to resolve genuine product/budget tradeoffs with detailed rationale logged
+     in `docs/decisions.md`, `## Risks and Technical Decisions`, and the PR summary comment
+   - Verifies `docs/specs/<version>-technical-spec.md` exists, is `Status: Approved`, and passes
+     `requirements-architecture` + `security-privacy` deterministic quality gates
+4. Stage 2 (`ORCHESTRATOR` Handoff):
+   - Dispatches headless `pi-profile orchestrator` to execute the approved technical spec Execution Plan
+     end-to-end on `<version>-impl` through Stage 3 merge, Win64 Shipping build, release, and cleanup.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from common import (  # noqa: E402
+    ROLE_ALIASES,
+    ROLE_ROUTES,
+    VALID_THINKING_LEVELS,
+    WATCHDOG_PROFILES,
+    atomic_write_json,
+    atomic_write_text,
+    clean_pi_child_env,
+    detect_output_truncation,
+    find_repo_root,
+    load_run_overrides,
+    load_stage_auto_start,
+    orchestrator_runtime_dir,
+    parse_spec_model_overrides,
+    pid_alive,
+    project_worktree_prefix,
+    resolve_role_doc_path,
+    read_proc_stat,
+    resolve_gitdir,
+    resolve_role_routing,
+    run_git,
+    utc_now_iso,
+)
+import dispatch as orch_dispatch  # noqa: E402
+from build_ticket_brief import parse_technical_spec_tickets  # noqa: E402
+from run_history import check_review_chain, dispatch_header, dispatch_logs, record_attempt, reserve_dispatch  # noqa: E402
+from usage_stream import run_streaming_agent  # noqa: E402
+
+STATUS_APPROVED_RE = re.compile(r"^\s*\*{0,2}Status\s*:?\*{0,2}\s*:?\s*Approved\b", re.IGNORECASE | re.MULTILINE)
+
+
+def _safe_read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _meta_matches_version(meta: dict[str, Any], version: str) -> bool:
+    if not version or version == "default":
+        return True
+    mver = str(meta.get("version") or "").strip()
+    if mver:
+        return mver == version
+    for field in ("branch", "log_file"):
+        raw = str(meta.get(field) or "").replace("\\", "/")
+        if not raw:
+            continue
+        m = re.search(r"(?:^|/)(v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+?)?)(?:-(?:spec|impl)(?:-|$)|/)", raw)
+        if m:
+            return m.group(1) == version
+    return True
+
+
+def pipeline_state_path(repo_root: Path, version: str) -> Path:
+    return orchestrator_runtime_dir(repo_root) / version / "pipeline-state.json"
+
+
+def run_overrides_path(repo_root: Path, version: str) -> Path:
+    return orchestrator_runtime_dir(repo_root) / version / "run-overrides.json"
+
+
+def _load_profile_instructions(repo_root: Path, profile_name: str) -> str:
+    """Hydrate role instructions from ``zunsxl/agents`` + ``<repo>/project-profile.json``."""
+    import agent_registry
+
+    rendered = agent_registry.render_role_profile(profile_name, repo_root).get("rendered") or ""
+    if rendered.strip():
+        return rendered.strip()
+    path = repo_root / ".pi" / "profiles" / f"{profile_name}.json"
+    if not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return str(data.get("instructions") or "").strip()
+    except (OSError, json.JSONDecodeError):
+        return ""
+
+
+def _read_spec_text_from_ref(repo_root: Path, branch: str, version: str) -> str:
+    rel = f"docs/specs/{version}.md"
+    for ref in (f"origin/{branch}", branch, "HEAD"):
+        res = run_git(repo_root, ["show", f"{ref}:{rel}"], timeout=10)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout
+    local_p = repo_root / rel
+    if local_p.is_file():
+        return local_p.read_text(encoding="utf-8", errors="replace")
+    return ""
+
+
+def compute_effective_overrides(
+    spec_text: str,
+    ui_overrides: dict[str, Any] | None = None,
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    """Merge overrides with precedence: UI > Product Spec > ROLE_ROUTES defaults.
+
+    Returns (effective_roles_map, spec_overrides_map).
+    """
+    spec_ov = parse_spec_model_overrides(spec_text)
+    ui_clean: dict[str, dict[str, str]] = {}
+    if isinstance(ui_overrides, dict):
+        raw_roles = ui_overrides.get("roles", ui_overrides)
+        raw_sources = ui_overrides.get("sources") if isinstance(ui_overrides.get("sources"), dict) else {}
+        if isinstance(raw_roles, dict):
+            for k, v in raw_roles.items():
+                if not isinstance(v, dict):
+                    continue
+                rk = ROLE_ALIASES.get(str(k).strip().lower())
+                if not rk:
+                    continue
+                src = str(raw_sources.get(k) or raw_sources.get(rk) or "custom").strip().lower()
+                if src == "default":
+                    continue
+                entry: dict[str, str] = {}
+                for field in ("provider", "model", "thinking"):
+                    val = str(v.get(field) or "").strip()
+                    if val and val.lower() not in ("default", "none", "-", "—"):
+                        if field == "thinking" and val.lower() not in VALID_THINKING_LEVELS:
+                            continue
+                        entry[field] = val.lower() if field == "thinking" else val
+                if entry:
+                    ui_clean[rk] = entry
+
+    effective: dict[str, dict[str, str]] = {}
+    for role_key in ROLE_ROUTES:
+        s_ov = spec_ov.get(role_key, {})
+        u_ov = ui_clean.get(role_key, {})
+        p, m, t = resolve_role_routing(
+            role_key,
+            runtime="pi-profile",
+            cli_provider=u_ov.get("provider") or s_ov.get("provider"),
+            cli_model=u_ov.get("model") or s_ov.get("model"),
+            cli_thinking=u_ov.get("thinking") or s_ov.get("thinking"),
+        )
+        source = "custom" if role_key in ui_clean else ("spec" if role_key in spec_ov else "default")
+        effective[role_key] = {
+            "provider": p,
+            "model": m,
+            "thinking": t,
+            "source": source,
+        }
+    return effective, spec_ov
+
+
+def _extract_agent_output_body(log_path: Path, max_chars: int = 24000) -> str:
+    """Extract the clean model output body from a dispatch log (stripping header/footer)."""
+    if not log_path.is_file():
+        return ""
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    sep = "==================================="
+    if sep in text:
+        text = text.split(sep, 1)[1]
+    exit_marker = "\n=== ORCHESTRATOR CHILD EXIT "
+    if exit_marker in text:
+        text = text.rsplit(exit_marker, 1)[0]
+    body = text.strip()
+    if len(body) > max_chars:
+        body = f"[... truncated to last {max_chars} chars; full log at {log_path} ...]\n" + body[-max_chars:]
+    return body
+
+
+def build_pm_cold_review_prompt(version: str, branch: str, resume: bool = False) -> str:
+    """Assemble the strictly read-only Independent Cold Review prompt for Stage 0."""
+    prompt = "\n".join(
+        [
+            f"INDEPENDENT COLD READ-ONLY REVIEW FOR {version} PRODUCT SPEC (branch `{branch}`).",
+            "",
+            "CONSTRAINTS:",
+            "- You are an independent cold reviewer operating in strict READ-ONLY mode.",
+            "- NEVER write, edit, create, delete, stage, commit, or push any files under any circumstances, and do NOT spawn sub-agents or remediation tasks.",
+            f"- Analyze `docs/specs/{version}.md` strictly read-only against the Product Manager role profile, `docs/decisions.md`, `docs/vision.md`, `docs/scope.md`, `docs/art-direction.md`, and `project-profile.json`.",
+            "- Check feature completeness, acceptance criteria (`[AUTO-CHECK]`), edge cases, 5-domain `ART-XXX` scope inventory, and quality-gate readiness.",
+            "- Gather concise numbered findings (severity, location, concrete issue, recommended fix) and send them back to the parent Product Manager for triage and review, or state no blocking findings if clean.",
+            "- On the final line of your response, emit exactly:",
+            "  `[PM-STEP] COLD-REVIEW: pass=1 status=<PASS|FINDINGS> findings=<N> summary=<brief>`",
+        ]
+    )
+    if resume:
+        prompt += "\n- This is a follow-up independent cold review pass (use `pass=2` if verifying fixes after an earlier pass)."
+    return prompt
+
+
+def build_pm_prompt(
+    repo_root: Path,
+    version: str,
+    branch: str,
+    pr_number: int | None,
+    cold_review_cfg: dict[str, str] | None = None,
+    cold_review_findings: str = "",
+    cold_review_log_path: str = "",
+) -> str:
+    """Assemble the autonomous Stage 0 prompt for Product Manager (triage cold-review findings, implement valid fixes only, quality gates & handoff)."""
+    instructions = _load_profile_instructions(repo_root, "product-manager")
+    pr_line = f"- Pull Request: #{pr_number} on branch `{branch}`" if pr_number else f"- Spec Branch: `{branch}`"
+    cold_desc = ""
+    if isinstance(cold_review_cfg, dict) and cold_review_cfg.get("model"):
+        cold_desc = f" ({cold_review_cfg.get('provider', 'antigravity')}/{cold_review_cfg['model']} thinking={cold_review_cfg.get('thinking', 'high')})"
+    findings_block = cold_review_findings.strip() or "(No findings text captured — inspect the cold review log if present.)"
+    log_line = f"- Independent Cold Review Log: `{cold_review_log_path}`" if cold_review_log_path else ""
+    assignment_lines = [
+        f"- Version: {version}",
+        pr_line,
+        f"- Product Spec: docs/specs/{version}.md",
+        "- Decisions Log: docs/decisions.md",
+    ]
+    if log_line:
+        assignment_lines.append(log_line)
+
+    body = "\n".join(
+        [
+            f"ROLE PROFILE: Follow {resolve_role_doc_path(repo_root, 'product-manager')} strictly (Mode: Autonomous Pipeline Stage 0 — Triage & Review Cold Review Findings, Implement Valid Fixes Only, Quality Gates & Architect Handoff).",
+            "",
+            "EXPLICIT OWNER START AUTHORIZATION:",
+            f"The owner started the Product Manager stage on `{branch}`. The strictly read-only Independent Cold Review sub-agent{cold_desc} has analyzed `docs/specs/{version}.md` without writing any files and sent its findings back to you below. Triage and review every finding carefully, implement ONLY the findings that you agree are valid in `docs/specs/{version}.md`, run deterministic quality gates, push any updates to `{branch}`, and hand off cleanly to Software Architect.",
+            "",
+            "ASSIGNMENT:",
+            *assignment_lines,
+            "",
+            f"INDEPENDENT COLD REVIEW FINDINGS (READ-ONLY PASS — FOR PARENT PM TRIAGE){cold_desc}:",
+            "```",
+            findings_block,
+            "```",
+            "",
+            "STEPS:",
+            f"1. TRIAGE & REVIEW COLD REVIEW FINDINGS (IMPLEMENT VALID FINDINGS ONLY): Inspect `docs/specs/{version}.md`, `docs/decisions.md`, `docs/vision.md`, `docs/scope.md`, `docs/art-direction.md`, and `project-profile.json` on `{branch}`. Critically triage and review EVERY numbered finding from the Independent Cold Review above, deciding explicitly for each one whether you **ACCEPT** (agree it is valid) or **REJECT** (disagree — invalid, false positive, stylistic nitpick, out-of-scope, or conflicts with locked owner decisions in `docs/decisions.md`) with a concise rationale. Implement **ONLY the findings that you agree are valid** in `docs/specs/{version}.md` (and `docs/decisions.md` only if strictly needed, without inventing unapproved owner product decisions). Do NOT implement findings you disagree with. Include a concise **Cold Review Triage Summary** listing each finding as ACCEPTED or REJECTED with a brief reason. If you made any changes, commit and push `git push origin {branch}` immediately so the PR stays up to date (if 0 findings were accepted, make no unnecessary edits). Do NOT re-run `PM-COLD-REVIEW`, and do NOT spawn sub-agents or remediation tasks. Emit `[PM-STEP] COLD-REVIEW: pass=1 status=<PASS|RESOLVED|TRIAGED> findings=<N> accepted=<A> rejected=<R> summary=<brief>` after completing triage and implementing valid fixes.",
+            f"2. DETERMINISTIC QUALITY GATES: Run `python3 quality-gates/run_gates.py product-spec art-inventory --spec docs/specs/{version}.md` and fix any findings directly in place until every gate returns PASS (do not waive blocking failures and do not spawn remediation tasks). Whenever gate fixes modify files, commit and push `git push origin {branch}` to keep the PR up to date. Emit `[PM-STEP] GATES: PS=<PASS|FAIL> AI=<PASS|FAIL> findings=<N>` after running.",
+            f"3. FINAL PR SYNC & HAND OFF TO SOFTWARE ARCHITECT: Verify `git status` is clean and all commits are pushed to `origin/{branch}` (`git push origin {branch}`), and post a concise PR comment (`gh pr comment {pr_number or branch} --body ...`) summarizing your cold-review triage decisions (accepted & implemented vs. rejected & rationale) and quality gate PASS output. Emit `[PM-STEP] PUSHED: pushed=yes` when finished.",
+            "4. STOP cleanly after pushing and commenting. Do NOT write the technical spec, do NOT spawn remediation tasks, and do NOT merge the PR — the pipeline controller will hand off to the Software Architect.",
+        ]
+    )
+    if instructions:
+        return f"## Role Profile Instructions (product-manager)\n\n{instructions}\n\n---\n\n{body}"
+    return body
+
+
+def build_architect_cold_review_prompt(version: str, branch: str, resume: bool = False) -> str:
+    """Assemble the strictly read-only Independent Cold Review prompt for Stage 1."""
+    prompt = "\n".join(
+        [
+            f"INDEPENDENT COLD READ-ONLY REVIEW FOR {version} TECHNICAL SPEC (branch `{branch}`).",
+            "",
+            "CONSTRAINTS:",
+            "- You are an independent cold reviewer operating in strict READ-ONLY mode.",
+            "- NEVER write, edit, create, delete, stage, commit, or push any files under any circumstances, and do NOT spawn sub-agents or remediation tasks.",
+            f"- Analyze `docs/specs/{version}-technical-spec.md` strictly read-only against the Software Architect role profile, `docs/specs/{version}.md`, `docs/decisions.md`, and `project-profile.json`.",
+            "- Check completeness, architecture soundness, file-ownership boundaries (including pairwise zero overlap across all DAG-incomparable tickets and parser-safe globs), critical-path ticket DAG parallelism & host concurrency safeguards, brief-slicer compatibility, acceptance criteria, and quality-gate compliance.",
+            "- Gather concise numbered findings (severity, location, concrete issue, recommended fix) and send them back to the parent Software Architect for triage and review, or state no blocking findings if clean.",
+            "- On the final line of your response, emit exactly:",
+            "  `[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=<PASS|FINDINGS> findings=<N> summary=<brief>`",
+        ]
+    )
+    if resume:
+        prompt += "\n- This is a follow-up independent cold review pass (use `pass=2` if verifying fixes after an earlier pass)."
+    return prompt
+
+
+def build_architect_prompt(
+    repo_root: Path,
+    version: str,
+    branch: str,
+    pr_number: int | None,
+    cold_review_cfg: dict[str, str] | None = None,
+) -> str:
+    """Assemble the autonomous Stage 1 draft prompt for Software Architect (before read-only cold review)."""
+    instructions = _load_profile_instructions(repo_root, "software-architect")
+    pr_line = f"- Pull Request: #{pr_number} on branch `{branch}`" if pr_number else f"- Spec Branch: `{branch}`"
+    cold_desc = ""
+    if isinstance(cold_review_cfg, dict) and cold_review_cfg.get("model"):
+        cold_desc = f" ({cold_review_cfg.get('provider', 'antigravity')}/{cold_review_cfg['model']} thinking={cold_review_cfg.get('thinking', 'high')})"
+    body = "\n".join(
+        [
+            f"ROLE PROFILE: Follow {resolve_role_doc_path(repo_root, 'software-architect')} strictly (Mode: Autonomous Monitor-Triggered Pipeline Pass — Phase 1: Technical Spec Draft & Pre-Review Quality Gates).",
+            "",
+            "EXPLICIT OWNER START AUTHORIZATION:",
+            f"The owner explicitly clicked Start in Agent Workflow Monitor to run the autonomous Software Architect stage for {version}. Draft the technical spec and pass deterministic quality gates; immediately after you finish, the pipeline controller will automatically run the strictly read-only Independent Cold Review{cold_desc} (which never writes) and send its findings back to you to triage, review, and implement only valid fixes.",
+            "",
+            "ASSIGNMENT:",
+            f"- Version: {version}",
+            pr_line,
+            f"- Product Spec Input: docs/specs/{version}.md",
+            f"- Technical Spec Output: docs/specs/{version}-technical-spec.md",
+            "- Decisions Log: docs/decisions.md",
+            "",
+            "AUTONOMOUS EXECUTION & DELEGATED AUTHORITY RULES:",
+            f"1. Read {resolve_role_doc_path(repo_root, 'software-architect')}, docs/specs/{version}.md, project-profile.json, docs/decisions.md, docs/art-direction.md, and affected repo directories in full.",
+            f"2. Write the complete companion technical specification to docs/specs/{version}-technical-spec.md (leaving docs/specs/{version}.md untouched) covering Overview & quantitative balance, 3-part ART-XXX Art Delivery Contracts (honoring already-locked Direction cells), worktree-safe ARCH-NNN Implementation Tickets & Execution Plan, 100% traceable Test Plan, Version, and Risks & Technical Decisions. IMPORTANT — CHUNKED WRITING (ANTI-TRUNCATION): Never emit an entire large technical spec (>15 KB) in a single response or single `write` call. Build `docs/specs/{version}-technical-spec.md` incrementally across 3–5 bounded turns (~10–15 KB per tool call: e.g., Overview & Architecture first via `write`, then append ART-XXX Contracts, then ARCH-NNN Implementation Tickets & Execution Plan, then Test Plan / Version / Risks via targeted `edit` or file-append) so you never hit the model's single-response output token limit.",
+            "3. DELEGATED PRODUCT / TRADEOFF AUTHORITY: If you encounter a genuine product decision, ambiguity, or look-vs-budget conflict, DO NOT block waiting for chat replies. You have explicit owner authority to make the best player-aligned decision possible, and you MUST record a detailed decision update (Context, Options Considered, Decision Made, Rationale, and Player/Budget Impact) in ALL THREE places: (a) docs/decisions.md, (b) `## Risks and Technical Decisions` in docs/specs/" + version + "-technical-spec.md, and (c) the PR summary comment.",
+            f"4. DETERMINISTIC QUALITY GATES & DAG PRE-FLIGHT: Run `python3 quality-gates/run_gates.py requirements-architecture security-privacy --spec docs/specs/{version}-technical-spec.md` and `python3 {SCRIPT_DIR / 'dispatch.py'} plan --spec docs/specs/{version}-technical-spec.md --merged \"\"`, and resolve every blocking/HIGH finding or same-group/DAG-incomparable overlap in place without waiving anything. Emit a single summary line `[ARCHITECT-STEP] GATES: RA=<PASS|FAIL> SP=<PASS|FAIL> findings=<N>` after running.",
+            f"5. COMMIT & PUSH TO PR BEFORE AUTOMATIC COLD REVIEW: Commit your technical spec draft and any quality-gate updates on `{branch}` and push `git push origin {branch}` so the PR stays up to date before the cold review runs. Do NOT invoke `ARCHITECT-COLD-REVIEW`, and do NOT spawn sub-agents or remediation tasks — stop cleanly after pushing so the pipeline controller immediately runs the strictly read-only Independent Cold Review (which never writes) and sends its findings back to you for triage, review, and valid-only updates.",
+        ]
+    )
+    if instructions:
+        return f"## Role Profile Instructions (software-architect)\n\n{instructions}\n\n---\n\n{body}"
+    return body
+
+
+def build_architect_triage_prompt(
+    repo_root: Path,
+    version: str,
+    branch: str,
+    pr_number: int | None,
+    cold_review_cfg: dict[str, str] | None = None,
+    cold_review_findings: str = "",
+    cold_review_log_path: str = "",
+) -> str:
+    """Assemble the autonomous Stage 1 triage/implementation prompt after read-only Independent Cold Review."""
+    instructions = _load_profile_instructions(repo_root, "software-architect")
+    pr_line = f"- Pull Request: #{pr_number} on branch `{branch}`" if pr_number else f"- Spec Branch: `{branch}`"
+    cold_desc = ""
+    if isinstance(cold_review_cfg, dict) and cold_review_cfg.get("model"):
+        cold_desc = f" ({cold_review_cfg.get('provider', 'antigravity')}/{cold_review_cfg['model']} thinking={cold_review_cfg.get('thinking', 'high')})"
+    findings_block = cold_review_findings.strip() or "(No findings text captured — inspect the cold review log if present.)"
+    assignment_lines = [
+        f"- Version: {version}",
+        pr_line,
+        f"- Product Spec Input: docs/specs/{version}.md",
+        f"- Technical Spec Output: docs/specs/{version}-technical-spec.md",
+        "- Decisions Log: docs/decisions.md",
+    ]
+    if cold_review_log_path:
+        assignment_lines.append(f"- Independent Cold Review Log: `{cold_review_log_path}`")
+
+    body = "\n".join(
+        [
+            f"ROLE PROFILE: Follow {resolve_role_doc_path(repo_root, 'software-architect')} strictly (Mode: Autonomous Monitor-Triggered Pipeline Pass — Phase 2: Triage & Review Cold Review Findings, Implement Valid Fixes Only, Quality Gates & Orchestrator Handoff).",
+            "",
+            "EXPLICIT OWNER START AUTHORIZATION:",
+            f"The strictly read-only Independent Cold Review sub-agent{cold_desc} has analyzed `docs/specs/{version}-technical-spec.md` without writing any files and sent its findings back to you below. Triage and review every finding carefully, implement ONLY the findings that you agree are valid in `docs/specs/{version}-technical-spec.md`, re-verify deterministic quality gates, commit & push any updates to `{branch}`, and hand off directly to Orchestrator.",
+            "",
+            "ASSIGNMENT:",
+            *assignment_lines,
+            "",
+            f"INDEPENDENT COLD REVIEW FINDINGS (READ-ONLY PASS — FOR PARENT ARCHITECT TRIAGE){cold_desc}:",
+            "```",
+            findings_block,
+            "```",
+            "",
+            "STEPS:",
+            f"1. TRIAGE & REVIEW COLD REVIEW FINDINGS (IMPLEMENT VALID FINDINGS ONLY): Critically review and triage EVERY numbered finding above against `{resolve_role_doc_path(repo_root, 'software-architect')}`, `docs/specs/{version}.md`, `docs/decisions.md`, and `project-profile.json`. For each finding, decide explicitly whether you **ACCEPT** (agree it is valid) or **REJECT** (disagree — invalid, false positive, stylistic nitpick, out-of-scope, or conflicts with locked product/owner decisions) with a concise rationale. Implement **ONLY the findings that you agree are valid** directly in `docs/specs/{version}-technical-spec.md` (and `docs/decisions.md` only if needed) using targeted `edit` replacements (never rewrite the entire file in one huge output turn so you avoid output token truncation), exercising your delegated product/tradeoff authority where appropriate. Do NOT implement findings you disagree with. Include a concise **Cold Review Triage Summary** listing each finding as ACCEPTED or REJECTED with a brief reason. If you made any changes, commit and push `git push origin {branch}` immediately so the PR stays up to date (if 0 findings were accepted, make no unnecessary edits). Do NOT re-run `ARCHITECT-COLD-REVIEW`, and do NOT spawn sub-agents or remediation tasks. Emit `[ARCHITECT-STEP] COLD-REVIEW: pass=1 status=<PASS|RESOLVED|TRIAGED> findings=<N> accepted=<A> rejected=<R> summary=<brief>` after completing triage and implementing valid fixes.",
+            f"2. DETERMINISTIC QUALITY GATES & DAG PRE-FLIGHT: Run `python3 quality-gates/run_gates.py requirements-architecture security-privacy --spec docs/specs/{version}-technical-spec.md` and `python3 {SCRIPT_DIR / 'dispatch.py'} plan --spec docs/specs/{version}-technical-spec.md --merged \"\"`, and resolve every blocking/HIGH finding or same-group/DAG-incomparable overlap directly in place until every gate returns PASS (do not waive anything and do not spawn remediation tasks). Whenever gate fixes modify files, commit and push `git push origin {branch}` to keep the PR up to date. Emit `[ARCHITECT-STEP] GATES: RA=<PASS|FAIL> SP=<PASS|FAIL> findings=<N>` after running.",
+            f"3. FINAL PR SYNC & HAND OFF TO ORCHESTRATOR: No separate approval step is required once gates and cold review triage pass. Verify `git status` is clean, ensure all commits are pushed to `origin/{branch}` (`git push origin {branch}`), and post a concise PR comment (`gh pr comment {pr_number or branch} --body ...`) summarizing the technical spec, gate PASS results, your cold-review triage decisions (accepted & implemented vs. rejected & rationale), and any delegated product decisions made. Emit `[ARCHITECT-STEP] PUSHED: pushed=yes delegated_decisions=<N>` when finished.",
+            "4. STOP cleanly after pushing and commenting. Do NOT merge the PR or start implementation — the pipeline controller will hand off to the Orchestrator.",
+        ]
+    )
+    if instructions:
+        return f"## Role Profile Instructions (software-architect)\n\n{instructions}\n\n---\n\n{body}"
+    return body
+
+
+def build_orchestrator_prompt(
+    repo_root: Path,
+    version: str,
+    branch: str,
+    pr_number: int | None,
+) -> str:
+    """Assemble the autonomous Orchestrator handoff prompt."""
+    instructions = _load_profile_instructions(repo_root, "orchestrator")
+    pr_note = f" (PR #{pr_number})" if pr_number else ""
+    body = "\n".join(
+        [
+            f"ROLE PROFILE: Follow {resolve_role_doc_path(repo_root, 'orchestrator')} strictly.",
+            "",
+            "EXPLICIT OWNER START AUTHORIZATION:",
+            f"The owner explicitly started the automated workflow pipeline from Agent Workflow Monitor. Software Architect has written `docs/specs/{version}-technical-spec.md` on `{branch}`{pr_note}, passed deterministic quality gates and cold independent review, and pushed directly for execution (no separate technical-spec approval step required).",
+            "",
+            "ASSIGNMENT:",
+            f"- Execute the approved `{version}` Execution Plan end-to-end on `{version}-impl` branched from `origin/{branch}`.",
+            f"- Product Spec: `docs/specs/{version}.md`",
+            f"- Technical Spec: `docs/specs/{version}-technical-spec.md`",
+            f"- Per-Run Model Overrides: `{orchestrator_runtime_dir(repo_root) / version / 'run-overrides.json'}` (automatically applied by `{SCRIPT_DIR / 'dispatch.py'}` unless explicitly overridden).",
+            "",
+            "EXECUTION INSTRUCTIONS:",
+            f"1. Fetch `origin/{branch}`, initialize/resume `{version}-impl` from `origin/{branch}`, ensure `python3 {SCRIPT_DIR / 'watchdog.py'} ensure` is healthy, and execute the full ticket-DAG streaming loop via `{SCRIPT_DIR}/{{dispatch,audit}}.py`.",
+            "2. Run Stage 1 deterministic quality gates + single-pass Designer Mode D & Cold Art Reviewer (if Tier 2), single-pass Code Reviewer, and final verification sweep.",
+            "3. Once every ticket, gate, review, and test suite passes, execute Stage 3 automatically (push `vX.Y.Z-impl` & PR -> merge `vX.Y.Z-spec` & `vX.Y.Z-impl` into `main` -> Win64 Shipping build & GitHub Release -> local worktree/branch/artifact cleanup).",
+            "4. Emit the structured Integration Completion Report. Always finish with exactly one unformatted line:",
+            'ORCHESTRATOR_RESULT: {"status":"blocked","owner_action":"Describe the next required action","outstanding_ids":["ARCH-001","STAGE1-GATES"]}',
+            'Replace the example with actual outstanding IDs and owner action for any halt, deferral, or incomplete work. Only after successful Stage 3 use: ORCHESTRATOR_RESULT: {"status":"completed","owner_action":"","outstanding_ids":[]}',
+        ]
+    )
+    if instructions:
+        return f"## Role Profile Instructions (orchestrator)\n\n{instructions}\n\n---\n\n{body}"
+    return body
+
+
+def _orchestrator_outcome(rc: int, log_path: Path) -> dict[str, Any]:
+    """Process success is necessary but not sufficient for workflow completion."""
+    if rc:
+        return {"status": "failed", "error": f"Orchestrator exited with code {rc}."}
+    body = _extract_agent_output_body(log_path)
+    last = body.splitlines()[-1] if body else ""
+    prefix = "ORCHESTRATOR_RESULT:"
+    if last.startswith(prefix):
+        try:
+            result = json.loads(last[len(prefix):])
+        except json.JSONDecodeError:
+            result = None
+        if isinstance(result, dict):
+            action, ids = result.get("owner_action"), result.get("outstanding_ids")
+            if result.get("status") == "completed" and action == "" and ids == []:
+                return {"status": "completed", "owner_action": "", "outstanding_ids": []}
+            if (result.get("status") == "blocked" and isinstance(action, str) and action.strip()
+                    and isinstance(ids, list) and all(isinstance(i, str) and i.strip() for i in ids)):
+                return {"status": "blocked", "owner_action": action.strip(), "outstanding_ids": ids}
+    # Legacy/incomplete output cannot certify completion. Retain explicit handoff details if present.
+    action_match = re.search(r"(?im)^\W*owner action[^:\n]*:\s*([^\n]+)", body)
+    outstanding = [line for line in body.splitlines() if re.search(r"\b(outstanding|blocked|pending|halted)\b", line, re.I)]
+    ids = re.findall(r"\b[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+\b", " ".join(outstanding))
+    return {
+        "status": "blocked",
+        "owner_action": action_match.group(1).strip() if action_match else "Inspect the orchestrator log and confirm outstanding work before resuming.",
+        "outstanding_ids": list(dict.fromkeys(ids)),
+        "error": "Missing or invalid final ORCHESTRATOR_RESULT.",
+    }
+
+
+def build_release_lock_prompt(
+    repo_root: Path,
+    version: str,
+    branch: str,
+    pr_number: int | None,
+) -> str:
+    """Assemble the focused Stage 3 Release & Cleanup prompt for RELEASE-LOCK."""
+    instructions = _load_profile_instructions(repo_root, "orchestrator")
+    pr_note = f" (PR #{pr_number})" if pr_number else ""
+    body = "\n".join(
+        [
+            f"ROLE PROFILE: Follow {resolve_role_doc_path(repo_root, 'orchestrator')} Stage 3 (Automated Release & Cleanup) strictly.",
+            "",
+            "ASSIGNMENT (STAGE 3 RELEASE GATE ONLY):",
+            f"- Version: `{version}` (Spec branch: `{branch}`{pr_note}, Implementation branch: `{version}-impl`)",
+            "- All implementation tickets, Stage 1 gates/visual reviews, and Stage 2 Code Review have already passed.",
+            "- Do NOT re-run implementation tickets or re-branch from `main`.",
+            "",
+            "STAGE 3 RELEASE INSTRUCTIONS:",
+            f"1. Verify `{version}-impl` passes final verification (`tools/verify-all.sh`) and clean git status.",
+            f"2. Push `{version}-impl`, open/update PR to `main`, and merge `{branch}` and `{version}-impl` into `main`.",
+            f"3. Run Win64 `Shipping` build + `T-TOOL-06` notices verification (if applicable to this repo).",
+            f"4. Tag `{version}` on `main`, publish the GitHub Release (`gh release create {version}`), and clean up temporary milestone worktrees and merged local branches.",
+            "5. Output a concise Stage 3 Release Completion Report and exit 0.",
+        ]
+    )
+    if instructions:
+        return f"## Role Profile Instructions (orchestrator)\n\n{instructions}\n\n---\n\n{body}"
+    return body
+
+
+def _ensure_watchdog(repo_root: Path) -> None:
+    try:
+        subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "watchdog.py"), "ensure", "--repo-root", str(repo_root)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def _prepare_spec_worktree(
+    repo_root: Path,
+    version: str,
+    branch: str,
+    preserve_existing: bool = False,
+) -> tuple[Path, str]:
+    """Fetch origin/<branch> and prepare (or resume) a selective-LFS worktree for Software Architect."""
+    fetch = run_git(repo_root, ["fetch", "origin", branch], timeout=120)
+    if fetch.returncode != 0:
+        raise RuntimeError(f"git fetch origin {branch} failed: {fetch.stderr.strip()}")
+
+    wt_path = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{version}-spec").resolve()
+    if preserve_existing and wt_path.is_dir() and (wt_path / ".git").exists():
+        gitdir = resolve_gitdir(wt_path)
+        if gitdir:
+            for lock_f in gitdir.glob("*.lock"):
+                lock_f.unlink(missing_ok=True)
+        base_sha = run_git(wt_path, ["rev-parse", "HEAD"], timeout=10).stdout.strip()
+        return wt_path, base_sha
+
+    if wt_path.exists():
+        run_git(repo_root, ["worktree", "remove", "--force", str(wt_path)], timeout=60)
+        if wt_path.exists():
+            shutil.rmtree(wt_path, ignore_errors=True)
+    run_git(repo_root, ["worktree", "prune"], timeout=30)
+
+    env = os.environ.copy()
+    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    # Create/reset local branch tracking origin/<branch> inside the worktree
+    add = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "worktree",
+            "add",
+            "-B",
+            branch,
+            str(wt_path),
+            f"origin/{branch}",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        timeout=180,
+        check=False,
+    )
+    if add.returncode != 0:
+        raise RuntimeError(f"git worktree add failed for {branch}: {add.stderr.strip() or add.stdout.strip()}")
+
+    env_local = repo_root / ".env.local"
+    if env_local.is_file():
+        shutil.copy2(env_local, wt_path / ".env.local")
+
+    base_sha = run_git(wt_path, ["rev-parse", "HEAD"], timeout=10).stdout.strip()
+    return wt_path, base_sha
+
+
+def _cleanup_spec_worktree(repo_root: Path, wt_path: Path) -> None:
+    run_git(repo_root, ["worktree", "remove", "--force", str(wt_path)], timeout=60)
+    if wt_path.exists():
+        shutil.rmtree(wt_path, ignore_errors=True)
+    run_git(repo_root, ["worktree", "prune"], timeout=30)
+
+
+def _sync_spec_worktree_to_pr(
+    repo_root: Path,
+    wt_path: Path,
+    branch: str,
+    commit_message: str,
+) -> tuple[bool, str]:
+    """Commit any uncommitted spec/gate changes in `wt_path` and push to `origin/<branch>` to keep the PR up to date."""
+    status = run_git(wt_path, ["status", "--porcelain"], timeout=30)
+    if status.returncode != 0:
+        return False, f"git status failed in {wt_path}: {status.stderr.strip() or status.stdout.strip()}"
+
+    committed = False
+    if status.stdout.strip():
+        add = run_git(wt_path, ["add", "-A"], timeout=30)
+        if add.returncode != 0:
+            return False, f"git add failed in {wt_path}: {add.stderr.strip() or add.stdout.strip()}"
+        commit = run_git(wt_path, ["commit", "-m", commit_message], timeout=120)
+        if commit.returncode != 0:
+            # Re-check in case nothing remained staged
+            st_after = run_git(wt_path, ["status", "--porcelain"], timeout=15)
+            if st_after.stdout.strip():
+                return False, f"git commit failed on {branch}: {commit.stderr.strip() or commit.stdout.strip()}"
+        else:
+            committed = True
+
+    ahead_proc = run_git(wt_path, ["rev-list", "--count", f"origin/{branch}..HEAD"], timeout=15)
+    needs_push = committed or ahead_proc.returncode != 0
+    ahead_count = 0
+    if ahead_proc.returncode == 0:
+        try:
+            ahead_count = int(ahead_proc.stdout.strip() or "0")
+            needs_push = needs_push or (ahead_count > 0)
+        except ValueError:
+            needs_push = True
+
+    if needs_push:
+        push = run_git(wt_path, ["push", "origin", f"HEAD:{branch}"], timeout=120)
+        if push.returncode != 0:
+            return False, f"git push origin {branch} failed: {push.stderr.strip() or push.stdout.strip()}"
+        run_git(repo_root, ["fetch", "origin", branch], timeout=120)
+        return True, f"Synced and pushed {max(ahead_count, 1)} commit(s) to origin/{branch}."
+
+    run_git(repo_root, ["fetch", "origin", branch], timeout=120)
+    return True, f"PR branch origin/{branch} already up to date."
+
+
+def _snapshot_worktree_state(wt_path: Path) -> dict[str, Any] | None:
+    """Capture git HEAD + porcelain status (excluding Saved/Logs/orchestrator runtime logs) before running a strictly read-only agent."""
+    head_proc = run_git(wt_path, ["rev-parse", "HEAD"], timeout=15)
+    st_proc = run_git(wt_path, ["status", "--porcelain", "--untracked-files=all"], timeout=15)
+    if getattr(head_proc, "returncode", None) != 0 or getattr(st_proc, "returncode", None) != 0:
+        return None
+    head = str(getattr(head_proc, "stdout", "") or "").strip()
+    raw_status = str(getattr(st_proc, "stdout", "") or "")
+    if not head:
+        return None
+
+    def _is_runtime_log_line(line: str) -> bool:
+        path_part = line[3:].strip().strip('"').replace("\\", "/")
+        return path_part == "Saved/Logs/orchestrator" or path_part.startswith("Saved/Logs/orchestrator/")
+
+    status_lines = [ln for ln in raw_status.splitlines() if ln.strip() and not _is_runtime_log_line(ln)]
+    untracked = {
+        line[3:].strip().strip('"')
+        for line in status_lines
+        if line.startswith("?? ") and line[3:].strip()
+    }
+    return {"head": head, "status": "\n".join(status_lines), "untracked": untracked}
+
+
+def _enforce_read_only_worktree(
+    wt_path: Path,
+    before: dict[str, Any] | None,
+    stage_id: str,
+) -> tuple[bool, str]:
+    """Verify a read-only stage left zero worktree writes/commits; revert any unauthorized mutations."""
+    if before is None:
+        return True, ""
+    after = _snapshot_worktree_state(wt_path)
+    if after is None:
+        return True, ""
+    if after["head"] == before["head"] and after["status"] == before["status"]:
+        return True, ""
+
+    details: list[str] = []
+    if after["head"] != before["head"]:
+        details.append(f"HEAD moved {before['head'][:10]}->{after['head'][:10]}")
+    before_lines = set(before["status"].splitlines())
+    changed_lines = [ln.strip() for ln in after["status"].splitlines() if ln not in before_lines]
+    if changed_lines:
+        preview = ", ".join(changed_lines[:8])
+        if len(changed_lines) > 8:
+            preview += f" (+{len(changed_lines) - 8} more)"
+        details.append(preview)
+
+    # Revert tracked edits/commits back to exact pre-review HEAD and remove newly created untracked files
+    run_git(wt_path, ["reset", "--hard", before["head"]], timeout=30)
+    new_untracked = sorted(after["untracked"] - before["untracked"])
+    if new_untracked:
+        run_git(wt_path, ["clean", "-fd", "--", *new_untracked], timeout=30)
+
+    detail_txt = "; ".join(details) or "unexpected working tree mutation"
+    return (
+        False,
+        f"Read-only violation: {stage_id} must never write, but modified the worktree ({detail_txt}); all unauthorized writes were reverted.",
+    )
+
+
+def _run_stage_agent(
+    repo_root: Path,
+    version: str,
+    stage_id: str,
+    role_key: str,
+    cwd: Path,
+    branch: str,
+    base_sha: str,
+    provider: str,
+    model: str,
+    thinking: str,
+    prompt_text: str,
+    allow_subagent: bool,
+    state_cb: Any = None,
+) -> tuple[int, Path]:
+    """Run one headless pi-profile stage registered with watchdog and logged in standard format."""
+    role = ROLE_ROUTES[role_key]
+    wd_dir = orchestrator_runtime_dir(repo_root)
+    attempt, run_id, log_path = reserve_dispatch(wd_dir / version, stage_id)
+    prompts_dir = wd_dir / version / "prompts"
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    prompt_file = prompts_dir / f"{run_id}.prompt.txt"
+    atomic_write_text(prompt_file, prompt_text)
+
+    cmd = [
+        "pi-profile",
+        role.profile_name,
+        "--",
+        "-p",
+        "--mode",
+        "json",
+        "--provider",
+        provider,
+        "--model",
+        model,
+        "--thinking",
+        thinking,
+        "--no-session",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--approve",
+    ]
+    if role.read_only:
+        cmd.extend(["--tools", "read,grep,find,ls"])
+    elif not allow_subagent:
+        cmd.extend(["--exclude-tools", "subagent,openwiki_*"])
+    cmd.extend(["--", prompt_text])
+
+    cmd_display = " ".join(
+        shlex.quote(tok if tok != prompt_text else "__PROMPT_PLACEHOLDER__") for tok in cmd
+    )
+    header = "\n".join(
+        [
+            "=== ORCHESTRATOR CHILD DISPATCH ===",
+            f"Ticket ID:    {stage_id}",
+            f"Run ID:       {run_id}",
+            f"Attempt:      {attempt}",
+            f"Role Profile: {role.agent_doc} ({role.profile_name})",
+            f"Runtime:      pi-profile (provider={provider}, model={model}, thinking={thinking})",
+            f"Worktree:     {cwd}",
+            f"Branch:       {branch}",
+            f"Base SHA:     {base_sha}",
+            f"Dispatch UTC: {utc_now_iso()}",
+            f"Command:      {cmd_display}",
+            "===================================",
+            "",
+        ]
+    )
+    atomic_write_text(log_path, header)
+
+    usage_path = wd_dir / version / "usage" / f"{run_id}.usage.json"
+    usage_path.parent.mkdir(parents=True, exist_ok=True)
+    exit_marker = wd_dir / "active" / f"{stage_id}.exit.json"
+    exit_marker.unlink(missing_ok=True)
+    meta_path = wd_dir / "active" / f"{stage_id}.json"
+
+    env = clean_pi_child_env()
+    env["WORKFLOW_WATCHDOG_TICKET"] = stage_id
+    env["WORKFLOW_WATCHDOG_RUN_ID"] = run_id
+    env["TWOM_WATCHDOG_TICKET"] = stage_id
+    env["TWOM_WATCHDOG_RUN_ID"] = run_id
+    is_read_only = bool(ROLE_ROUTES[role_key].read_only)
+    if provider == "antigravity":
+        env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
+        env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
+        env["ANTIGRAVITY_ACP_MODE"] = "plan" if is_read_only else "auto"
+
+    is_supervisor = stage_id == "ORCHESTRATOR"
+    prof = WATCHDOG_PROFILES["ORCHESTRATOR" if is_supervisor else "PIPELINE_STAGE"]
+
+    def _on_spawn(proc: subprocess.Popen[bytes]) -> None:
+        st = read_proc_stat(proc.pid)
+        pgid = st["pgid"] if st else proc.pid
+        start_ticks = st["starttime"] if st else 0
+        atomic_write_json(
+            meta_path,
+            {
+                "ticket_id": stage_id,
+                "version": version,
+                "run_id": run_id,
+                "pid": proc.pid,
+                "pgid": pgid,
+                "proc_start_ticks": start_ticks,
+                "profile": prof.name,
+                "hardware_flag": "DEFERRED",
+                "role": role_key,
+                "worktree": str(cwd),
+                "base_sha": base_sha,
+                "branch": branch,
+                "owns": [],
+                "shared_edits": [],
+                "log_file": str(log_path),
+                "usage_file": str(usage_path),
+                "brief_file": "",
+                "mirror_dir": "",
+                "dispatch_epoch": time.time(),
+                "stall_sec": prof.stall_sec,
+                "max_wall_sec": prof.max_wall_sec,
+                "win_worker_scope": prof.win_worker_scope,
+                "kill_win_on_stall": prof.kill_win_on_stall,
+                "allow_agy_io_no_desc": prof.allow_agy_io_no_desc,
+                "attempt": attempt,
+                "is_authoring": (not is_read_only and stage_id not in ("ORCHESTRATOR", "RELEASE-LOCK")),
+                "is_supervisor": is_supervisor,
+            },
+        )
+        if state_cb is not None:
+            state_cb(proc.pid, pgid, str(log_path), run_id)
+
+    stream_res = run_streaming_agent(
+        cmd,
+        cwd=cwd,
+        env=env,
+        log_path=log_path,
+        usage_path=usage_path,
+        ticket_id=stage_id,
+        run_id=run_id,
+        provider=provider,
+        model=model,
+        thinking=thinking,
+        on_spawn=_on_spawn,
+        popen_fn=subprocess.Popen,
+    )
+    rc = int(stream_res["exit_code"])
+    done = str(stream_res["completed_utc"])
+
+    # Only clear active/<stage_id>.json and record exit marker if no newer live run replaced it
+    owned_by_other_live = False
+    if meta_path.is_file():
+        try:
+            cur_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            cur_rid = str(cur_meta.get("run_id") or "")
+            cur_pid = cur_meta.get("pid")
+            if cur_rid and cur_rid != run_id and isinstance(cur_pid, int) and cur_pid > 0 and pid_alive(cur_pid):
+                owned_by_other_live = True
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if not owned_by_other_live:
+        trunc = bool(stream_res.get("output_truncated")) or detect_output_truncation(log_path)
+        exit_reason = str(stream_res.get("exit_reason") or "")
+        if not exit_reason and trunc and rc != 0:
+            exit_reason = "output_token_limit"
+        atomic_write_json(
+            exit_marker,
+            {
+                "run_id": run_id,
+                "exit_code": rc,
+                "completed_utc": done,
+                "log_file": str(log_path),
+                "usage_file": str(usage_path),
+                "output_truncated": trunc,
+                "exit_reason": exit_reason,
+                "attempt": attempt,
+                **(_orchestrator_outcome(rc, log_path) if is_supervisor else {}),
+            },
+        )
+        meta_path.unlink(missing_ok=True)
+    return rc, log_path
+
+
+def _run_handoff_quality_gates(
+    worktree: Path,
+    gates: tuple[str, ...],
+    spec_rel: str,
+    failure_label: str,
+) -> tuple[bool, str]:
+    gate_script = worktree / "quality-gates" / "run_gates.py"
+    if not gate_script.is_file():
+        return True, ""
+    py_bin = worktree / ".venv" / "bin" / "python"
+    exe = str(py_bin) if py_bin.is_file() else sys.executable
+    proc = subprocess.run(
+        [exe, str(gate_script), *gates, "--spec", spec_rel],
+        cwd=str(worktree),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0:
+        tail = "\n".join(proc.stdout.splitlines()[-25:])
+        return False, f"{failure_label} (rc={proc.returncode}):\n{tail}"
+    return True, ""
+
+
+def verify_pm_handoff(worktree: Path, version: str) -> tuple[bool, str]:
+    """Deterministic post-PM sanity gate before handing off to Software Architect."""
+    prod_spec = worktree / "docs" / "specs" / f"{version}.md"
+    if not prod_spec.is_file():
+        return False, f"Missing product spec: {prod_spec.name}"
+
+    ok, err = _run_handoff_quality_gates(
+        worktree,
+        ("product-spec", "art-inventory"),
+        f"docs/specs/{version}.md",
+        "Product Manager quality gates failed",
+    )
+    if not ok:
+        return False, err
+    return True, "Product spec verified (quality gates PASS) — handing off to Software Architect."
+
+
+def verify_architect_handoff(worktree: Path, version: str) -> tuple[bool, str]:
+    """Deterministic post-architect sanity gate before handing off directly to Orchestrator."""
+    tech_spec = worktree / "docs" / "specs" / f"{version}-technical-spec.md"
+    if not tech_spec.is_file():
+        return False, f"Missing companion technical spec: {tech_spec.name}"
+    text = tech_spec.read_text(encoding="utf-8", errors="replace")
+    if "## Implementation Tickets" not in text:
+        return False, f"{tech_spec.name} is missing `## Implementation Tickets`."
+
+    ok, err = _run_handoff_quality_gates(
+        worktree,
+        ("requirements-architecture", "security-privacy"),
+        f"docs/specs/{version}-technical-spec.md",
+        "Deterministic handoff gates failed",
+    )
+    if not ok:
+        return False, err
+    return True, "Technical spec verified (quality gates PASS) — handing off to Orchestrator."
+
+
+def _find_live_stage_pid(repo_root: Path, version: str, stage_id: str) -> int | None:
+    """Return an active live PID (excluding our own process) if `stage_id` or its pipeline runner is already running."""
+    my_pid = os.getpid()
+    wd_active = orchestrator_runtime_dir(repo_root) / "active"
+    check_ids = _stage_reset_id_set(stage_id, version)
+
+    for sid in check_ids:
+        mf = wd_active / f"{sid}.json"
+        if mf.is_file():
+            meta = _safe_read_json(mf)
+            if isinstance(meta, dict) and _meta_matches_version(meta, version):
+                pid = meta.get("pid")
+                if isinstance(pid, int) and pid > 0 and pid != my_pid and pid_alive(pid):
+                    return pid
+
+    sp = pipeline_state_path(repo_root, version)
+    if sp.is_file():
+        cur = _safe_read_json(sp) or {}
+        stages = cur.get("stages") if isinstance(cur, dict) else {}
+        if isinstance(stages, dict):
+            for sid in check_ids:
+                st_obj = stages.get(sid)
+                if isinstance(st_obj, dict) and st_obj.get("status") == "running":
+                    pid = st_obj.get("pid")
+                    if isinstance(pid, int) and pid > 0 and pid != my_pid and pid_alive(pid):
+                        return pid
+        if isinstance(cur, dict) and cur.get("status") == "running" and stage_id in (
+            "PRODUCT-MANAGER",
+            "SOFTWARE-ARCHITECT",
+            "ORCHESTRATOR",
+            "RELEASE-LOCK",
+        ):
+            rpid = cur.get("runner_pid")
+            if isinstance(rpid, int) and rpid > 0 and rpid != my_pid and pid_alive(rpid):
+                return rpid
+    return None
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root(args.repo_root)
+    version = args.version
+    branch = args.branch or f"{version}-spec"
+
+    ui_overrides: dict[str, Any] = {}
+    if args.overrides_json:
+        ov_path = args.overrides_json if args.overrides_json.is_absolute() else (repo_root / args.overrides_json)
+        if ov_path.is_file():
+            loaded_ov = _safe_read_json(ov_path)
+            if isinstance(loaded_ov, dict):
+                ui_overrides = loaded_ov
+
+    # Guard duplicate launch BEFORE mutating run-overrides.json or fetching
+    if not args.dry_run:
+        target_stage = (
+            "PRODUCT-MANAGER"
+            if not (getattr(args, "skip_pm", False) or args.skip_architect)
+            else ("SOFTWARE-ARCHITECT" if not args.skip_architect else "ORCHESTRATOR")
+        )
+        live_pid = _find_live_stage_pid(repo_root, version, target_stage)
+        if live_pid is not None:
+            print(
+                json.dumps(
+                    {
+                        "error": f"Stage {target_stage} is already running (PID {live_pid}). Stop it first before starting again.",
+                        "already_running": True,
+                        "pid": live_pid,
+                        "stage": target_stage,
+                        "version": version,
+                    }
+                )
+            )
+            return 2
+
+    # Fetch spec branch first so spec overrides are fresh
+    if not args.dry_run:
+        run_git(repo_root, ["fetch", "origin", branch], timeout=120)
+
+    spec_text = _read_spec_text_from_ref(repo_root, branch, version)
+    effective_roles, spec_overrides = compute_effective_overrides(spec_text, ui_overrides)
+
+    if args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "version": version,
+                    "branch": branch,
+                    "pr_number": args.pr,
+                    "spec_overrides": spec_overrides,
+                    "effective_roles": effective_roles,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    atomic_write_json(
+        run_overrides_path(repo_root, version),
+        {
+            "version": version,
+            "updated_utc": utc_now_iso(),
+            "pr_number": args.pr,
+            "branch": branch,
+            "roles": {
+                rk: {k: v for k, v in cfg.items() if k in ("provider", "model", "thinking")}
+                for rk, cfg in effective_roles.items()
+            },
+            "sources": {rk: cfg["source"] for rk, cfg in effective_roles.items()},
+        },
+    )
+
+    prev_state_path = pipeline_state_path(repo_root, version)
+    prev_state = _safe_read_json(prev_state_path) if prev_state_path.is_file() else {}
+    if not isinstance(prev_state, dict):
+        prev_state = {}
+
+    prev_stages = prev_state.get("stages") if isinstance(prev_state.get("stages"), dict) else {}
+
+    def _preserved_or_default(stage_name: str, skipped: bool, default_obj: dict[str, Any]) -> dict[str, Any]:
+        if skipped:
+            prev_obj = prev_stages.get(stage_name)
+            if isinstance(prev_obj, dict) and prev_obj.get("status") == "completed":
+                return dict(prev_obj)
+        return default_obj
+
+    skip_pm_flag = bool(getattr(args, "skip_pm", False) or args.skip_architect)
+    state: dict[str, Any] = {
+        "version": version,
+        "branch": branch,
+        "pr_number": args.pr if args.pr is not None else prev_state.get("pr_number"),
+        "head_sha": args.head_sha or str(prev_state.get("head_sha") or ""),
+        "runner_pid": os.getpid(),
+        "status": "running",
+        "phase": (
+            "product-manager"
+            if not skip_pm_flag
+            else ("architect" if not args.skip_architect else "orchestrator")
+        ),
+        "started_utc": utc_now_iso(),
+        "updated_utc": utc_now_iso(),
+        "completed_utc": None,
+        "error": "",
+        "overrides": effective_roles,
+        "stages": {
+            "PRODUCT-MANAGER": _preserved_or_default(
+                "PRODUCT-MANAGER",
+                skip_pm_flag,
+                {
+                    "status": "skipped" if skip_pm_flag else "pending",
+                    "provider": effective_roles["product-manager"]["provider"],
+                    "model": effective_roles["product-manager"]["model"],
+                    "thinking": effective_roles["product-manager"]["thinking"],
+                    "source": effective_roles["product-manager"]["source"],
+                    "pid": None,
+                    "pgid": None,
+                    "log_file": "",
+                    "exit_code": None,
+                    "handoff_note": "",
+                },
+            ),
+            "PM-COLD-REVIEW": _preserved_or_default(
+                "PM-COLD-REVIEW",
+                skip_pm_flag,
+                {
+                    "status": "skipped" if skip_pm_flag else "pending",
+                    "provider": effective_roles["pm-cold-review"]["provider"],
+                    "model": effective_roles["pm-cold-review"]["model"],
+                    "thinking": effective_roles["pm-cold-review"]["thinking"],
+                    "source": effective_roles["pm-cold-review"]["source"],
+                    "pid": None,
+                    "pgid": None,
+                    "log_file": "",
+                    "exit_code": None,
+                },
+            ),
+            "SOFTWARE-ARCHITECT": _preserved_or_default(
+                "SOFTWARE-ARCHITECT",
+                bool(args.skip_architect),
+                {
+                    "status": "skipped" if args.skip_architect else "pending",
+                    "provider": effective_roles["software-architect"]["provider"],
+                    "model": effective_roles["software-architect"]["model"],
+                    "thinking": effective_roles["software-architect"]["thinking"],
+                    "source": effective_roles["software-architect"]["source"],
+                    "pid": None,
+                    "pgid": None,
+                    "log_file": "",
+                    "exit_code": None,
+                    "handoff_note": "",
+                },
+            ),
+            "ARCHITECT-COLD-REVIEW": _preserved_or_default(
+                "ARCHITECT-COLD-REVIEW",
+                bool(args.skip_architect),
+                {
+                    "status": "skipped" if args.skip_architect else "pending",
+                    "provider": effective_roles["architect-cold-review"]["provider"],
+                    "model": effective_roles["architect-cold-review"]["model"],
+                    "thinking": effective_roles["architect-cold-review"]["thinking"],
+                    "source": effective_roles["architect-cold-review"]["source"],
+                    "pid": None,
+                    "pgid": None,
+                    "log_file": "",
+                    "exit_code": None,
+                },
+            ),
+            "ORCHESTRATOR": {
+                "status": "pending",
+                "provider": effective_roles["orchestrator"]["provider"],
+                "model": effective_roles["orchestrator"]["model"],
+                "thinking": effective_roles["orchestrator"]["thinking"],
+                "source": effective_roles["orchestrator"]["source"],
+                "pid": None,
+                "pgid": None,
+                "log_file": "",
+                "exit_code": None,
+            },
+        },
+    }
+
+    def save_state() -> None:
+        sp = pipeline_state_path(repo_root, version)
+        if sp.is_file():
+            try:
+                cur_on_disk = json.loads(sp.read_text(encoding="utf-8"))
+                disk_rpid = cur_on_disk.get("runner_pid") if isinstance(cur_on_disk, dict) else None
+                if (
+                    isinstance(disk_rpid, int)
+                    and disk_rpid > 0
+                    and disk_rpid != os.getpid()
+                    and cur_on_disk.get("status") == "running"
+                    and pid_alive(disk_rpid)
+                ):
+                    return
+            except (OSError, json.JSONDecodeError):
+                pass
+        state["updated_utc"] = utc_now_iso()
+        atomic_write_json(sp, state)
+
+    save_state()
+    _ensure_watchdog(repo_root)
+
+    # Stage 0: Product Manager (Read-Only Cold Review -> PM implements findings -> Quality Gates -> Handoff to Architect)
+    pm_auto_handoff_tech_debt = False
+    if not getattr(args, "skip_pm", False) and not args.skip_architect:
+        pm_wt_path: Path | None = None
+        pm_succeeded = False
+        try:
+            resume_pm = bool(getattr(args, "resume_pm", False))
+            pm_wt_path, pm_base_sha = _prepare_spec_worktree(repo_root, version, branch, preserve_existing=resume_pm)
+            pm_cfg = effective_roles["product-manager"]
+            pm_cold_cfg = effective_roles["pm-cold-review"]
+
+            prod_spec_file = pm_wt_path / "docs" / "specs" / f"{version}.md"
+            tech_spec_file = pm_wt_path / "docs" / "specs" / f"{version}-technical-spec.md"
+            if not prod_spec_file.is_file() and tech_spec_file.is_file():
+                handoff_msg = (
+                    f"Technical-debt PR ({version}-technical-spec.md only, no {version}.md product spec) "
+                    "— auto-handed off to Software Architect."
+                )
+                state["phase"] = "product-manager"
+                state["stages"]["PM-COLD-REVIEW"].update({"status": "skipped", "exit_code": 0})
+                state["stages"]["PRODUCT-MANAGER"].update(
+                    {
+                        "status": "completed",
+                        "exit_code": 0,
+                        "skipped_tech_debt": True,
+                        "handoff_note": handoff_msg,
+                    }
+                )
+                pm_succeeded = True
+                pm_auto_handoff_tech_debt = True
+                save_state()
+            else:
+                state["phase"] = "product-manager"
+                state["stages"]["PRODUCT-MANAGER"]["status"] = "running"
+                save_state()
+
+                # Step 0.1: Run read-only Independent Cold Review FIRST and capture findings for Product Manager.
+                prev_cold = (prev_state.get("stages") or {}).get("PM-COLD-REVIEW") or {}
+                prev_cold_log = Path(str(prev_cold.get("log_file") or "")) if prev_cold.get("log_file") else None
+                reuse_cold = bool(
+                    resume_pm
+                    and prev_cold.get("status") == "completed"
+                    and prev_cold_log is not None
+                    and prev_cold_log.is_file()
+                )
+                if reuse_cold and prev_cold_log is not None:
+                    state["stages"]["PM-COLD-REVIEW"].update(
+                        {
+                            "status": "completed",
+                            "log_file": str(prev_cold_log),
+                            "exit_code": 0,
+                            "run_id": prev_cold.get("run_id", ""),
+                        }
+                    )
+                    save_state()
+                    cold_log_path = prev_cold_log
+                else:
+                    state["stages"]["PM-COLD-REVIEW"]["status"] = "running"
+                    save_state()
+
+                    def _on_pm_cold_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
+                        state["stages"]["PM-COLD-REVIEW"].update(
+                            {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
+                        )
+                        save_state()
+
+                    cold_prompt = build_pm_cold_review_prompt(version, branch, resume=False)
+                    pre_cold_snap = _snapshot_worktree_state(pm_wt_path)
+                    cold_rc, cold_log_path = _run_stage_agent(
+                        repo_root=repo_root,
+                        version=version,
+                        stage_id="PM-COLD-REVIEW",
+                        role_key="pm-cold-review",
+                        cwd=pm_wt_path,
+                        branch=branch,
+                        base_sha=pm_base_sha,
+                        provider=pm_cold_cfg["provider"],
+                        model=pm_cold_cfg["model"],
+                        thinking=pm_cold_cfg["thinking"],
+                        prompt_text=cold_prompt,
+                        allow_subagent=False,
+                        state_cb=_on_pm_cold_start,
+                    )
+                    ro_ok, ro_err = _enforce_read_only_worktree(pm_wt_path, pre_cold_snap, "PM-COLD-REVIEW")
+                    if not ro_ok:
+                        state["stages"]["PM-COLD-REVIEW"]["exit_code"] = cold_rc or 1
+                        state["stages"]["PM-COLD-REVIEW"]["status"] = "failed"
+                        state["stages"]["PM-COLD-REVIEW"]["error"] = ro_err
+                        state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
+                        state["status"] = "failed"
+                        state["error"] = ro_err
+                        state["completed_utc"] = utc_now_iso()
+                        save_state()
+                        return 1
+                    state["stages"]["PM-COLD-REVIEW"]["exit_code"] = cold_rc
+                    if cold_rc != 0:
+                        state["stages"]["PM-COLD-REVIEW"]["status"] = "failed"
+                        state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
+                        state["status"] = "failed"
+                        state["error"] = f"Independent Cold Review (PM) exited with code {cold_rc}."
+                        state["completed_utc"] = utc_now_iso()
+                        save_state()
+                        return cold_rc
+                    state["stages"]["PM-COLD-REVIEW"]["status"] = "completed"
+                    save_state()
+
+                cold_findings = _extract_agent_output_body(cold_log_path)
+
+                # Step 0.2: Parent Product Manager triages & reviews findings, implements valid fixes only, runs quality gates, commits/pushes, and hands off.
+                pm_prompt = build_pm_prompt(
+                    repo_root,
+                    version,
+                    branch,
+                    args.pr,
+                    cold_review_cfg=pm_cold_cfg,
+                    cold_review_findings=cold_findings,
+                    cold_review_log_path=str(cold_log_path),
+                )
+                if resume_pm:
+                    pm_prompt += (
+                        "\n\nRESUME INSTRUCTION:\n"
+                        f"This worktree preserves prior progress on `{branch}`. Inspect `git status` and `docs/specs/{version}.md`, "
+                        "complete any remaining cold-review triage/valid fixes or quality-gate resolution, commit, push, and hand off to Software Architect."
+                    )
+
+                def _on_pm_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
+                    state["stages"]["PRODUCT-MANAGER"].update(
+                        {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
+                    )
+                    save_state()
+
+                rc, _ = _run_stage_agent(
+                    repo_root=repo_root,
+                    version=version,
+                    stage_id="PRODUCT-MANAGER",
+                    role_key="product-manager",
+                    cwd=pm_wt_path,
+                    branch=branch,
+                    base_sha=pm_base_sha,
+                    provider=pm_cfg["provider"],
+                    model=pm_cfg["model"],
+                    thinking=pm_cfg["thinking"],
+                    prompt_text=pm_prompt,
+                    allow_subagent=False,
+                    state_cb=_on_pm_start,
+                )
+                state["stages"]["PRODUCT-MANAGER"]["exit_code"] = rc
+                if rc != 0:
+                    state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
+                    state["status"] = "failed"
+                    state["error"] = f"Product Manager stage exited with code {rc}."
+                    state["completed_utc"] = utc_now_iso()
+                    save_state()
+                    return rc
+
+                ok, note = verify_pm_handoff(pm_wt_path, version)
+                state["stages"]["PRODUCT-MANAGER"]["handoff_note"] = note
+                if not ok:
+                    state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
+                    state["status"] = "failed"
+                    state["error"] = note
+                    state["completed_utc"] = utc_now_iso()
+                    save_state()
+                    return 1
+
+                sync_ok, sync_note = _sync_spec_worktree_to_pr(
+                    repo_root,
+                    pm_wt_path,
+                    branch,
+                    f"{version}: apply Product Manager cold-review and quality-gate updates",
+                )
+                if not sync_ok:
+                    state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
+                    state["status"] = "failed"
+                    state["error"] = sync_note
+                    state["completed_utc"] = utc_now_iso()
+                    save_state()
+                    return 1
+
+                state["stages"]["PRODUCT-MANAGER"]["status"] = "completed"
+                pm_succeeded = True
+                save_state()
+        except Exception as exc:
+            state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
+            state["status"] = "failed"
+            state["error"] = str(exc)
+            state["completed_utc"] = utc_now_iso()
+            save_state()
+            return 1
+        finally:
+            if pm_wt_path is not None and pm_succeeded:
+                _cleanup_spec_worktree(repo_root, pm_wt_path)
+
+        # Auto-chain into Software Architect when Software Architect Auto-Start is enabled
+        # OR when Product Manager auto-handed off a technical-debt PR (technical-spec only).
+        if not pm_auto_handoff_tech_debt and not load_stage_auto_start().get("SOFTWARE-ARCHITECT", False):
+            state["phase"] = "awaiting-architect"
+            state["status"] = "completed"
+            state["completed_utc"] = utc_now_iso()
+            save_state()
+            return 0
+
+    # Stage 1: Software Architect (Draft -> Read-Only Cold Review -> Triage/Implement -> Quality Gates -> Orchestrator Handoff)
+    if not args.skip_architect:
+        wt_path: Path | None = None
+        arch_succeeded = False
+        try:
+            resume_arch = bool(getattr(args, "resume_architect", False))
+            wt_path, base_sha = _prepare_spec_worktree(repo_root, version, branch, preserve_existing=resume_arch)
+            arch_cfg = effective_roles["software-architect"]
+            arch_cold_cfg = effective_roles["architect-cold-review"]
+
+            state["phase"] = "architect"
+            state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "running"
+            save_state()
+
+            def _on_arch_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
+                state["stages"]["SOFTWARE-ARCHITECT"].update(
+                    {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
+                )
+                save_state()
+
+            prev_arch_cold = (prev_state.get("stages") or {}).get("ARCHITECT-COLD-REVIEW") or {}
+            prev_arch_cold_log = Path(str(prev_arch_cold.get("log_file") or "")) if prev_arch_cold.get("log_file") else None
+            reuse_arch_cold = bool(
+                resume_arch
+                and prev_arch_cold.get("status") == "completed"
+                and prev_arch_cold_log is not None
+                and prev_arch_cold_log.is_file()
+            )
+
+            # Step 1.1: Software Architect drafts technical spec & resolves initial quality gates.
+            if not reuse_arch_cold:
+                arch_prompt = build_architect_prompt(
+                    repo_root,
+                    version,
+                    branch,
+                    args.pr,
+                    cold_review_cfg=arch_cold_cfg,
+                )
+                if resume_arch:
+                    arch_prompt += (
+                        "\n\nRESUME INSTRUCTION (MODEL SWITCH / CONTINUATION):\n"
+                        "This worktree preserves prior partial draft work on `"
+                        + branch
+                        + "`. Inspect `git status`, `git diff`, and `docs/specs/"
+                        + version
+                        + "-technical-spec.md` first, keep all valid progress, finish any remaining sections, "
+                        "and pass deterministic quality gates so the pipeline controller can immediately run the read-only Independent Cold Review."
+                    )
+
+                draft_rc, _ = _run_stage_agent(
+                    repo_root=repo_root,
+                    version=version,
+                    stage_id="SOFTWARE-ARCHITECT",
+                    role_key="software-architect",
+                    cwd=wt_path,
+                    branch=branch,
+                    base_sha=base_sha,
+                    provider=arch_cfg["provider"],
+                    model=arch_cfg["model"],
+                    thinking=arch_cfg["thinking"],
+                    prompt_text=arch_prompt,
+                    allow_subagent=False,
+                    state_cb=_on_arch_start,
+                )
+                state["stages"]["SOFTWARE-ARCHITECT"]["exit_code"] = draft_rc
+                if draft_rc != 0:
+                    state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "failed"
+                    state["status"] = "failed"
+                    state["error"] = f"Software Architect draft pass exited with code {draft_rc}."
+                    state["completed_utc"] = utc_now_iso()
+                    save_state()
+                    return draft_rc
+
+                draft_sync_ok, draft_sync_note = _sync_spec_worktree_to_pr(
+                    repo_root,
+                    wt_path,
+                    branch,
+                    f"{version}: draft technical spec and pass pre-review quality gates",
+                )
+                if not draft_sync_ok:
+                    state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "failed"
+                    state["status"] = "failed"
+                    state["error"] = draft_sync_note
+                    state["completed_utc"] = utc_now_iso()
+                    save_state()
+                    return 1
+
+                # Step 1.2: Read-only Independent Cold Review analyzes the technical spec and returns findings.
+                state["stages"]["ARCHITECT-COLD-REVIEW"]["status"] = "running"
+                save_state()
+
+                def _on_arch_cold_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
+                    state["stages"]["ARCHITECT-COLD-REVIEW"].update(
+                        {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
+                    )
+                    save_state()
+
+                arch_cold_prompt = build_architect_cold_review_prompt(version, branch, resume=False)
+                pre_arch_cold_snap = _snapshot_worktree_state(wt_path)
+                cold_rc, arch_cold_log_path = _run_stage_agent(
+                    repo_root=repo_root,
+                    version=version,
+                    stage_id="ARCHITECT-COLD-REVIEW",
+                    role_key="architect-cold-review",
+                    cwd=wt_path,
+                    branch=branch,
+                    base_sha=base_sha,
+                    provider=arch_cold_cfg["provider"],
+                    model=arch_cold_cfg["model"],
+                    thinking=arch_cold_cfg["thinking"],
+                    prompt_text=arch_cold_prompt,
+                    allow_subagent=False,
+                    state_cb=_on_arch_cold_start,
+                )
+                arch_ro_ok, arch_ro_err = _enforce_read_only_worktree(wt_path, pre_arch_cold_snap, "ARCHITECT-COLD-REVIEW")
+                if not arch_ro_ok:
+                    state["stages"]["ARCHITECT-COLD-REVIEW"]["exit_code"] = cold_rc or 1
+                    state["stages"]["ARCHITECT-COLD-REVIEW"]["status"] = "failed"
+                    state["stages"]["ARCHITECT-COLD-REVIEW"]["error"] = arch_ro_err
+                    state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "failed"
+                    state["status"] = "failed"
+                    state["error"] = arch_ro_err
+                    state["completed_utc"] = utc_now_iso()
+                    save_state()
+                    return 1
+                state["stages"]["ARCHITECT-COLD-REVIEW"]["exit_code"] = cold_rc
+                if cold_rc != 0:
+                    state["stages"]["ARCHITECT-COLD-REVIEW"]["status"] = "failed"
+                    state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "failed"
+                    state["status"] = "failed"
+                    state["error"] = f"Independent Cold Review (Architect) exited with code {cold_rc}."
+                    state["completed_utc"] = utc_now_iso()
+                    save_state()
+                    return cold_rc
+                state["stages"]["ARCHITECT-COLD-REVIEW"]["status"] = "completed"
+                save_state()
+            else:
+                state["stages"]["ARCHITECT-COLD-REVIEW"].update(
+                    {
+                        "status": "completed",
+                        "log_file": str(prev_arch_cold_log),
+                        "exit_code": 0,
+                        "run_id": prev_arch_cold.get("run_id", ""),
+                    }
+                )
+                save_state()
+                arch_cold_log_path = prev_arch_cold_log
+
+            arch_cold_findings = _extract_agent_output_body(arch_cold_log_path)
+
+            # Step 1.3: Parent Software Architect triages & implements cold-review findings, re-runs gates, pushes & hands off.
+            triage_prompt = build_architect_triage_prompt(
+                repo_root,
+                version,
+                branch,
+                args.pr,
+                cold_review_cfg=arch_cold_cfg,
+                cold_review_findings=arch_cold_findings,
+                cold_review_log_path=str(arch_cold_log_path),
+            )
+            if resume_arch and reuse_arch_cold:
+                triage_prompt += (
+                    "\n\nRESUME INSTRUCTION:\n"
+                    f"This worktree preserves prior progress on `{branch}`. Inspect `git status` and `docs/specs/{version}-technical-spec.md`, "
+                    "complete any remaining cold-review triage or quality-gate fixes, commit, push, and hand off directly to Orchestrator."
+                )
+
+            rc, _ = _run_stage_agent(
+                repo_root=repo_root,
+                version=version,
+                stage_id="SOFTWARE-ARCHITECT",
+                role_key="software-architect",
+                cwd=wt_path,
+                branch=branch,
+                base_sha=base_sha,
+                provider=arch_cfg["provider"],
+                model=arch_cfg["model"],
+                thinking=arch_cfg["thinking"],
+                prompt_text=triage_prompt,
+                allow_subagent=False,
+                state_cb=_on_arch_start,
+            )
+            state["stages"]["SOFTWARE-ARCHITECT"]["exit_code"] = rc
+            if rc != 0:
+                state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "failed"
+                state["status"] = "failed"
+                state["error"] = f"Software Architect exited with code {rc}."
+                state["completed_utc"] = utc_now_iso()
+                save_state()
+                return rc
+
+            ok, note = verify_architect_handoff(wt_path, version)
+            state["stages"]["SOFTWARE-ARCHITECT"]["handoff_note"] = note
+            if not ok:
+                state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "failed"
+                state["status"] = "failed"
+                state["error"] = note
+                state["completed_utc"] = utc_now_iso()
+                save_state()
+                return 1
+
+            # Ensure all cold-review triage and quality-gate changes are committed & pushed to the PR
+            sync_ok, sync_note = _sync_spec_worktree_to_pr(
+                repo_root,
+                wt_path,
+                branch,
+                f"{version}: apply Software Architect cold-review triage and quality-gate updates",
+            )
+            if not sync_ok:
+                state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "failed"
+                state["status"] = "failed"
+                state["error"] = sync_note
+                state["completed_utc"] = utc_now_iso()
+                save_state()
+                return 1
+
+            state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "completed"
+            arch_succeeded = True
+            save_state()
+        except Exception as exc:
+            state["stages"]["SOFTWARE-ARCHITECT"]["status"] = "failed"
+            state["status"] = "failed"
+            state["error"] = str(exc)
+            state["completed_utc"] = utc_now_iso()
+            save_state()
+            return 1
+        finally:
+            if wt_path is not None and arch_succeeded:
+                _cleanup_spec_worktree(repo_root, wt_path)
+
+        # Only auto-chain into Orchestrator if Orchestrator Auto-Start is enabled.
+        if not load_stage_auto_start().get("ORCHESTRATOR", False):
+            state["phase"] = "awaiting-orchestrator"
+            state["status"] = "completed"
+            state["completed_utc"] = utc_now_iso()
+            save_state()
+            return 0
+
+    # Stage 2: Orchestrator Handoff
+    try:
+        run_git(repo_root, ["fetch", "origin", branch], timeout=120)
+        base_sha = run_git(repo_root, ["rev-parse", f"origin/{branch}"], timeout=15).stdout.strip()
+        if not base_sha:
+            base_sha = run_git(repo_root, ["rev-parse", "HEAD"], timeout=15).stdout.strip()
+
+        orch_cfg = effective_roles["orchestrator"]
+        orch_prompt = build_orchestrator_prompt(repo_root, version, branch, args.pr)
+        if bool(getattr(args, "resume_orchestrator", False)):
+            orch_prompt += (
+                "\n\nRESUME INSTRUCTION (MODEL SWITCH / CONTINUATION):\n"
+                f"Resume `{version}-impl` from its current merged commits and existing worktrees without reverting valid progress, "
+                f"honoring updated per-role models in `Saved/Logs/orchestrator/{version}/run-overrides.json`."
+            )
+        state["phase"] = "orchestrator"
+        state["stages"]["ORCHESTRATOR"]["status"] = "running"
+        save_state()
+
+        def _on_orch_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
+            state["stages"]["ORCHESTRATOR"].update(
+                {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
+            )
+            save_state()
+
+        if bool(getattr(args, "wave_controller", False)):
+            state["phase"] = "orchestrator"
+            state["stages"]["ORCHESTRATOR"]["status"] = "running"
+            save_state()
+            wave_rc, wave_summary = run_deterministic_wave_controller(
+                repo_root=repo_root,
+                version=version,
+                spec_path=repo_root / "docs" / "specs" / f"{version}-technical-spec.md",
+                prod_spec_path=repo_root / "docs" / "specs" / f"{version}.md",
+                impl_branch=f"{version}-impl",
+                effective_roles=effective_roles,
+                dry_run=bool(args.dry_run),
+            )
+            state["stages"]["ORCHESTRATOR"].update(exit_code=wave_rc, status="completed" if wave_rc == 0 else "failed", handoff_note=wave_summary)
+            state["status"] = "completed" if wave_rc == 0 else "failed"
+            state["completed_utc"] = utc_now_iso()
+            save_state()
+            return wave_rc
+
+        rc, orch_log = _run_stage_agent(
+            repo_root=repo_root,
+            version=version,
+            stage_id="ORCHESTRATOR",
+            role_key="orchestrator",
+            cwd=repo_root,
+            branch=f"{version}-impl",
+            base_sha=base_sha,
+            provider=orch_cfg["provider"],
+            model=orch_cfg["model"],
+            thinking=orch_cfg["thinking"],
+            prompt_text=orch_prompt,
+            allow_subagent=False,
+            state_cb=_on_orch_start,
+        )
+        outcome = _orchestrator_outcome(rc, orch_log)
+        state["stages"]["ORCHESTRATOR"].update(exit_code=rc, **outcome)
+        state.update(outcome)
+        blocked = outcome["status"] == "blocked"
+        state["completed_utc"] = None if blocked else utc_now_iso()
+        save_state()
+        return 3 if blocked else rc
+    except Exception as exc:
+        state["stages"]["ORCHESTRATOR"]["status"] = "failed"
+        state["status"] = "failed"
+        state["error"] = str(exc)
+        state["completed_utc"] = utc_now_iso()
+        save_state()
+        return 1
+
+
+def _terminate_pgid(pgid: int | None, pid: int | None) -> None:
+    my_pid = os.getpid()
+    try:
+        my_pgid = os.getpgid(my_pid)
+    except OSError:
+        my_pgid = my_pid
+    if pid == my_pid or (pgid and pgid == my_pgid):
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        alive = False
+        if pgid and pgid > 0:
+            try:
+                os.killpg(pgid, sig)
+                alive = True
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if pid and pid > 0 and pid_alive(pid):
+            try:
+                os.kill(pid, sig)
+                alive = True
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if not alive or sig == signal.SIGKILL:
+            break
+        for _ in range(10):
+            if pid and not pid_alive(pid):
+                break
+            time.sleep(0.15)
+
+
+def _terminate_runner_pid(rpid: Any) -> bool:
+    """Terminate pipeline runner_pid FIRST (SIGTERM -> brief wait -> SIGKILL) to prevent state-overwrite races."""
+    if not isinstance(rpid, int) or rpid <= 0 or rpid == os.getpid() or not pid_alive(rpid):
+        return False
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(rpid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            return True
+        if sig == signal.SIGKILL:
+            break
+        for _ in range(12):
+            if not pid_alive(rpid):
+                return True
+            time.sleep(0.15)
+    return True
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root(args.repo_root)
+    version = args.version
+    sp = pipeline_state_path(repo_root, version)
+    wd_active = orchestrator_runtime_dir(repo_root) / "active"
+
+    stopped_any = False
+    stopped_workers: list[str] = []
+
+    if sp.is_file():
+        state = _safe_read_json(sp) or {}
+        if isinstance(state, dict):
+            # Kill runner_pid FIRST so it cannot wake up and overwrite pipeline-state.json with "failed"
+            if _terminate_runner_pid(state.get("runner_pid")):
+                stopped_any = True
+
+            for stage in (state.get("stages") or {}).values():
+                if isinstance(stage, dict) and stage.get("status") == "running":
+                    _terminate_pgid(stage.get("pgid"), stage.get("pid"))
+                    stage["status"] = "stopped"
+                    stopped_any = True
+
+            state["status"] = "stopped"
+            state["updated_utc"] = utc_now_iso()
+            state["completed_utc"] = utc_now_iso()
+            atomic_write_json(sp, state)
+
+    # Terminate ONLY version-matching active stage and ticket worker processes
+    if wd_active.is_dir():
+        done_utc = utc_now_iso()
+        for meta_file in sorted(wd_active.glob("*.json")):
+            if meta_file.name.endswith(".exit.json"):
+                continue
+            meta = _safe_read_json(meta_file)
+            if not isinstance(meta, dict):
+                continue
+            if not _meta_matches_version(meta, version):
+                continue
+            stopped_any = True
+            tid = _finalize_stopped_worker_meta(wd_active, meta_file, meta, meta_file.stem, done_utc)
+            stopped_workers.append(tid)
+
+    if not sp.is_file() and not stopped_workers:
+        print(json.dumps({"stopped": False, "reason": "No pipeline state or active workers found"}))
+        return 0
+
+    print(json.dumps({"stopped": stopped_any or bool(stopped_workers), "version": version, "stopped_workers": stopped_workers}))
+    return 0
+
+
+def _finalize_stopped_worker_meta(
+    wd_active: Path,
+    meta_file: Path,
+    meta: dict[str, Any],
+    fallback_tid: str,
+    done_utc: str,
+) -> str:
+    """Terminate an active worker metadata entry, append exit marker safely, and write .exit.json."""
+    _terminate_pgid(meta.get("pgid"), meta.get("pid"))
+    tid = str(meta.get("ticket_id") or fallback_tid)
+    log_file = str(meta.get("log_file") or "")
+    if log_file and Path(log_file).is_file():
+        try:
+            with Path(log_file).open("a", encoding="utf-8") as fh:
+                fh.write(f"\n=== ORCHESTRATOR CHILD EXIT code=-15 utc={done_utc} ===\n")
+        except OSError:
+            pass
+    atomic_write_json(
+        wd_active / f"{tid}.exit.json",
+        {
+            "run_id": str(meta.get("run_id") or tid),
+            "exit_code": -15,
+            "completed_utc": done_utc,
+            "log_file": log_file,
+            "stopped_by_user": True,
+        },
+    )
+    meta_file.unlink(missing_ok=True)
+    return tid
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root(args.repo_root)
+    sp = pipeline_state_path(repo_root, args.version)
+    if not sp.is_file():
+        print(json.dumps({"exists": False, "version": args.version}))
+        return 0
+    state = _safe_read_json(sp)
+    if not isinstance(state, dict):
+        print(json.dumps({"exists": False, "version": args.version, "error": "Corrupt pipeline-state.json"}))
+        return 0
+    rpid = state.get("runner_pid")
+    state["runner_alive"] = bool(isinstance(rpid, int) and pid_alive(rpid))
+    print(json.dumps(state, indent=2))
+    return 0
+
+
+def _persist_single_role_override(
+    repo_root: Path,
+    version: str,
+    role_key: str,
+    provider: str | None,
+    model: str | None,
+    thinking: str | None,
+) -> None:
+    if not role_key or not any((provider, model, thinking)):
+        return
+    ov_path = run_overrides_path(repo_root, version)
+    existing = _safe_read_json(ov_path)
+    if not isinstance(existing, dict):
+        existing = {}
+    roles = dict(existing.get("roles") or {})
+    sources = dict(existing.get("sources") or {})
+    cur = dict(roles.get(role_key) or {})
+    if provider:
+        cur["provider"] = provider
+    if model:
+        cur["model"] = model
+    if thinking and thinking.strip().lower() in VALID_THINKING_LEVELS:
+        cur["thinking"] = thinking.strip().lower()
+    if not cur:
+        return
+    roles[role_key] = cur
+    sources[role_key] = "custom"
+    payload = dict(existing)
+    payload.update(
+        {
+            "version": version,
+            "updated_utc": utc_now_iso(),
+            "roles": roles,
+            "sources": sources,
+        }
+    )
+    atomic_write_json(ov_path, payload)
+
+
+def _find_active_stage_file(active_dir: Path, stage_id: str, version: str) -> Path | None:
+    for cand in _stage_reset_id_set(stage_id, version):
+        p = active_dir / f"{cand}.json"
+        if p.is_file():
+            meta = _safe_read_json(p)
+            if isinstance(meta, dict) and not _meta_matches_version(meta, version):
+                continue
+            return p
+    return None
+
+
+def cmd_stage_stop(args: argparse.Namespace) -> int:
+    """Stop a single running stage cleanly while preserving its worktree for Resume."""
+    repo_root = find_repo_root(args.repo_root)
+    version = args.version
+    stage_id = args.stage.strip()
+    wd_active = orchestrator_runtime_dir(repo_root) / "active"
+
+    stopped = False
+    sp = pipeline_state_path(repo_root, version)
+    stage_ids_to_stop = [stage_id]
+    if stage_id == "PRODUCT-MANAGER":
+        stage_ids_to_stop.append("PM-COLD-REVIEW")
+    elif stage_id == "SOFTWARE-ARCHITECT":
+        stage_ids_to_stop.append("ARCHITECT-COLD-REVIEW")
+
+    primary_pipeline_stages = (
+        "PRODUCT-MANAGER",
+        "PM-COLD-REVIEW",
+        "SOFTWARE-ARCHITECT",
+        "ARCHITECT-COLD-REVIEW",
+        "ORCHESTRATOR",
+        "RELEASE-LOCK",
+    )
+    if stage_id in primary_pipeline_stages and sp.is_file():
+        state = _safe_read_json(sp)
+        if isinstance(state, dict):
+            # Kill runner_pid FIRST (including when stopping a nested cold-review so runner doesn't overwrite to "failed")
+            if _terminate_runner_pid(state.get("runner_pid")):
+                stopped = True
+            for sid in stage_ids_to_stop:
+                st_obj = (state.get("stages") or {}).get(sid)
+                if isinstance(st_obj, dict):
+                    if st_obj.get("pgid") or st_obj.get("pid"):
+                        _terminate_pgid(st_obj.get("pgid"), st_obj.get("pid"))
+                        stopped = True
+                    if sid == stage_id or st_obj.get("status") == "running":
+                        st_obj["status"] = "stopped"
+            if stage_id not in ("PM-COLD-REVIEW", "ARCHITECT-COLD-REVIEW"):
+                state["status"] = "stopped"
+            state["updated_utc"] = utc_now_iso()
+            atomic_write_json(sp, state)
+
+    for sid in stage_ids_to_stop:
+        meta_file = _find_active_stage_file(wd_active, sid, version)
+        if meta_file and meta_file.is_file():
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+            stopped = True
+            _finalize_stopped_worker_meta(wd_active, meta_file, meta, sid, utc_now_iso())
+
+    print(json.dumps({"stopped": stopped, "version": version, "stage": stage_id}))
+    return 0
+
+
+def _locate_version_spec_file(repo_root: Path, version: str, filename: str) -> Path | None:
+    """Locate a version spec file in repo_root, sibling worktrees, or materialize it from git refs."""
+    rel = Path("docs") / "specs" / filename
+    prefix = project_worktree_prefix(repo_root)
+    candidates: list[Path] = [
+        repo_root / rel,
+        repo_root.parent / f"{prefix}-{version}-spec" / rel,
+        repo_root.parent / f"{prefix}-{version}-impl" / rel,
+    ]
+    # Also inspect any active registered git worktree on <version>-impl or <version>-spec
+    wt_list = run_git(repo_root, ["worktree", "list", "--porcelain"], timeout=10)
+    if wt_list.returncode == 0:
+        cur_wt: Path | None = None
+        for line in wt_list.stdout.splitlines():
+            if line.startswith("worktree "):
+                cur_wt = Path(line.split(" ", 1)[1].strip())
+            elif line.startswith("branch ") and cur_wt is not None:
+                br = line.split(" ", 1)[1].strip().removeprefix("refs/heads/")
+                if br in (f"{version}-impl", f"{version}-spec") or br.startswith(f"{version}-impl-"):
+                    cand = cur_wt / rel
+                    if cand not in candidates:
+                        candidates.append(cand)
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+
+    # Fallback: read from git branches / origin refs and materialize into gitignored orchestrator cache
+    for ref in (f"{version}-impl", f"origin/{version}-impl", f"{version}-spec", f"origin/{version}-spec"):
+        res = run_git(repo_root, ["show", f"{ref}:docs/specs/{filename}"], timeout=10)
+        if res.returncode == 0 and res.stdout.strip():
+            cache_path = orchestrator_runtime_dir(repo_root) / version / f"cached-{filename}"
+            atomic_write_text(cache_path, res.stdout)
+            return cache_path
+    return None
+
+
+def _locate_tech_spec(repo_root: Path, version: str) -> Path | None:
+    return _locate_version_spec_file(repo_root, version, f"{version}-technical-spec.md")
+
+
+def _locate_prod_spec(repo_root: Path, version: str) -> Path | None:
+    return _locate_version_spec_file(repo_root, version, f"{version}.md")
+
+
+def _find_worktree_for_branch(repo_root: Path, branch_name: str) -> Path | None:
+    wt_list = run_git(repo_root, ["worktree", "list", "--porcelain"], timeout=10)
+    if wt_list.returncode != 0:
+        return None
+    cur_wt: Path | None = None
+    for line in wt_list.stdout.splitlines():
+        if line.startswith("worktree "):
+            cur_wt = Path(line.split(" ", 1)[1].strip())
+        elif line.startswith("branch ") and cur_wt is not None:
+            br = line.split(" ", 1)[1].strip().removeprefix("refs/heads/")
+            if br == branch_name and cur_wt.is_dir():
+                return cur_wt
+    return None
+
+
+def _latest_ticket_run_info(repo_root: Path, version: str, ticket_id: str) -> tuple[int, str]:
+    """Return prior attempt and base for this ticket, never a similarly named remediation."""
+    logs = dispatch_logs(orchestrator_runtime_dir(repo_root) / version, ticket_id)
+    if not logs:
+        return 0, ""
+    header = dispatch_header(logs[-1])
+    base = header.get("Base SHA", "")
+    attempt = header.get("Attempt", "")
+    prior = max(len(logs), int(attempt) if attempt.isdecimal() else 0)
+    return prior, base if re.fullmatch(r"[0-9a-fA-F]{7,40}", base) else ""
+
+
+def cmd_stage_start(args: argparse.Namespace) -> int:
+    """Start or resume a single stage (with newly selected model overrides)."""
+    repo_root = find_repo_root(args.repo_root)
+    version = args.version
+    stage_id = args.stage.strip()
+    mode = args.mode
+    branch = args.branch or f"{version}-spec"
+    if branch in ("main", "master"):
+        branch = f"{version}-spec"
+
+    role_key = ROLE_ALIASES.get((args.role or "").strip().lower(), "")
+    if not role_key:
+        role_defaults_by_stage = {
+            "PRODUCT-MANAGER": "product-manager",
+            "PM-COLD-REVIEW": "pm-cold-review",
+            "SOFTWARE-ARCHITECT": "software-architect",
+            "ARCHITECT-COLD-REVIEW": "architect-cold-review",
+            "ORCHESTRATOR": "orchestrator",
+            "REVIEW-DESIGN": "designer",
+            "REVIEW-ART": "art-reviewer",
+            "CODE-REVIEW": "code-reviewer",
+            "STAGE1-GATES": "orchestrator",
+            "RELEASE-LOCK": "orchestrator",
+        }
+        role_key = role_defaults_by_stage.get(stage_id, "")
+
+    if not args.dry_run:
+        live_pid = _find_live_stage_pid(repo_root, version, stage_id)
+        if live_pid is not None:
+            print(
+                json.dumps(
+                    {
+                        "error": f"Stage {stage_id} is already running (PID {live_pid}). Stop it first before starting again.",
+                        "already_running": True,
+                        "pid": live_pid,
+                        "stage": stage_id,
+                        "version": version,
+                    }
+                )
+            )
+            return 2
+
+    if role_key:
+        _persist_single_role_override(repo_root, version, role_key, args.provider, args.model, args.thinking)
+
+    if stage_id == "PM-COLD-REVIEW":
+        spec_text = _read_spec_text_from_ref(repo_root, branch, version)
+        ui_ov = load_run_overrides(repo_root, version)
+        effective_roles, _ = compute_effective_overrides(spec_text, ui_ov)
+        cold_cfg = effective_roles.get("pm-cold-review") or {
+            "provider": args.provider or "antigravity",
+            "model": args.model or "gemini-4-neon",
+            "thinking": args.thinking or "high",
+            "source": "default",
+        }
+        if args.dry_run:
+            print(json.dumps({"dry_run": True, "stage": stage_id, "role": "pm-cold-review", "routing": cold_cfg}))
+            return 0
+        if (repo_root / "docs" / "specs" / f"{version}.md").is_file():
+            wt_path = repo_root
+            base_sha = run_git(wt_path, ["rev-parse", "HEAD"], timeout=10).stdout.strip() or "HEAD"
+        else:
+            wt_path, base_sha = _prepare_spec_worktree(repo_root, version, branch, preserve_existing=True)
+        sp = pipeline_state_path(repo_root, version)
+        state = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {"version": version, "branch": branch, "stages": {}}
+        state.setdefault("stages", {})
+        state["stages"]["PM-COLD-REVIEW"] = {
+            "status": "running",
+            "provider": cold_cfg["provider"],
+            "model": cold_cfg["model"],
+            "thinking": cold_cfg["thinking"],
+            "source": cold_cfg.get("source", "default"),
+            "started_utc": utc_now_iso(),
+        }
+        state["updated_utc"] = utc_now_iso()
+        atomic_write_json(sp, state)
+
+        def _on_pm_cold_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
+            state["stages"]["PM-COLD-REVIEW"].update(
+                {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
+            )
+            state["updated_utc"] = utc_now_iso()
+            atomic_write_json(sp, state)
+
+        cold_prompt = build_pm_cold_review_prompt(version, branch, resume=(mode == "resume"))
+        pre_cold_snap = _snapshot_worktree_state(wt_path)
+
+        rc, log_path = _run_stage_agent(
+            repo_root=repo_root,
+            version=version,
+            stage_id="PM-COLD-REVIEW",
+            role_key="pm-cold-review",
+            cwd=wt_path,
+            branch=branch,
+            base_sha=base_sha,
+            provider=cold_cfg["provider"],
+            model=cold_cfg["model"],
+            thinking=cold_cfg["thinking"],
+            prompt_text=cold_prompt,
+            allow_subagent=False,
+            state_cb=_on_pm_cold_start,
+        )
+        ro_ok, ro_err = _enforce_read_only_worktree(wt_path, pre_cold_snap, "PM-COLD-REVIEW")
+        if not ro_ok:
+            state["stages"]["PM-COLD-REVIEW"]["exit_code"] = rc or 1
+            state["stages"]["PM-COLD-REVIEW"]["status"] = "failed"
+            state["stages"]["PM-COLD-REVIEW"]["error"] = ro_err
+            state["stages"]["PM-COLD-REVIEW"]["completed_utc"] = utc_now_iso()
+            state["updated_utc"] = utc_now_iso()
+            atomic_write_json(sp, state)
+            print(ro_err, file=sys.stderr)
+            return 1
+        state["stages"]["PM-COLD-REVIEW"]["exit_code"] = rc
+        state["stages"]["PM-COLD-REVIEW"]["status"] = "completed" if rc == 0 else "failed"
+        state["stages"]["PM-COLD-REVIEW"]["completed_utc"] = utc_now_iso()
+        state["updated_utc"] = utc_now_iso()
+        atomic_write_json(sp, state)
+        if log_path.is_file():
+            print(log_path.read_text(encoding="utf-8", errors="replace"))
+        return rc
+
+    if stage_id == "PRODUCT-MANAGER":
+        run_args = argparse.Namespace(
+            repo_root=repo_root,
+            version=version,
+            branch=branch,
+            pr=args.pr,
+            head_sha="",
+            overrides_json=run_overrides_path(repo_root, version) if run_overrides_path(repo_root, version).is_file() else None,
+            skip_pm=False,
+            resume_pm=(mode == "resume"),
+            skip_architect=False,
+            resume_architect=False,
+            resume_orchestrator=False,
+            dry_run=args.dry_run,
+        )
+        return cmd_run(run_args)
+
+    if stage_id == "ARCHITECT-COLD-REVIEW":
+        spec_text = _read_spec_text_from_ref(repo_root, branch, version)
+        ui_ov = load_run_overrides(repo_root, version)
+        effective_roles, _ = compute_effective_overrides(spec_text, ui_ov)
+        cold_cfg = effective_roles.get("architect-cold-review") or {
+            "provider": args.provider or "antigravity",
+            "model": args.model or "gemini-4-neon",
+            "thinking": args.thinking or "high",
+            "source": "default",
+        }
+        if args.dry_run:
+            print(json.dumps({"dry_run": True, "stage": stage_id, "role": "architect-cold-review", "routing": cold_cfg}))
+            return 0
+        if (repo_root / "docs" / "specs" / f"{version}-technical-spec.md").is_file():
+            wt_path = repo_root
+            base_sha = run_git(wt_path, ["rev-parse", "HEAD"], timeout=10).stdout.strip() or "HEAD"
+        else:
+            wt_path, base_sha = _prepare_spec_worktree(repo_root, version, branch, preserve_existing=True)
+        sp = pipeline_state_path(repo_root, version)
+        state = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {"version": version, "branch": branch, "stages": {}}
+        state.setdefault("stages", {})
+        state["stages"]["ARCHITECT-COLD-REVIEW"] = {
+            "status": "running",
+            "provider": cold_cfg["provider"],
+            "model": cold_cfg["model"],
+            "thinking": cold_cfg["thinking"],
+            "source": cold_cfg.get("source", "default"),
+            "started_utc": utc_now_iso(),
+        }
+        state["updated_utc"] = utc_now_iso()
+        atomic_write_json(sp, state)
+
+        def _on_cold_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
+            state["stages"]["ARCHITECT-COLD-REVIEW"].update(
+                {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
+            )
+            state["updated_utc"] = utc_now_iso()
+            atomic_write_json(sp, state)
+
+        cold_prompt = build_architect_cold_review_prompt(version, branch, resume=(mode == "resume"))
+        pre_arch_cold_snap = _snapshot_worktree_state(wt_path)
+
+        rc, log_path = _run_stage_agent(
+            repo_root=repo_root,
+            version=version,
+            stage_id="ARCHITECT-COLD-REVIEW",
+            role_key="architect-cold-review",
+            cwd=wt_path,
+            branch=branch,
+            base_sha=base_sha,
+            provider=cold_cfg["provider"],
+            model=cold_cfg["model"],
+            thinking=cold_cfg["thinking"],
+            prompt_text=cold_prompt,
+            allow_subagent=False,
+            state_cb=_on_cold_start,
+        )
+        arch_ro_ok, arch_ro_err = _enforce_read_only_worktree(wt_path, pre_arch_cold_snap, "ARCHITECT-COLD-REVIEW")
+        if not arch_ro_ok:
+            state["stages"]["ARCHITECT-COLD-REVIEW"]["exit_code"] = rc or 1
+            state["stages"]["ARCHITECT-COLD-REVIEW"]["status"] = "failed"
+            state["stages"]["ARCHITECT-COLD-REVIEW"]["error"] = arch_ro_err
+            state["stages"]["ARCHITECT-COLD-REVIEW"]["completed_utc"] = utc_now_iso()
+            state["updated_utc"] = utc_now_iso()
+            atomic_write_json(sp, state)
+            print(arch_ro_err, file=sys.stderr)
+            return 1
+        state["stages"]["ARCHITECT-COLD-REVIEW"]["exit_code"] = rc
+        state["stages"]["ARCHITECT-COLD-REVIEW"]["status"] = "completed" if rc == 0 else "failed"
+        state["stages"]["ARCHITECT-COLD-REVIEW"]["completed_utc"] = utc_now_iso()
+        state["updated_utc"] = utc_now_iso()
+        atomic_write_json(sp, state)
+        if log_path.is_file():
+            print(log_path.read_text(encoding="utf-8", errors="replace"))
+        return rc
+
+    if stage_id == "SOFTWARE-ARCHITECT":
+        run_args = argparse.Namespace(
+            repo_root=repo_root,
+            version=version,
+            branch=branch,
+            pr=args.pr,
+            head_sha="",
+            overrides_json=run_overrides_path(repo_root, version) if run_overrides_path(repo_root, version).is_file() else None,
+            skip_pm=True,
+            resume_pm=False,
+            skip_architect=False,
+            resume_architect=(mode == "resume"),
+            resume_orchestrator=False,
+            dry_run=args.dry_run,
+        )
+        return cmd_run(run_args)
+
+    if stage_id == "ORCHESTRATOR":
+        run_args = argparse.Namespace(
+            repo_root=repo_root,
+            version=version,
+            branch=branch,
+            pr=args.pr,
+            head_sha="",
+            overrides_json=run_overrides_path(repo_root, version) if run_overrides_path(repo_root, version).is_file() else None,
+            skip_architect=True,
+            resume_architect=False,
+            resume_orchestrator=(mode == "resume"),
+            dry_run=args.dry_run,
+        )
+        return cmd_run(run_args)
+
+    integration = ""
+    if not args.dry_run and stage_id in {"STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK"}:
+        integration = run_git(repo_root, ["rev-parse", "--verify", f"refs/heads/{version}-impl"]).stdout.strip()
+        expected = os.environ.get("WORKFLOW_INTEGRATION_SHA", integration)
+        if not integration or integration != expected:
+            print("ERROR: Missing or changed implementation head; refresh this handoff.", file=sys.stderr)
+            return 2
+        if stage_id in {"CODE-REVIEW", "RELEASE-LOCK"}:
+            try:
+                check_review_chain(orchestrator_runtime_dir(repo_root) / version, integration,
+                                   release=stage_id == "RELEASE-LOCK")
+            except (ValueError, OSError) as exc:
+                print(f"ERROR: Review prerequisites: {exc}", file=sys.stderr)
+                return 2
+
+    if stage_id == "RELEASE-LOCK":
+        spec_text = _read_spec_text_from_ref(repo_root, branch, version)
+        ui_ov = load_run_overrides(repo_root, version)
+        effective_roles, _ = compute_effective_overrides(spec_text, ui_ov)
+        rel_cfg = effective_roles.get("orchestrator") or {
+            "provider": args.provider or "antigravity",
+            "model": args.model or "gemini-4-neon",
+            "thinking": args.thinking or "high",
+            "source": "default",
+        }
+        if args.dry_run:
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "stage": "RELEASE-LOCK",
+                        "version": version,
+                        "branch": branch,
+                        "role": "orchestrator",
+                        "routing": rel_cfg,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        _ensure_watchdog(repo_root)
+        base_sha = integration
+        sp = pipeline_state_path(repo_root, version)
+        state = _safe_read_json(sp) if sp.is_file() else {}
+        if not isinstance(state, dict):
+            state = {}
+        state.setdefault("version", version)
+        state.setdefault("branch", branch)
+        state.setdefault("stages", {})
+        state["stages"]["RELEASE-LOCK"] = {
+            "status": "running",
+            "provider": rel_cfg["provider"],
+            "model": rel_cfg["model"],
+            "thinking": rel_cfg["thinking"],
+            "source": rel_cfg.get("source", "default"),
+            "started_utc": utc_now_iso(),
+        }
+        state["updated_utc"] = utc_now_iso()
+        atomic_write_json(sp, state)
+
+        def _on_rel_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
+            state["stages"]["RELEASE-LOCK"].update({"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id})
+            state["updated_utc"] = utc_now_iso()
+            atomic_write_json(sp, state)
+
+        rel_prompt = build_release_lock_prompt(repo_root, version, branch, args.pr)
+        rc, _ = _run_stage_agent(
+            repo_root=repo_root,
+            version=version,
+            stage_id="RELEASE-LOCK",
+            role_key="orchestrator",
+            cwd=repo_root,
+            branch=branch,
+            base_sha=base_sha,
+            provider=rel_cfg["provider"],
+            model=rel_cfg["model"],
+            thinking=rel_cfg["thinking"],
+            prompt_text=rel_prompt,
+            allow_subagent=False,
+            state_cb=_on_rel_start,
+        )
+        state["stages"]["RELEASE-LOCK"]["exit_code"] = rc
+        state["stages"]["RELEASE-LOCK"]["status"] = "completed" if rc == 0 else "failed"
+        state["stages"]["RELEASE-LOCK"]["completed_utc"] = utc_now_iso()
+        state["updated_utc"] = utc_now_iso()
+        atomic_write_json(sp, state)
+        return rc
+
+    tech_spec = _locate_tech_spec(repo_root, version)
+    if tech_spec is None:
+        print(f"ERROR: Cannot start stage {stage_id}: docs/specs/{version}-technical-spec.md not found locally or in git refs.", file=sys.stderr)
+        return 2
+
+    if stage_id == "STAGE1-GATES":
+        impl_wt = _find_worktree_for_branch(repo_root, f"{version}-impl")
+        run_cwd = impl_wt if impl_wt else repo_root
+        gate_script = run_cwd / "quality-gates" / "run_gates.py"
+        if gate_script.is_file():
+            py_bin = run_cwd / ".venv" / "bin" / "python"
+            exe = str(py_bin) if py_bin.is_file() else sys.executable
+            gate_cmd = [
+                exe,
+                str(gate_script),
+                "code-quality",
+                "correctness-maintainability",
+                "security-privacy",
+                "art-quality",
+                "--spec",
+                str(tech_spec),
+            ]
+        else:
+            gate_cmd = ["bash", "tools/verify-all.sh", "--suite", "gates", "--spec", str(tech_spec)]
+        if args.dry_run:
+            print(json.dumps({"dry_run": True, "stage": stage_id, "cwd": str(run_cwd), "cmd": gate_cmd, "spec": str(tech_spec)}))
+            return 0
+        if run_git(run_cwd, ["rev-parse", "HEAD"]).stdout.strip() != integration:
+            print("ERROR: Gate checkout does not match the current integration.", file=sys.stderr)
+            return 2
+        wd_dir = orchestrator_runtime_dir(repo_root)
+        attempt, run_id, log_path = reserve_dispatch(wd_dir / version, stage_id)
+        active_dir = wd_dir / "active"
+        active_dir.mkdir(parents=True, exist_ok=True)
+        meta_path = active_dir / "STAGE1-GATES.json"
+        exit_marker = active_dir / "STAGE1-GATES.exit.json"
+        exit_marker.unlink(missing_ok=True)
+        header = (
+            f"=== ORCHESTRATOR CHILD DISPATCH ===\n"
+            f"Ticket ID:    STAGE1-GATES\n"
+            f"Run ID:       {run_id}\n"
+            f"Attempt:      {attempt}\n"
+            f"Role Profile: {resolve_role_doc_path(repo_root, 'orchestrator')} (orchestrator)\n"
+            f"Runtime:      {Path(gate_cmd[0]).name}\n"
+            f"Worktree:     {run_cwd}\n"
+            f"Branch:       {version}-impl\n"
+            f"Base SHA:     {integration}\n"
+            f"Dispatch UTC: {utc_now_iso()}\n"
+            f"Command:      {' '.join(shlex.quote(c) for c in gate_cmd)}\n"
+            f"===================================\n\n"
+        )
+        atomic_write_text(log_path, header)
+        rc = 1
+        with log_path.open("a", encoding="utf-8", buffering=1) as fh:
+            proc = subprocess.Popen(
+                gate_cmd,
+                cwd=str(run_cwd),
+                stdin=subprocess.DEVNULL,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            st_p = read_proc_stat(proc.pid)
+            pgid = st_p["pgid"] if st_p else proc.pid
+            atomic_write_json(
+                meta_path,
+                {
+                    "ticket_id": "STAGE1-GATES",
+                    "attempt": attempt,
+                    "version": version,
+                    "run_id": run_id,
+                    "pid": proc.pid,
+                    "pgid": pgid,
+                    "proc_start_ticks": st_p["starttime"] if st_p else 0,
+                    "profile": "HEADLESS_FAST",
+                    "role": "orchestrator",
+                    "worktree": str(run_cwd),
+                    "branch": f"{version}-impl",
+                    "log_file": str(log_path),
+                    "dispatch_epoch": time.time(),
+                    "stall_sec": 1800,
+                    "max_wall_sec": 1800,
+                    "is_authoring": False,
+                },
+            )
+            try:
+                rc = proc.wait(timeout=1800)
+            except subprocess.TimeoutExpired:
+                _terminate_pgid(pgid, proc.pid)
+                rc = 124
+                fh.write("\nERROR: STAGE1-GATES timed out after 1800s.\n")
+            done = utc_now_iso()
+            fh.write(f"\n=== ORCHESTRATOR CHILD EXIT code={rc} utc={done} ===\n")
+            fh.flush()
+        atomic_write_json(
+            exit_marker,
+            {
+                "run_id": run_id,
+                "exit_code": rc,
+                "completed_utc": done,
+                "log_file": str(log_path),
+                "exit_reason": "timeout" if rc == 124 else "",
+            },
+        )
+        meta_path.unlink(missing_ok=True)
+        return rc
+
+    # Ticket (ARCH-NNN) or Review Stage (REVIEW-DESIGN / REVIEW-ART / CODE-REVIEW)
+    dispatch_mode = {
+        "REVIEW-DESIGN": "visual-review",
+        "REVIEW-ART": "art-review",
+        "CODE-REVIEW": "code-review",
+    }.get(stage_id, "ticket")
+    ticket_id = {
+        "REVIEW-DESIGN": f"DESIGN-REVIEW-{version}",
+        "REVIEW-ART": f"ART-REVIEW-{version}",
+        "CODE-REVIEW": f"CODE-REVIEW-{version}",
+    }.get(stage_id, stage_id)
+
+    prior_runs, prior_base_sha = _latest_ticket_run_info(repo_root, version, ticket_id)
+    attempt_num = (prior_runs + 1) if mode == "resume" else 1
+    if integration and mode == "resume" and prior_base_sha and prior_base_sha != integration:
+        print("ERROR: Cannot resume a review on a superseded implementation. Start a fresh review.", file=sys.stderr)
+        return 2
+    base_sha = integration or (prior_base_sha if (mode == "resume" and prior_base_sha) else "")
+    if not base_sha:
+        base_sha = run_git(repo_root, ["rev-parse", "--verify", f"{version}-impl"], timeout=10).stdout.strip()
+    if not base_sha:
+        base_sha = run_git(repo_root, ["rev-parse", "HEAD"], timeout=10).stdout.strip()
+
+    wt_path = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{ticket_id}").resolve()
+    branch_name = f"{version}-impl-{ticket_id}"
+    prod_spec = _locate_prod_spec(repo_root, version)
+
+    extra = ""
+    if mode == "resume":
+        extra = (
+            "RESUME WITH UPDATED MODEL: This worktree preserves prior partial work. "
+            "Inspect `git status`, `git diff`, and recent commits first; preserve valid edits inside Owns + Shared edits, "
+            "complete remaining work and verification/shift-left gates, commit locally, and output your Completion Report."
+        )
+
+    launch_argv = [
+        "launch",
+        "--repo-root",
+        str(repo_root),
+        "--spec",
+        str(tech_spec),
+        "--version",
+        version,
+        "--ticket",
+        ticket_id,
+        "--mode",
+        dispatch_mode,
+        "--base-sha",
+        base_sha,
+        "--branch",
+        branch_name,
+        "--worktree",
+        str(wt_path),
+        "--attempt",
+        str(attempt_num),
+    ]
+    if prod_spec and prod_spec.is_file():
+        launch_argv.extend(["--product-spec", str(prod_spec)])
+    if role_key:
+        launch_argv.extend(["--role", role_key])
+    if args.provider:
+        launch_argv.extend(["--provider", args.provider])
+    if args.model:
+        launch_argv.extend(["--model", args.model])
+    if args.thinking:
+        launch_argv.extend(["--thinking", args.thinking])
+    if extra:
+        launch_argv.extend(["--extra-instructions", extra])
+    if args.dry_run:
+        launch_argv.append("--dry-run")
+
+    if args.dry_run:
+        return orch_dispatch.main(launch_argv)
+
+    _ensure_watchdog(repo_root)
+
+    # Fresh Start: if an old worktree/branch exists and isn't active, remove cleanly before dispatch.py launch
+    if mode == "start":
+        if wt_path.exists():
+            run_git(repo_root, ["worktree", "remove", "--force", str(wt_path)], timeout=60)
+            if wt_path.exists():
+                shutil.rmtree(wt_path, ignore_errors=True)
+            run_git(repo_root, ["worktree", "prune"], timeout=30)
+        if run_git(repo_root, ["rev-parse", "--verify", f"refs/heads/{branch_name}"], timeout=10).returncode == 0:
+            run_git(repo_root, ["branch", "-D", branch_name], timeout=15)
+
+    return orch_dispatch.main(launch_argv)
+
+
+def _stage_reset_id_set(stage_id: str, version: str) -> list[str]:
+    """Return all stage/ticket IDs whose logs and active markers belong to `stage_id`."""
+    ids = [stage_id]
+    if stage_id == "PRODUCT-MANAGER":
+        ids.append("PM-COLD-REVIEW")
+    elif stage_id == "SOFTWARE-ARCHITECT":
+        ids.append("ARCHITECT-COLD-REVIEW")
+    elif stage_id == "REVIEW-DESIGN":
+        ids.extend([f"DESIGN-REVIEW-{version}", f"REVIEW-DESIGN-{version}"])
+    elif stage_id == "REVIEW-ART":
+        ids.extend([f"ART-REVIEW-{version}", f"REVIEW-ART-{version}"])
+    elif stage_id == "CODE-REVIEW":
+        ids.append(f"CODE-REVIEW-{version}")
+    elif stage_id == "STAGE1-GATES":
+        ids.extend([f"QUALITY-GATES-{version}", f"STAGE1-GATES-{version}"])
+    elif stage_id == "RELEASE-LOCK":
+        ids.extend([f"RELEASE-LOCK-{version}", f"RELEASE-GATE-{version}"])
+    return ids
+
+
+def cmd_stage_reset(args: argparse.Namespace) -> int:
+    """Reset one pipeline stage or ticket back to its pre-run state (stop if running, clear logs/markers/worktree)."""
+    repo_root = find_repo_root(args.repo_root)
+    version = args.version
+    stage_id = args.stage.strip()
+    orch_dir = orchestrator_runtime_dir(repo_root)
+    wd_active = orch_dir / "active"
+    ver_dir = orch_dir / version
+
+    ids_to_clear = _stage_reset_id_set(stage_id, version)
+    removed_files: list[str] = []
+    removed_worktrees: list[str] = []
+
+    # Persist a tombstone before retiring any evidence. Interrupted resets remain visible.
+    reset_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(4)
+    archive = ver_dir / "resets" / reset_id
+    manifest = archive / "reset.json"
+    sp = pipeline_state_path(repo_root, version)
+    prior = _safe_read_json(sp) or {}
+    stages_before = prior.get("stages", {}) if isinstance(prior, dict) else {}
+    tombstone = {
+        "reset_id": reset_id, "version": version, "stage": stage_id, "started_utc": utc_now_iso(),
+        "status": "in_progress", "ids": ids_to_clear,
+        "prior_stages": {sid: stages_before[sid] for sid in ids_to_clear if sid in stages_before},
+        "last_attempts": {sid: record_attempt(ver_dir, sid) for sid in ids_to_clear},
+        "runs": [{"log": path.name, **dispatch_header(path)} for sid in ids_to_clear for path in dispatch_logs(ver_dir, sid)],
+    }
+    atomic_write_json(manifest, tombstone)
+
+    def retire(path: Path, relative: str) -> None:
+        dest = archive / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        path.replace(dest)
+        removed_files.append(relative)
+
+    # 1. Stop any running processes for this stage (and nested cold review) — runner_pid FIRST!
+    if sp.is_file():
+        state = _safe_read_json(sp) or {}
+        stages = state.get("stages") if isinstance(state, dict) else {}
+        if isinstance(stages, dict):
+            stage_was_active_phase = any(
+                isinstance(stages.get(sid), dict) and stages[sid].get("status") == "running" for sid in ids_to_clear
+            )
+            if stage_was_active_phase:
+                _terminate_runner_pid(state.get("runner_pid"))
+            mutated_state = False
+            for sid in ids_to_clear:
+                st_obj = stages.get(sid)
+                if isinstance(st_obj, dict):
+                    mutated_state = True
+                    if st_obj.get("status") == "running" and (st_obj.get("pgid") or st_obj.get("pid")):
+                        _terminate_pgid(st_obj.get("pgid"), st_obj.get("pid"))
+                    st_obj["status"] = "pending"
+                    st_obj["pid"] = None
+                    st_obj["pgid"] = None
+                    st_obj["log_file"] = ""
+                    st_obj["exit_code"] = None
+                    for key in ("owner_action", "outstanding_ids", "error", "completed_utc"):
+                        st_obj.pop(key, None)
+                    if "handoff_note" in st_obj:
+                        st_obj["handoff_note"] = ""
+                    if "run_id" in st_obj:
+                        st_obj["run_id"] = ""
+            if mutated_state or stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT", "ORCHESTRATOR", "RELEASE-LOCK"):
+                any_progressed = any(
+                    isinstance(v, dict) and v.get("status") not in ("pending", "skipped", "", None)
+                    for v in stages.values()
+                )
+                if not any_progressed:
+                    sp.unlink(missing_ok=True)
+                    removed_files.append(sp.name)
+                else:
+                    if stage_id == "ORCHESTRATOR":
+                        state.pop("owner_action", None)
+                        state.pop("outstanding_ids", None)
+                    if stage_id == "ORCHESTRATOR" or state.get("status") in ("failed", "stopped") or stage_was_active_phase:
+                        state["status"] = "pending"
+                        state["completed_utc"] = None
+                        state["error"] = ""
+                    state["updated_utc"] = utc_now_iso()
+                    atomic_write_json(sp, state)
+
+    # 2. Terminate and delete version-matching active/<id>.json and active/<id>.exit.json
+    if wd_active.is_dir():
+        for sid in ids_to_clear:
+            mf = wd_active / f"{sid}.json"
+            if mf.is_file():
+                meta = _safe_read_json(mf)
+                if not isinstance(meta, dict) or _meta_matches_version(meta, version):
+                    if isinstance(meta, dict):
+                        _terminate_pgid(meta.get("pgid"), meta.get("pid"))
+                    if mf.exists():
+                        retire(mf, f"active/{mf.name}")
+            ef = wd_active / f"{sid}.exit.json"
+            if ef.is_file():
+                emeta = _safe_read_json(ef)
+                if not isinstance(emeta, dict) or _meta_matches_version(emeta, version):
+                    retire(ef, f"active/{ef.name}")
+
+    # 3. Move evidence out of the live namespace, preserving sibling remediation runs.
+    for sid in ids_to_clear:
+        logs = dispatch_logs(ver_dir, sid) + [ver_dir / f"{sid}.log", ver_dir / f"stage-action-{sid}.log"]
+        for path in logs:
+            if path.is_file():
+                retire(path, path.name)
+        artifact = re.compile(rf"{re.escape(sid)}(?:-\d+(?:-\d{{6}})?(?:-[0-9a-f]+)?)?\..+")
+        for folder in ("prompts", "briefs"):
+            for path in (ver_dir / folder).glob("*"):
+                if artifact.fullmatch(path.name) and path.is_file():
+                    retire(path, f"{folder}/{path.name}")
+
+    # 4. Remove isolated stage/ticket worktrees (never deletes main, <version>-spec, <version>-impl, or sibling versions)
+    if stage_id in ("PRODUCT-MANAGER", "SOFTWARE-ARCHITECT"):
+        other_stage = "SOFTWARE-ARCHITECT" if stage_id == "PRODUCT-MANAGER" else "PRODUCT-MANAGER"
+        if _find_live_stage_pid(repo_root, version, other_stage) is None:
+            spec_wt = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{version}-spec").resolve()
+            if spec_wt.exists():
+                _cleanup_spec_worktree(repo_root, spec_wt)
+                removed_worktrees.append(str(spec_wt))
+    elif stage_id not in ("ORCHESTRATOR", "RELEASE-LOCK"):
+        branch_names = {f"{version}-impl-{sid}" for sid in ids_to_clear}
+        if stage_id == "CODE-REVIEW":
+            branch_names.add(f"{version}-impl-code-review")
+        protected = {"main", "master", f"{version}-spec", f"{version}-impl"}
+        wt_branch_by_path: dict[Path, str] = {}
+        wt_list = run_git(repo_root, ["worktree", "list", "--porcelain"], timeout=15)
+        if wt_list.returncode == 0:
+            cur_wt: Path | None = None
+            for line in wt_list.stdout.splitlines():
+                if line.startswith("worktree "):
+                    cur_wt = Path(line.split(" ", 1)[1].strip()).resolve()
+                elif line.startswith("branch ") and cur_wt is not None:
+                    br = line.split(" ", 1)[1].strip().removeprefix("refs/heads/")
+                    wt_branch_by_path[cur_wt] = br
+        wt_candidates: list[Path] = []
+        for sid in ids_to_clear:
+            cand = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{sid}").resolve()
+            if cand == repo_root.resolve() or cand in wt_candidates:
+                continue
+            cand_br = wt_branch_by_path.get(cand, "")
+            if cand_br and not _meta_matches_version({"branch": cand_br}, version):
+                continue
+            wt_candidates.append(cand)
+        for wp, wbr in wt_branch_by_path.items():
+            if wbr in branch_names and wp != repo_root.resolve() and wp not in wt_candidates:
+                wt_candidates.append(wp)
+        for wt_path in wt_candidates:
+            if wt_path.exists() and wt_path != repo_root.resolve():
+                run_git(repo_root, ["worktree", "remove", "--force", str(wt_path)], timeout=60)
+                if wt_path.exists():
+                    shutil.rmtree(wt_path, ignore_errors=True)
+                removed_worktrees.append(str(wt_path))
+        run_git(repo_root, ["worktree", "prune"], timeout=30)
+        for bname in sorted(branch_names):
+            if bname not in protected:
+                run_git(repo_root, ["branch", "-D", bname], timeout=15)
+
+    tombstone.update(status="reset", completed_utc=utc_now_iso(), removed_files=removed_files, removed_worktrees=removed_worktrees)
+    atomic_write_json(manifest, tombstone)
+    print(
+        json.dumps(
+            {
+                "reset": True,
+                "reset_manifest": str(manifest),
+                "version": version,
+                "stage": stage_id,
+                "removed_files": removed_files,
+                "removed_worktrees": removed_worktrees,
+            }
+        )
+    )
+    return 0
+
+
+def _discover_merged_tickets(repo_root: Path, impl_branch: str) -> set[str]:
+    """Infer already-merged ARCH-NNN tickets on impl_branch from git merge commits."""
+    merged: set[str] = set()
+    res = run_git(repo_root, ["log", "--merges", "--first-parent", "-n", "200", "--format=%s", impl_branch], timeout=15)
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            for tid in re.findall(r"\bARCH-\d{3}\b", line):
+                merged.add(tid)
+    return merged
+
+
+def run_deterministic_wave_controller(
+    repo_root: Path,
+    version: str,
+    spec_path: Path,
+    prod_spec_path: Path | None,
+    impl_branch: str,
+    effective_roles: dict[str, dict[str, Any]],
+    *,
+    max_retries: int = 2,
+    dry_run: bool = False,
+) -> tuple[int, str]:
+    """Zero-token deterministic Python DAG wave controller (Antigravity ToS Section 6 compliant).
+
+    Handles DAG planning, conflict-free wave dispatch, waiting, deterministic audit.py checks,
+    and clean `--no-ff` merges without keeping a 16h polling LLM session alive. Invokes bounded
+    unmodified `pi-profile orchestrator` triage turns only on failures or merge conflicts.
+    """
+    if not spec_path.is_file():
+        return 1, f"Technical spec not found: {spec_path}"
+    tickets = parse_technical_spec_tickets(spec_path)
+    if not tickets:
+        return 1, f"No ARCH-NNN tickets parsed from {spec_path}"
+    ticket_map = {t.ticket_id: t for t in tickets}
+    all_ids = set(ticket_map)
+    merged_ids = _discover_merged_tickets(repo_root, impl_branch) & all_ids
+    attempts: dict[str, int] = {tid: 0 for tid in all_ids}
+
+    if dry_run:
+        plan = orch_dispatch.compute_dag_plan(
+            tickets,
+            merged_ids=merged_ids,
+            active_ids=set(),
+            active_boundaries={},
+            active_hw_busy=False,
+        )
+        ready_ids = [r["ticket_id"] for r in plan.get("ready") or []]
+        return 0, f"Dry-run wave plan: {len(merged_ids)}/{len(all_ids)} merged, next wave={ready_ids}"
+
+    ensure_watchdog(repo_root)
+    wd_dir = orchestrator_runtime_dir(repo_root)
+    active_dir = wd_dir / "active"
+    spec_rel = spec_path.relative_to(repo_root).as_posix() if spec_path.is_relative_to(repo_root) else str(spec_path)
+    prod_rel = (
+        prod_spec_path.relative_to(repo_root).as_posix()
+        if prod_spec_path and prod_spec_path.is_file() and prod_spec_path.is_relative_to(repo_root)
+        else ""
+    )
+
+    while merged_ids != all_ids:
+        active_metas = orch_dispatch._load_active_metas(repo_root)
+        active_ids = {str(m["ticket_id"]) for m in active_metas if str(m.get("ticket_id")) in all_ids}
+        active_bounds = {
+            str(m["ticket_id"]): list(m.get("owns", [])) + list(m.get("shared_edits", []))
+            for m in active_metas
+        }
+        active_hw_busy = any(
+            m.get("hardware_flag") == "GRANTED" or m.get("win_worker_scope") == "ue" for m in active_metas
+        )
+        plan = orch_dispatch.compute_dag_plan(
+            tickets,
+            merged_ids=merged_ids,
+            active_ids=active_ids,
+            active_boundaries=active_bounds,
+            active_hw_busy=active_hw_busy,
+        )
+        ready_items = list(plan.get("ready") or [])
+        launched_any = False
+        for item in ready_items:
+            tid = str(item["ticket_id"])
+            attempts[tid] = attempts.get(tid, 0) + 1
+            if attempts[tid] > (max_retries + 1):
+                return 1, f"Ticket {tid} exceeded max retries ({max_retries}). Halting wave controller for owner triage."
+            launch_cmd = [
+                sys.executable,
+                str(SCRIPT_DIR / "dispatch.py"),
+                "launch",
+                "--repo-root", str(repo_root),
+                "--spec", spec_rel,
+                "--version", version,
+                "--ticket", tid,
+                "--base-branch", impl_branch,
+                "--attempt", str(attempts[tid]),
+                "--hardware", str(item.get("hardware_flag") or "DEFERRED"),
+            ]
+            if prod_rel:
+                launch_cmd.extend(["--product-spec", prod_rel])
+            res = subprocess.run(launch_cmd, cwd=str(repo_root), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            if res.returncode != 0:
+                return 1, f"Failed to launch {tid}: {(res.stderr or res.stdout).strip()[:300]}"
+            launched_any = True
+
+        if not active_ids and not launched_any:
+            remaining = sorted(all_ids - merged_ids)
+            return 1, f"Wave controller stalled with unmerged tickets and no ready frontier: {remaining}"
+
+        # Deterministic zero-token wait for first active ticket to finish
+        wait_cmd = [
+            sys.executable,
+            str(SCRIPT_DIR / "dispatch.py"),
+            "wait",
+            "--repo-root", str(repo_root),
+            "--any",
+            "--timeout", "7200",
+        ]
+        subprocess.run(wait_cmd, cwd=str(repo_root), stdin=subprocess.DEVNULL, check=False)
+
+        # Process newly completed exit markers
+        for ef in sorted(active_dir.glob("ARCH-*.exit.json")) if active_dir.is_dir() else []:
+            tid = ef.name.removesuffix(".exit.json")
+            if tid not in all_ids or tid in merged_ids:
+                continue
+            em = _safe_read_json(ef) or {}
+            rc = em.get("exit_code")
+            wt_path = (repo_root.parent / f"{project_worktree_prefix(repo_root)}-{tid}").resolve()
+            br_name = f"{version}-impl-{tid}"
+            if rc == 0 and wt_path.is_dir():
+                audit_cmd = [
+                    sys.executable,
+                    str(SCRIPT_DIR / "audit.py"),
+                    "audit",
+                    "--repo-root", str(repo_root),
+                    "--spec", spec_rel,
+                    "--ticket", tid,
+                    "--worktree", str(wt_path),
+                    "--log", str(em.get("log_file") or ""),
+                ]
+                ares = subprocess.run(audit_cmd, cwd=str(repo_root), stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+                if ares.returncode == 0:
+                    mres = run_git(repo_root, ["merge", "--no-ff", br_name, "-m", f"Merge {tid} ({br_name}) into {impl_branch}"], timeout=60)
+                    if mres.returncode == 0:
+                        run_git(repo_root, ["worktree", "remove", "--force", str(wt_path)], timeout=60)
+                        merged_ids.add(tid)
+                        ef.unlink(missing_ok=True)
+                        continue
+                    run_git(repo_root, ["merge", "--abort"], timeout=15)
+                    return 1, f"Merge conflict integrating {tid} ({br_name}) into {impl_branch}; escalate to bounded Orchestrator/Remediator triage."
+
+            # Failure or audit rejection: checkpoint valid WIP and allow next loop iteration to retry
+            if wt_path.is_dir():
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT_DIR / "dispatch.py"),
+                        "checkpoint-wip",
+                        "--repo-root", str(repo_root),
+                        "--worktree", str(wt_path),
+                        "--ticket", tid,
+                        "--spec", spec_rel,
+                    ],
+                    cwd=str(repo_root),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                )
+            ef.unlink(missing_ok=True)
+
+    return 0, f"Deterministic wave controller merged all {len(merged_ids)}/{len(all_ids)} tickets cleanly into {impl_branch}."
+
+
+def cmd_run_waves(args: argparse.Namespace) -> int:
+    repo_root = find_repo_root(args.repo_root)
+    version = args.version.strip()
+    spec_path = args.spec if args.spec and args.spec.is_absolute() else (repo_root / (args.spec or f"docs/specs/{version}-technical-spec.md"))
+    prod_path = repo_root / f"docs/specs/{version}.md"
+    impl_branch = args.branch or f"{version}-impl"
+    effective_roles = resolve_effective_roles(repo_root, version, None)
+    rc, msg = run_deterministic_wave_controller(
+        repo_root=repo_root,
+        version=version,
+        spec_path=spec_path,
+        prod_spec_path=prod_path if prod_path.is_file() else None,
+        impl_branch=impl_branch,
+        effective_roles=effective_roles,
+        max_retries=int(args.max_retries),
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps({"ok": rc == 0, "version": version, "branch": impl_branch, "summary": msg}))
+    return rc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Autonomous PR -> Software Architect -> Orchestrator Pipeline CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    pr = sub.add_parser("run", help="Run Software Architect -> Orchestrator pipeline for a vX.Y.Z-spec PR")
+    pr.add_argument("--repo-root", type=Path, default=None)
+    pr.add_argument("--version", required=True, help="Version label (e.g. v0.2.0)")
+    pr.add_argument("--branch", default=None, help="Spec branch name (defaults to <version>-spec)")
+    pr.add_argument("--pr", type=int, default=None, help="GitHub pull request number")
+    pr.add_argument("--head-sha", default="", help="Detected PR head commit SHA")
+    pr.add_argument("--overrides-json", type=Path, default=None, help="Optional JSON file with UI model overrides")
+    pr.add_argument("--skip-pm", action="store_true", help="Skip Product Manager stage and start at Software Architect")
+    pr.add_argument("--resume-pm", action="store_true", help="Preserve existing spec worktree and resume Product Manager stage")
+    pr.add_argument("--skip-architect", action="store_true", help="Jump directly to Orchestrator handoff")
+    pr.add_argument("--resume-architect", action="store_true", help="Preserve existing spec worktree and resume Software Architect")
+    pr.add_argument("--resume-orchestrator", action="store_true", help="Resume Orchestrator from existing vX.Y.Z-impl progress")
+    pr.add_argument("--wave-controller", action="store_true", help="Execute ticket waves via deterministic zero-token Python wave controller instead of long-lived LLM polling")
+    pr.add_argument("--dry-run", action="store_true")
+
+    prw = sub.add_parser("run-waves", help="Run deterministic zero-token Python DAG wave controller for ARCH-NNN tickets")
+    prw.add_argument("--repo-root", type=Path, default=None)
+    prw.add_argument("--version", required=True)
+    prw.add_argument("--spec", type=Path, default=None)
+    prw.add_argument("--branch", default=None)
+    prw.add_argument("--max-retries", type=int, default=2)
+    prw.add_argument("--dry-run", action="store_true")
+
+    ps = sub.add_parser("status", help="Inspect pipeline-state.json for a version")
+    ps.add_argument("--repo-root", type=Path, default=None)
+    ps.add_argument("--version", required=True)
+
+    pt = sub.add_parser("stop", help="Stop an active pipeline run for a version")
+    pt.add_argument("--repo-root", type=Path, default=None)
+    pt.add_argument("--version", required=True)
+
+    pst = sub.add_parser("stage-stop", help="Stop one active stage while preserving its worktree for Resume")
+    pst.add_argument("--repo-root", type=Path, default=None)
+    pst.add_argument("--version", required=True)
+    pst.add_argument("--stage", required=True)
+
+    psr = sub.add_parser("stage-reset", help="Reset one stage or ticket back to its pre-run state")
+    psr.add_argument("--repo-root", type=Path, default=None)
+    psr.add_argument("--version", required=True)
+    psr.add_argument("--stage", required=True)
+
+    pss = sub.add_parser("stage-start", help="Start or resume one stage with updated model overrides")
+    pss.add_argument("--repo-root", type=Path, default=None)
+    pss.add_argument("--version", required=True)
+    pss.add_argument("--stage", required=True)
+    pss.add_argument("--mode", choices=("start", "resume"), default="start")
+    pss.add_argument("--branch", default=None)
+    pss.add_argument("--pr", type=int, default=None)
+    pss.add_argument("--role", default=None)
+    pss.add_argument("--provider", default=None)
+    pss.add_argument("--model", default=None)
+    pss.add_argument("--thinking", default=None)
+    pss.add_argument("--dry-run", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        return cmd_run(args)
+    if args.command == "run-waves":
+        return cmd_run_waves(args)
+    if args.command == "stop":
+        return cmd_stop(args)
+    if args.command == "stage-stop":
+        return cmd_stage_stop(args)
+    if args.command == "stage-reset":
+        return cmd_stage_reset(args)
+    if args.command == "stage-start":
+        return cmd_stage_start(args)
+    return cmd_status(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -42,6 +42,61 @@ import urllib.error
 import urllib.request
 
 APP_DIR = Path(__file__).resolve().parent
+BUNDLED_ORCHESTRATOR_DIR = APP_DIR / "orchestrator"
+if str(BUNDLED_ORCHESTRATOR_DIR) not in sys.path:
+    sys.path.insert(0, str(BUNDLED_ORCHESTRATOR_DIR))
+
+import agent_registry  # noqa: E402
+
+_ACTIVE_AGENTS_DIR: Path | None = None
+_ACTIVE_SCAN_ROOTS: list[Path] = []
+
+
+def get_agents_registry() -> dict[str, Any]:
+    """Load the canonical project-agnostic role/stage registry from ``zunsxl/agents``."""
+    return agent_registry.load_agents_registry(
+        agents_dir=_ACTIVE_AGENTS_DIR,
+        scan_roots=_ACTIVE_SCAN_ROOTS or None,
+    )
+
+
+def get_project_profile(project_dir: Path | None) -> dict[str, Any]:
+    """Load and normalize ``<project_dir>/project-profile.json`` with safe generic defaults."""
+    return agent_registry.load_project_profile(project_dir)
+
+
+def _resolve_pipeline_script(project_dir: Path) -> Path | None:
+    """Resolve the orchestrator pipeline controller.
+
+    Returns the project's ``tools/orchestrator/pipeline.py`` override if present, or
+    the monitor's bundled ``orchestrator/pipeline.py`` for repositories that opt in via
+    ``project-profile.json``. Bare log-only repositories return ``None``.
+    """
+    override = project_dir / "tools" / "orchestrator" / "pipeline.py"
+    if override.is_file():
+        return override
+    if agent_registry.has_project_profile(project_dir):
+        bundled = BUNDLED_ORCHESTRATOR_DIR / "pipeline.py"
+        if bundled.is_file():
+            return bundled
+    return None
+
+
+def _project_role_available(project_dir: Path, role_id: str) -> bool:
+    """Return True if ``role_id`` is available via ``zunsxl/agents`` + ``project-profile.json`` (or legacy repo docs)."""
+    prof = get_project_profile(project_dir)
+    if prof.get("_loaded"):
+        enabled = (prof.get("agents") or {}).get("enabled_roles") or []
+        if enabled:
+            return role_id in enabled
+        if role_id in ("art-reviewer", "art-auditor", "designer"):
+            return bool((prof.get("agents") or {}).get("art_pipeline_enabled"))
+        if role_id == "character-artist":
+            return bool((prof.get("agents") or {}).get("character_pipeline_enabled"))
+        return role_id in get_agents_registry().get("role_map", {})
+    if (project_dir / "agents" / f"{role_id}.md").is_file():
+        return True
+    return False
 
 
 def _load_or_create_csrf_token() -> str:
@@ -192,26 +247,37 @@ _GH_REPOS_LOCK = threading.Lock()
 _GH_REPOS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 GH_REPOS_CACHE_TTL_SEC = 60.0
 
-PRIMARY_AUTO_START_STAGES: tuple[str, ...] = (
-    "PRODUCT-MANAGER",
-    "SOFTWARE-ARCHITECT",
-    "ORCHESTRATOR",
-    "STAGE1-GATES",
-    "REVIEW-DESIGN",
-    "REVIEW-ART",
-    "CODE-REVIEW",
-    "RELEASE-LOCK",
+_BOOT_AGENTS_REG = agent_registry.load_agents_registry()
+_BOOT_STAGES = _BOOT_AGENTS_REG.get("stages") or {}
+PRIMARY_AUTO_START_STAGES: tuple[str, ...] = tuple(
+    _BOOT_STAGES.get("primary")
+    or (
+        "PRODUCT-MANAGER",
+        "SOFTWARE-ARCHITECT",
+        "ORCHESTRATOR",
+        "STAGE1-GATES",
+        "REVIEW-DESIGN",
+        "REVIEW-ART",
+        "CODE-REVIEW",
+        "RELEASE-LOCK",
+    )
 )
-POST_EXEC_AUTO_START_STAGES: tuple[str, ...] = (
-    "STAGE1-GATES",
-    "REVIEW-DESIGN",
-    "REVIEW-ART",
-    "CODE-REVIEW",
-    "RELEASE-LOCK",
+POST_EXEC_AUTO_START_STAGES: tuple[str, ...] = tuple(
+    _BOOT_STAGES.get("post_execution")
+    or (
+        "STAGE1-GATES",
+        "REVIEW-DESIGN",
+        "REVIEW-ART",
+        "CODE-REVIEW",
+        "RELEASE-LOCK",
+    )
 )
-REVIEW_REMEDIATION_PASS_STAGES: tuple[str, ...] = (
-    "REVIEW-DESIGN",
-    "REVIEW-ART",
+REVIEW_REMEDIATION_PASS_STAGES: tuple[str, ...] = tuple(
+    _BOOT_STAGES.get("remediation_pass_stages")
+    or (
+        "REVIEW-DESIGN",
+        "REVIEW-ART",
+    )
 )
 DEFAULT_REMEDIATION_PASSES: int = 1
 MIN_REMEDIATION_PASSES: int = 0
@@ -530,12 +596,11 @@ DEFAULT_ORCH_REL_CANDIDATES: tuple[str, ...] = (
 
 # Non-secret .env.local keys safe to inspect for optional build mirror / pipeline status
 SAFE_ENV_KEYS = {
-    "TWOM_WIN_MIRROR_DIR",
-    "TWOM_UE_DDC_DIR",
-    "TWOM_USE_WIN_MIRROR",
-    "UE_PLAYTEST_CONFIG",
     "WIN_MIRROR_DIR",
     "USE_WIN_MIRROR",
+    "UE_DDC_DIR",
+    "PLAYTEST_CONFIG",
+    "UE_PLAYTEST_CONFIG",
 }
 
 EXIT_FOOTER_RE = re.compile(
@@ -708,9 +773,11 @@ def _is_linked_git_worktree(path: Path) -> bool:
 
 
 def looks_like_monitored_project(path: Path, explicit_orch_rel: str | None = None) -> bool:
-    """Return True if a Git repo has orchestrator runtime logs, toolkit, or technical specs."""
+    """Return True if a Git repo has project-profile.json, orchestrator logs, toolkit, or technical specs."""
     if not is_git_repo(path):
         return False
+    if (path / "project-profile.json").is_file():
+        return True
     if explicit_orch_rel and (path / explicit_orch_rel).is_dir():
         return True
     for rel in DEFAULT_ORCH_REL_CANDIDATES:
@@ -966,12 +1033,25 @@ def discover_projects(
 
 
 def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
-    """Dynamically load a project's tools/orchestrator/{common,build_ticket_brief,dispatch}.py in isolation.
+    """Load orchestrator/{common,build_ticket_brief,dispatch}.py in isolation.
 
-    Automatically reloads cached modules whenever any required toolkit file's mtime or size changes on disk.
+    Uses a repository's ``tools/orchestrator/`` override if present, or the monitor's
+    bundled ``orchestrator/`` engine for repositories with ``project-profile.json``.
+    Returns ``None`` for bare log-only repositories.
     """
-    key = str(project_dir.resolve())
-    orch_tools = project_dir / "tools" / "orchestrator"
+    local_override = project_dir / "tools" / "orchestrator"
+    use_override = (
+        (local_override / "common.py").is_file()
+        and (local_override / "build_ticket_brief.py").is_file()
+        and (local_override / "dispatch.py").is_file()
+    )
+    if use_override:
+        orch_tools = local_override
+    elif agent_registry.has_project_profile(project_dir):
+        orch_tools = BUNDLED_ORCHESTRATOR_DIR
+    else:
+        return None
+    key = str(orch_tools.resolve())
     required = ("common.py", "build_ticket_brief.py", "dispatch.py") + tuple(
         name for name in ("watchdog.py", "run_history.py") if (orch_tools / name).is_file()
     )
@@ -1033,7 +1113,17 @@ def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
 
 
 def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]]) -> dict[str, Any]:
-    """Inspect optional build mirror, DDC, and project pipeline capabilities (read-only, non-secret)."""
+    """Inspect optional build mirror, DDC, and project pipeline capabilities from project-profile.json & zunsxl/agents."""
+    prof = get_project_profile(project_dir)
+    build_cfg = prof.get("build") or {}
+    proj_meta = prof.get("project") or {}
+
+    allowed_env_keys = set(SAFE_ENV_KEYS)
+    for kname in ("mirror_dir_env_key", "mirror_enable_env_key", "ddc_dir_env_key", "playtest_config_env_key"):
+        kv = str(build_cfg.get(kname) or "").strip()
+        if kv:
+            allowed_env_keys.add(kv)
+
     env_vals: dict[str, str] = {}
     env_path = project_dir / ".env.local"
     if env_path.is_file():
@@ -1044,26 +1134,39 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
                     continue
                 k, v = line.split("=", 1)
                 k = k.strip()
-                if k in SAFE_ENV_KEYS:
+                if k in allowed_env_keys:
                     env_vals[k] = v.strip().strip('"').strip("'")
         except OSError:
             pass
 
-    mirror_raw = env_vals.get("TWOM_WIN_MIRROR_DIR") or env_vals.get("WIN_MIRROR_DIR") or ""
+    mirror_env_key = str(build_cfg.get("mirror_dir_env_key") or "").strip()
+    mirror_enable_key = str(build_cfg.get("mirror_enable_env_key") or "").strip()
+    ddc_env_key = str(build_cfg.get("ddc_dir_env_key") or "").strip()
+    pt_env_key = str(build_cfg.get("playtest_config_env_key") or "").strip()
+
+    mirror_raw = (
+        (env_vals.get(mirror_env_key) if mirror_env_key else "")
+        or env_vals.get("WIN_MIRROR_DIR")
+        or ""
+    )
     if not mirror_raw:
         for m in active_metas:
             if m.get("mirror_dir"):
                 mirror_raw = str(m["mirror_dir"])
                 break
 
-    ddc_raw = env_vals.get("TWOM_UE_DDC_DIR", "")
-    use_mirror = (env_vals.get("TWOM_USE_WIN_MIRROR") or env_vals.get("USE_WIN_MIRROR") or "") in (
-        "1",
-        "true",
-        "True",
-        "yes",
+    ddc_raw = (env_vals.get(ddc_env_key) if ddc_env_key else "") or env_vals.get("UE_DDC_DIR") or ""
+    use_mirror = (
+        (env_vals.get(mirror_enable_key) if mirror_enable_key else "")
+        or env_vals.get("USE_WIN_MIRROR")
+        or ""
+    ) in ("1", "true", "True", "yes")
+    playtest_config = (
+        (env_vals.get(pt_env_key) if pt_env_key else "")
+        or env_vals.get("UE_PLAYTEST_CONFIG")
+        or env_vals.get("PLAYTEST_CONFIG")
+        or ""
     )
-    playtest_config = env_vals.get("UE_PLAYTEST_CONFIG", "")
 
     mirror_posix = win_to_posix_path(mirror_raw)
     ddc_posix = win_to_posix_path(ddc_raw)
@@ -1076,14 +1179,26 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
         or (mirror_posix and (mirror_posix / "DerivedDataCache").is_dir())
     )
 
-    has_uproject = any(project_dir.glob("*.uproject"))
-    has_quality_gates = (project_dir / "quality-gates" / "run_gates.py").is_file()
-    has_art_review = (project_dir / "agents" / "art-reviewer.md").is_file()
-    has_design_review = (project_dir / "agents" / "designer.md").is_file()
-    has_code_review = (project_dir / "agents" / "code-reviewer.md").is_file()
-    has_art_auditor = (project_dir / "agents" / "art-auditor.md").is_file()
-    has_perf_auditor = (project_dir / "agents" / "performance-auditor.md").is_file()
-    has_perf_harness = (project_dir / "tools" / "perf" / "run_perf_profile.py").is_file()
+    proj_glob = str(build_cfg.get("project_file_glob") or "*.uproject").strip()
+    has_uproject = bool(proj_glob and any(project_dir.glob(proj_glob)))
+    qg_rel = str(build_cfg.get("quality_gates_script") or "quality-gates/run_gates.py").strip()
+    has_quality_gates = bool(qg_rel and (project_dir / qg_rel).is_file())
+    has_art_review = _project_role_available(project_dir, "art-reviewer")
+    has_design_review = _project_role_available(project_dir, "designer")
+    has_code_review = _project_role_available(project_dir, "code-reviewer")
+    has_art_auditor = _project_role_available(project_dir, "art-auditor")
+    has_perf_auditor = _project_role_available(project_dir, "performance-auditor")
+    perf_rel = str(build_cfg.get("perf_profile_script") or "tools/perf/run_perf_profile.py").strip()
+    has_perf_harness = bool(perf_rel and (project_dir / perf_rel).is_file())
+    engine_import_rel = str(build_cfg.get("engine_import_script") or "tools/ue_import/run_ue_steps.py").strip()
+    playtest_rel = str(build_cfg.get("playtest_script") or "tests/playtest/run_playtests.py").strip()
+    mirror_script_rel = str(build_cfg.get("mirror_sync_script") or "").strip()
+    has_mirror_script = bool(
+        (mirror_script_rel and (project_dir / mirror_script_rel).is_file())
+        or (project_dir / "tools" / "sync_win_mirror.sh").is_file()
+        or (project_dir / "tools" / "orchestrator" / "sync_win_mirror.sh").is_file()
+    )
+
     docs_dir = project_dir / "docs"
     audit_reports: list[str] = []
     if docs_dir.is_dir():
@@ -1091,9 +1206,21 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
             for fp in sorted(docs_dir.glob(pat), reverse=True)[:4]:
                 audit_reports.append(fp.name)
 
+    pipe_script = _resolve_pipeline_script(project_dir)
+    if (project_dir / "tools" / "orchestrator" / "watchdog.py").is_file():
+        wd_script: Path | None = project_dir / "tools" / "orchestrator" / "watchdog.py"
+    elif agent_registry.has_project_profile(project_dir) and (BUNDLED_ORCHESTRATOR_DIR / "watchdog.py").is_file():
+        wd_script = BUNDLED_ORCHESTRATOR_DIR / "watchdog.py"
+    else:
+        wd_script = None
+    reg = get_agents_registry()
+
     return {
-        "orchestrator_toolkit": (project_dir / "tools" / "orchestrator" / "watchdog.py").is_file(),
-        "has_pipeline_runner": (project_dir / "tools" / "orchestrator" / "pipeline.py").is_file(),
+        "orchestrator_toolkit": bool(wd_script and wd_script.is_file()),
+        "has_pipeline_runner": bool(pipe_script and pipe_script.is_file()),
+        "project_profile_loaded": bool(prof.get("_loaded")),
+        "project_engine": str(proj_meta.get("engine") or ""),
+        "agents_source": str(reg.get("source") or "fallback"),
         "has_uproject": has_uproject,
         "has_quality_gates": has_quality_gates,
         "has_art_review": has_art_review,
@@ -1103,8 +1230,8 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
         "has_perf_auditor": has_perf_auditor,
         "has_perf_harness": has_perf_harness,
         "audit_reports": audit_reports,
-        "ue_step_chaining": (project_dir / "tools" / "ue_import" / "run_ue_steps.py").is_file(),
-        "mirror_script": (project_dir / "tools" / "orchestrator" / "sync_win_mirror.sh").is_file(),
+        "ue_step_chaining": bool(engine_import_rel and (project_dir / engine_import_rel).is_file()),
+        "mirror_script": has_mirror_script,
         "mirror_configured": bool(mirror_raw),
         "mirror_enabled": use_mirror,
         "mirror_dir": mirror_raw,
@@ -1114,15 +1241,17 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
         "warm_ddc": warm_ddc,
         "ddc_dir": ddc_raw,
         "playtest_config": playtest_config or ("Development" if has_uproject else ""),
-        "batch_playtest": (project_dir / "tests" / "playtest" / "run_playtests.py").is_file(),
+        "batch_playtest": bool(playtest_rel and (project_dir / playtest_rel).is_file()),
     }
 
 
 def _collect_audit_fs_metadata(project_dir: Path, orch_dir: Path | None) -> dict[str, Any]:
     """Cached filesystem/git probe for audit pipeline metadata (avoids per-poll git & rglob overhead)."""
-    has_perf_auditor = (project_dir / "agents" / "performance-auditor.md").is_file()
-    has_art_auditor = (project_dir / "agents" / "art-auditor.md").is_file()
-    has_perf_harness = (project_dir / "tools" / "perf" / "run_perf_profile.py").is_file()
+    prof = get_project_profile(project_dir)
+    perf_rel = str((prof.get("build") or {}).get("perf_profile_script") or "tools/perf/run_perf_profile.py").strip()
+    has_perf_auditor = _project_role_available(project_dir, "performance-auditor")
+    has_art_auditor = _project_role_available(project_dir, "art-auditor")
+    has_perf_harness = bool(perf_rel and (project_dir / perf_rel).is_file())
 
     # Check if perf-audit pipeline exists on a sibling branch when not yet merged into active branch
     perf_branch_hint = ""
@@ -1282,17 +1411,24 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
     log_path = audits_dir / f"{kind}-{ts}.log"
 
     role_defaults = get_role_defaults(project_dir)
+    prof = get_project_profile(project_dir)
+    rendered_dir = (orch_dir or (project_dir / "Saved" / "Logs" / "orchestrator")) / "rendered-agents"
     if kind == "perf-profile":
-        script = project_dir / "tools" / "perf" / "run_perf_profile.py"
+        perf_rel = str((prof.get("build") or {}).get("perf_profile_script") or "tools/perf/run_perf_profile.py").strip()
+        script = project_dir / perf_rel
         if not script.is_file():
-            return HTTPStatus.BAD_REQUEST, {"error": "tools/perf/run_perf_profile.py not found on active branch (merge feat/perf-audit-pipeline first)."}
+            return HTTPStatus.BAD_REQUEST, {"error": f"{perf_rel} not found on active branch."}
         py = str(project_dir / ".venv" / "bin" / "python") if (project_dir / ".venv" / "bin" / "python").is_file() else sys.executable
         cmd = [py, str(script), "--markdown"]
     elif kind == "perf-audit":
-        if not (project_dir / "agents" / "performance-auditor.md").is_file():
-            return HTTPStatus.BAD_REQUEST, {"error": "agents/performance-auditor.md not found on active branch (merge feat/perf-audit-pipeline first)."}
+        if not _project_role_available(project_dir, "performance-auditor"):
+            return HTTPStatus.BAD_REQUEST, {"error": "performance-auditor profile not enabled or available for this project."}
         if not shutil.which("pi-profile"):
             return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
+        rendered_doc = agent_registry.write_rendered_role_profile(
+            "performance-auditor", project_dir, rendered_dir, agents_dir=_ACTIVE_AGENTS_DIR, scan_roots=_ACTIVE_SCAN_ROOTS or None
+        )
+        doc_ref = str(rendered_doc) if rendered_doc else "agents/performance-auditor.md"
         rcfg = role_defaults.get("performance-auditor") or FALLBACK_ROLE_DEFAULTS["performance-auditor"]
         cmd = [
             "pi-profile", "performance-auditor", "--", "-p",
@@ -1301,13 +1437,17 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
             "--thinking", str(rcfg.get("thinking") or "high"),
             "--no-session", "--no-skills", "--no-prompt-templates", "--no-themes",
             "--exclude-tools", "subagent,openwiki_*", "--approve", "--",
-            "Run Mode A read-only performance & MEDIUM tech-debt audit per agents/performance-auditor.md and open a PR with docs/perf_audit_findings_vX.Y.Z.md.",
+            f"Run Mode A read-only performance & MEDIUM tech-debt audit per {doc_ref} and open a PR with docs/perf_audit_findings_vX.Y.Z.md.",
         ]
     else:
-        if not (project_dir / "agents" / "art-auditor.md").is_file():
-            return HTTPStatus.BAD_REQUEST, {"error": "agents/art-auditor.md not found in project."}
+        if not _project_role_available(project_dir, "art-auditor"):
+            return HTTPStatus.BAD_REQUEST, {"error": "art-auditor profile not enabled or available for this project."}
         if not shutil.which("pi-profile"):
             return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
+        rendered_doc = agent_registry.write_rendered_role_profile(
+            "art-auditor", project_dir, rendered_dir, agents_dir=_ACTIVE_AGENTS_DIR, scan_roots=_ACTIVE_SCAN_ROOTS or None
+        )
+        doc_ref = str(rendered_doc) if rendered_doc else "agents/art-auditor.md"
         rcfg = role_defaults.get("art-auditor") or FALLBACK_ROLE_DEFAULTS["art-auditor"]
         cmd = [
             "pi-profile", "art-auditor", "--", "-p",
@@ -1316,7 +1456,7 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
             "--thinking", str(rcfg.get("thinking") or "high"),
             "--no-session", "--no-skills", "--no-prompt-templates", "--no-themes",
             "--exclude-tools", "subagent,openwiki_*", "--approve", "--",
-            "Run read-only art & rendering pipeline audit per agents/art-auditor.md and open a PR with docs/art_audit_findings_vX.Y.Z.md.",
+            f"Run read-only art & rendering pipeline audit per {doc_ref} and open a PR with docs/art_audit_findings_vX.Y.Z.md.",
         ]
 
     wrapper = (
@@ -3113,10 +3253,10 @@ def start_pipeline_run(
     skip_architect: bool = False,
     project_id: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Spawn detached `tools/orchestrator/pipeline.py run` for the given spec PR."""
-    pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
-    if not pipeline_script.is_file():
-        return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found: {pipeline_script}"}
+    """Spawn detached orchestrator `pipeline.py run` for the given spec PR."""
+    pipeline_script = _resolve_pipeline_script(project_dir)
+    if pipeline_script is None or not pipeline_script.is_file():
+        return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found for {project_dir}"}
     if not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
     if not _valid_cli_value(branch) or not _valid_cli_value(head_sha):
@@ -4065,7 +4205,8 @@ def _reset_stage_fallback(
                         wp = Path(wt["path"]).resolve()
                         if wp != project_dir.resolve() and wp not in spec_cands:
                             spec_cands.append(wp)
-                legacy_spec_wt = (project_dir.parent / f"twom-{version}-spec").resolve()
+                wt_prefix = str((get_project_profile(project_dir).get("project") or {}).get("short_prefix") or "proj")
+                legacy_spec_wt = (project_dir.parent / f"{wt_prefix}-{version}-spec").resolve()
                 if legacy_spec_wt.exists() and legacy_spec_wt != project_dir.resolve() and legacy_spec_wt not in spec_cands:
                     spec_cands.append(legacy_spec_wt)
                 for spec_wt in spec_cands:
@@ -4086,9 +4227,10 @@ def _reset_stage_fallback(
             for wt in all_wts:
                 if wt.get("path"):
                     wt_branch_by_path[Path(wt["path"]).resolve()] = str(wt.get("branch") or "")
+            wt_prefix = str((get_project_profile(project_dir).get("project") or {}).get("short_prefix") or "proj")
             wt_cands: list[Path] = []
             for sid in ids:
-                cand = (project_dir.parent / f"twom-{sid}").resolve()
+                cand = (project_dir.parent / f"{wt_prefix}-{sid}").resolve()
                 if cand == project_dir.resolve() or cand in wt_cands:
                     continue
                 # Guard: never delete an unversioned worktree currently checked out on another version's branch
@@ -4143,9 +4285,9 @@ def run_stage_action(
     project_id: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Execute Start, Stop, or Resume for an individual pipeline stage."""
-    pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
-    if not pipeline_script.is_file():
-        return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found: {pipeline_script}"}
+    pipeline_script = _resolve_pipeline_script(project_dir)
+    if pipeline_script is None or not pipeline_script.is_file():
+        return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found for {project_dir}"}
     if not version or not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
     if action not in ("start", "stop", "resume", "reset"):
@@ -4621,12 +4763,25 @@ LOOK_LOCK_VER_MENTION_RE = re.compile(
 )
 
 
+def _allowed_media_prefixes(project_dir: Path | None) -> tuple[str, ...]:
+    prefixes = list(ALLOWED_MEDIA_PREFIXES)
+    if project_dir and project_dir.is_dir():
+        prof = get_project_profile(project_dir)
+        for root in (prof.get("paths") or {}).get("media_roots") or []:
+            norm = str(root or "").strip().replace("\\", "/").strip("/")
+            if norm:
+                pref = norm + "/"
+                if pref not in prefixes:
+                    prefixes.append(pref)
+    return tuple(prefixes)
+
+
 def _resolve_safe_project_media(project_dir: Path, rel_path: str) -> Path | None:
     """Resolve a repo-relative image path strictly inside allowed visual directories."""
     if not rel_path or not project_dir.is_dir():
         return None
     norm = rel_path.strip().replace("\\", "/").lstrip("./")
-    if not any(norm.startswith(pref) for pref in ALLOWED_MEDIA_PREFIXES):
+    if not any(norm.startswith(pref) for pref in _allowed_media_prefixes(project_dir)):
         return None
     base = project_dir.resolve()
     target = (base / norm).resolve()
@@ -4812,6 +4967,14 @@ def _pm_chat_defaults(project_dir: Path | None) -> dict[str, str]:
 
 
 def _load_pm_profile_instructions(project_dir: Path) -> str:
+    rendered = agent_registry.render_role_profile(
+        "product-manager",
+        project_dir,
+        agents_dir=_ACTIVE_AGENTS_DIR,
+        scan_roots=_ACTIVE_SCAN_ROOTS or None,
+    ).get("rendered") or ""
+    if rendered.strip():
+        return rendered.strip()
     pf = _find_pm_profile_json(project_dir)
     if pf:
         data = safe_read_json(pf)
@@ -5218,7 +5381,7 @@ def set_automation_enabled(config: MonitorConfig, enabled: bool) -> dict[str, An
         if not proj.get("local_cloned") or not proj.get("path"):
             continue
         p_dir = Path(proj["path"])
-        if not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
+        if _resolve_pipeline_script(p_dir) is None:
             continue
         o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
         snap = fetch_github_spec_prs(p_dir, o_dir, force_refresh=False, github_slug=proj.get("github_slug") or None)
@@ -5423,7 +5586,7 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
         if not proj.get("local_cloned") or not proj.get("path"):
             continue
         p_dir = Path(proj["path"])
-        if not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
+        if _resolve_pipeline_script(p_dir) is None:
             continue
         o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
         if not o_dir.is_dir():
@@ -5587,7 +5750,7 @@ def check_and_auto_start_new_prs(config: MonitorConfig, force_refresh: bool = Tr
         if not proj.get("local_cloned") or not proj.get("path"):
             continue
         p_dir = Path(proj["path"])
-        if not (p_dir / "tools" / "orchestrator" / "pipeline.py").is_file():
+        if _resolve_pipeline_script(p_dir) is None:
             continue
         o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else resolve_orch_dir(p_dir, config.explicit_orch_rel)
         snap = fetch_github_spec_prs(p_dir, o_dir, force_refresh=force_refresh, github_slug=proj.get("github_slug") or None)
@@ -5664,6 +5827,14 @@ def _find_overseer_spec_md(project_dir: Path | None) -> Path | None:
 
 
 def _load_overseer_profile_instructions(project_dir: Path | None) -> str:
+    rendered = agent_registry.render_role_profile(
+        "overseer",
+        project_dir,
+        agents_dir=_ACTIVE_AGENTS_DIR,
+        scan_roots=_ACTIVE_SCAN_ROOTS or None,
+    ).get("rendered") or ""
+    if rendered.strip():
+        return rendered.strip()
     pf = _find_overseer_profile_json(project_dir)
     if pf:
         data = safe_read_json(pf)
@@ -5683,22 +5854,11 @@ def _resolve_overseer_models(
     orch_dir: Path | None,
     version: str,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Resolve effective (overseer_cfg, remediator_cfg) honoring run overrides > user defaults > profile/fallback."""
+    """Resolve effective (overseer_cfg, remediator_cfg) honoring run overrides > user defaults > fallback."""
     defaults = get_role_defaults(project_dir) if (project_dir and project_dir.is_dir()) else {
         k: dict(v) for k, v in FALLBACK_ROLE_DEFAULTS.items()
     }
     ov_cfg = dict(defaults.get("overseer") or FALLBACK_ROLE_DEFAULTS["overseer"])
-    pf = _find_overseer_profile_json(project_dir)
-    saved_user = load_user_default_models()
-    if pf and "overseer" not in saved_user:
-        pdata = safe_read_json(pf)
-        if isinstance(pdata, dict):
-            if pdata.get("defaultProvider"):
-                ov_cfg["provider"] = str(pdata["defaultProvider"])
-            if pdata.get("defaultModel"):
-                ov_cfg["model"] = str(pdata["defaultModel"])
-            if pdata.get("defaultThinkingLevel"):
-                ov_cfg["thinking"] = str(pdata["defaultThinkingLevel"]).lower()
     rem_cfg = dict(defaults.get("overseer-remediator") or FALLBACK_ROLE_DEFAULTS["overseer-remediator"])
 
     if orch_dir and version and VERSION_DIR_RE.match(version):
@@ -6610,7 +6770,7 @@ def _build_overseer_turn_prompt(
         f"Overseer Wake Turn — Trigger: `{trigger}` for `{project_id}` (`{version}`)\n\n"
         "You sit OUTSIDE the pipeline as a strictly control-plane observer. "
         "Inspect the snapshot below, check logs/files ONLY if needed, intervene ONLY if warranted via safe control-plane actions "
-        "(using `$WORKFLOW_MONITOR_URL` with `X-CSRF-Token: $WORKFLOW_CSRF_TOKEN` or `tools/orchestrator/{pipeline,watchdog}.py`), "
+        f"(using `$WORKFLOW_MONITOR_URL` with `X-CSRF-Token: $WORKFLOW_CSRF_TOKEN` or `{BUNDLED_ORCHESTRATOR_DIR}/{{pipeline,watchdog}}.py`), "
         "and NEVER edit repository code/specs/art/git history directly. "
         "TOKEN EFFICIENCY: On routine or healthy checks, verify live state in AT MOST 1 batched bash command; never read full orchestrator source files (e.g. watchdog.py) unless diagnosing a confirmed crash. "
         "If an infra, git/merge, tooling, or stubborn remediation issue exceeds control-plane scope, spawn a DIFFERENT agent "
@@ -7184,10 +7344,10 @@ def _automation_watcher_loop(config: MonitorConfig, stop_event: threading.Event)
 
 
 def stop_pipeline_run(project_dir: Path, version: str, orch_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
-    """Invoke `tools/orchestrator/pipeline.py stop` to halt an active pipeline and its version-scoped workers."""
-    pipeline_script = project_dir / "tools" / "orchestrator" / "pipeline.py"
-    if not pipeline_script.is_file():
-        return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found: {pipeline_script}"}
+    """Invoke orchestrator `pipeline.py stop` to halt an active pipeline and its version-scoped workers."""
+    pipeline_script = _resolve_pipeline_script(project_dir)
+    if pipeline_script is None or not pipeline_script.is_file():
+        return HTTPStatus.BAD_REQUEST, {"error": f"Pipeline runner not found for {project_dir}"}
     if not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
 
@@ -8294,7 +8454,7 @@ _TICKET_VERIFY_ALL_TABLE = re.compile(
     re.I,
 )
 _TICKET_UE_AUTO_TABLE = re.compile(
-    r"(?:UnrealEditor-Cmd(?:\.exe)?|Automation\s+RunTests|MurimGame\.(?:Runtime|UI|VfxAssets|Core))\b"
+    r"(?:UnrealEditor-Cmd(?:\.exe)?|Automation\s+RunTests|[A-Za-z0-9_]+Game\.(?:Runtime|UI|VfxAssets|Core))\b"
     r"[^|\n]*\|\s*(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED)\b",
     re.I,
 )
@@ -8969,7 +9129,10 @@ def parse_review_stage_substeps(
         }
 
     if sid == "REVIEW-DESIGN":
-        review_doc = project_dir / "tests" / "playtest" / f"{version}-visual-review.md"
+        rev_cfg = (get_project_profile(project_dir).get("review_artifacts") or {})
+        design_pat = str(rev_cfg.get("design_review_pattern") or "tests/playtest/{version}-visual-review.md")
+        bl_pat = str(rev_cfg.get("baseline_dir_pattern") or "tests/playtest/baselines/{version}")
+        review_doc = project_dir / design_pat.replace("{version}", version)
         try:
             doc_text = review_doc.read_text(encoding="utf-8", errors="replace") if review_doc.is_file() else ""
         except OSError:
@@ -8980,7 +9143,7 @@ def parse_review_stage_substeps(
         latest_verdict = verdict_matches[-1].upper() if verdict_matches else ""
         post_rem_pass = latest_verdict == "PASS"
         explicit_fail = latest_verdict == "FAIL"
-        baselines_dir = project_dir / "tests" / "playtest" / "baselines" / version
+        baselines_dir = project_dir / bl_pat.replace("{version}", version)
         bl_count = len(list(baselines_dir.glob("*.png"))) if baselines_dir.is_dir() else 0
 
         s_ref = "completed" if (doc_text or st == "completed") else ("running" if st == "running" else "pending")
@@ -9019,7 +9182,11 @@ def parse_review_stage_substeps(
         }
 
     if sid == "REVIEW-ART":
-        art_docs = sorted((project_dir / "tests" / "playtest").glob(f"{version}-art-review*.md")) if (project_dir / "tests" / "playtest").is_dir() else []
+        rev_cfg = (get_project_profile(project_dir).get("review_artifacts") or {})
+        art_glob = str(rev_cfg.get("art_review_glob") or "tests/playtest/{version}-art-review*.md").replace("{version}", version)
+        art_parent = (project_dir / art_glob).parent
+        art_name_glob = Path(art_glob).name
+        art_docs = sorted(art_parent.glob(art_name_glob)) if art_parent.is_dir() else []
         try:
             doc_text = art_docs[-1].read_text(encoding="utf-8", errors="replace") if art_docs else ""
         except OSError:
@@ -12103,11 +12270,16 @@ class MonitorConfig:
         scan_roots: list[Path],
         explicit_orch_rel: str | None = None,
         github_owner: str | None = None,
+        agents_dir: Path | None = None,
     ) -> None:
         self.explicit_projects = explicit_projects
         self.scan_roots = scan_roots
         self.explicit_orch_rel = explicit_orch_rel
         self.github_owner = github_owner
+        self.agents_dir = agents_dir
+        global _ACTIVE_AGENTS_DIR, _ACTIVE_SCAN_ROOTS
+        _ACTIVE_AGENTS_DIR = agents_dir
+        _ACTIVE_SCAN_ROOTS = list(scan_roots)
 
     def get_projects(self) -> list[dict[str, Any]]:
         # Cache project discovery briefly to avoid full scan_roots walks on every HTTP request.
@@ -12366,6 +12538,39 @@ class WorkflowHandler(BaseHTTPRequestHandler):
 
         if path == "/api/projects":
             self.send_json({"projects": self.config.get_projects()})
+            return
+
+        if path == "/api/agents":
+            reg = get_agents_registry()
+            payload: dict[str, Any] = {
+                "agents_dir": reg.get("agents_dir") or "",
+                "source": reg.get("source") or "fallback",
+                "schemaVersion": reg.get("schemaVersion", 1),
+                "fillerKeys": reg.get("fillerKeys") or [],
+                "roles": reg.get("roles") or [],
+                "role_aliases": reg.get("role_aliases") or [],
+                "stages": reg.get("stages") or {},
+            }
+            role_q = (qs.get("role", [""])[0] or "").strip()
+            if project_id or role_q:
+                proj, _ = self.config.resolve_project(project_id)
+                p_dir = Path(proj["path"]) if proj.get("path") else None
+                prof = get_project_profile(p_dir)
+                payload["project_profile"] = {
+                    "loaded": bool(prof.get("_loaded")),
+                    "path": prof.get("_path") or "",
+                    "project": prof.get("project") or {},
+                    "agents": prof.get("agents") or {},
+                }
+                if role_q:
+                    payload["rendered"] = agent_registry.render_role_profile(
+                        role_q,
+                        p_dir,
+                        agents_dir=_ACTIVE_AGENTS_DIR,
+                        scan_roots=_ACTIVE_SCAN_ROOTS or None,
+                        project_profile=prof,
+                    )
+            self.send_json(payload)
             return
 
         if path == "/api/automation":
@@ -12912,6 +13117,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional relative or absolute path override for the orchestrator runtime directory.",
     )
     parser.add_argument(
+        "--agents-dir",
+        default=os.environ.get("WORKFLOW_AGENTS_DIR") or None,
+        help="Path to the zunsxl/agents repository containing registry.json and agents/*.md (defaults to WORKFLOW_AGENTS_DIR or <scan-root>/agents).",
+    )
+    parser.add_argument(
         "--github-owner",
         default=os.environ.get("WORKFLOW_GITHUB_OWNER") or None,
         help="GitHub user/org whose repositories populate the project selector (defaults to authenticated `gh` user).",
@@ -12952,11 +13162,13 @@ def main() -> None:
     args = parser.parse_args()
     explicit_projects, scan_roots = resolve_cli_paths(args)
 
+    agents_dir = Path(args.agents_dir).expanduser().resolve() if getattr(args, "agents_dir", None) else None
     WorkflowHandler.config = MonitorConfig(
         explicit_projects=explicit_projects,
         scan_roots=scan_roots,
         explicit_orch_rel=args.orch_dir,
         github_owner=args.github_owner,
+        agents_dir=agents_dir,
     )
     projects = WorkflowHandler.config.get_projects()
     clear_stale_run_overrides_on_startup(projects)

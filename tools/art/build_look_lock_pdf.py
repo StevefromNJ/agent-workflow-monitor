@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency Look-Lock PDF builder for The Winds of Murim.
+"""Zero-dependency Look-Lock PDF builder for Agent Workflow Monitor.
 
 Renders a structured look-lock JSON manifest + referenced mockup PNGs into a
 print-styled HTML deck (with embedded base64 data URIs so images resolve cleanly
@@ -180,6 +180,25 @@ def render_look_lock_html(
     title = str(manifest.get("title") or f"{version} Look-Lock Options")
     release_tier = str(manifest.get("release_tier") or "Tier 2: Production")
     summary = str(manifest.get("summary") or "")
+    cover_subtitle = str(manifest.get("subtitle") or "").strip()
+    if not cover_subtitle:
+        for base in base_dirs:
+            prof_file = base / "project-profile.json"
+            if prof_file.is_file():
+                try:
+                    prof = json.loads(prof_file.read_text(encoding="utf-8"))
+                    sub = str(((prof.get("review_artifacts") or {}).get("look_lock_cover_subtitle")) or "").strip()
+                    if sub:
+                        cover_subtitle = sub
+                        break
+                    pname = str(((prof.get("project") or {}).get("name")) or "").strip()
+                    if pname:
+                        cover_subtitle = f"{pname} • Visual Look-Lock Review Deck"
+                        break
+                except (OSError, json.JSONDecodeError):
+                    pass
+    if not cover_subtitle:
+        cover_subtitle = "Visual Look-Lock Review Deck"
     generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     items = manifest.get("items") or []
     defaults_block = manifest.get("proposed_defaults") or []
@@ -494,7 +513,7 @@ def render_look_lock_html(
 </head>
 <body>
   <header class="cover">
-    <div class="eyebrow">The Winds of Murim • Visual Look-Lock Review Deck</div>
+    <div class="eyebrow">{esc(cover_subtitle)}</div>
     <h1>{esc(title)}</h1>
     <div class="cover-meta">
       <span><strong>Version:</strong> {esc(version)}</span>
