@@ -60,6 +60,12 @@
     overseerBusy: false,
     overseerFeedback: "",
     overseerFeedbackType: "",
+    activityOpen: false,
+    activityKey: null,
+    activityData: null,
+    activityLoading: false,
+    activityError: "",
+    activityFetchSeq: 0,
     pipelineViewMode: "delegation",
     delegRailTab: "activity",
     glassHudTab: "active",
@@ -141,6 +147,12 @@
     overseerDrawerSub: document.getElementById("overseer-drawer-sub"),
     overseerDrawerBody: document.getElementById("overseer-drawer-body"),
     btnOverseerClose: document.getElementById("btn-overseer-close"),
+    btnActivitySummary: document.getElementById("btn-activity-summary"),
+    activityDrawer: document.getElementById("activity-drawer"),
+    activityDrawerSub: document.getElementById("activity-drawer-sub"),
+    activityDrawerBody: document.getElementById("activity-drawer-body"),
+    btnActivityRefresh: document.getElementById("btn-activity-refresh"),
+    btnActivityClose: document.getElementById("btn-activity-close"),
     hubWatchdog: document.getElementById("hub-watchdog"),
     hubActive: document.getElementById("hub-active"),
     hubWin: document.getElementById("hub-win"),
@@ -756,6 +768,7 @@
       if (state.pmChatOpen) setPmChatOpen(false);
       if (state.filesOpen) setFilesDrawerOpen(false);
       if (state.overseerOpen) setOverseerDrawerOpen(false);
+      if (state.activityOpen) setActivityDrawerOpen(false);
       state.defaultsDirty = false;
       state.defaultsStatusText = "";
       state.defaultsStatusKind = "";
@@ -982,6 +995,7 @@
       if (state.pmChatOpen) setPmChatOpen(false);
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
       if (state.overseerOpen) setOverseerDrawerOpen(false);
+      if (state.activityOpen) setActivityDrawerOpen(false);
       state.filesStatusText = "";
       state.filesStatusKind = "";
       renderSharedFilesDrawer();
@@ -997,7 +1011,210 @@
       if (state.pmChatOpen) setPmChatOpen(false);
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
       if (state.filesOpen) setFilesDrawerOpen(false);
+      if (state.activityOpen) setActivityDrawerOpen(false);
       if (state.data) renderOverseerDrawer(state.data);
+    }
+  }
+
+  function setActivityDrawerOpen(open) {
+    state.activityOpen = Boolean(open);
+    if (!els.activityDrawer) return;
+    els.activityDrawer.classList.toggle("collapsed", !state.activityOpen);
+    if (els.btnActivitySummary) {
+      els.btnActivitySummary.classList.toggle("active", state.activityOpen);
+    }
+    if (state.activityOpen) {
+      if (state.pmChatOpen) setPmChatOpen(false);
+      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
+      if (state.filesOpen) setFilesDrawerOpen(false);
+      if (state.overseerOpen) setOverseerDrawerOpen(false);
+      fetchActivitySummary();
+    }
+  }
+
+  function clearMismatchedActivity() {
+    const key = JSON.stringify([state.projectId, state.version]);
+    if (state.activityKey === key) return;
+    state.activityKey = key;
+    ++state.activityFetchSeq;
+    state.activityData = null;
+    state.activityError = "";
+    state.activityLoading = false;
+    if (state.activityOpen) renderActivityDrawer();
+  }
+
+  async function fetchActivitySummary({ background = false } = {}) {
+    clearMismatchedActivity();
+    if (background && state.activityLoading) return;
+    const seq = ++state.activityFetchSeq;
+    const { projectId, version } = state;
+    state.activityLoading = true;
+    if (!state.activityData) renderActivityDrawer();
+    try {
+      const qs = new URLSearchParams();
+      if (projectId) qs.set("project", projectId);
+      if (version) qs.set("version", version);
+      const res = await fetch(`/api/activity?${qs.toString()}`, { cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (seq !== state.activityFetchSeq) return;
+      if (!data?.headline || (projectId && data.project_id !== projectId) || (version && data.version !== version)) {
+        throw new Error("Missing or mismatched project/version in briefing");
+      }
+      if (data.error) throw new Error(String(data.error));
+      if (Date.parse(data.generated_utc) < Date.parse(state.activityData?.generated_utc)) {
+        throw new Error("Stale briefing received");
+      }
+      state.activityError = "";
+      state.activityData = data;
+      state.activityLoading = false;
+      renderActivityDrawer();
+    } catch (err) {
+      if (seq !== state.activityFetchSeq) return;
+      state.activityLoading = false;
+      state.activityError = `Failed to load live briefing: ${err.message || err}`;
+      renderActivityDrawer();
+    }
+  }
+
+  function renderActivityDrawer() {
+    if (!els.activityDrawerBody) return;
+    const d = state.activityData;
+    if (state.activityError) {
+      if (els.activityDrawerSub) els.activityDrawerSub.textContent = d ? "Stale briefing — refresh failed" : "Briefing unavailable";
+      els.activityDrawerBody.innerHTML = `<div class="activity-blocker activity-blocker-error">${esc(state.activityError)}${d ? " Previous briefing is stale." : ""}</div>`;
+      return;
+    }
+    if (!d) {
+      if (els.activityDrawerSub) els.activityDrawerSub.textContent = "";
+      els.activityDrawerBody.innerHTML = `<div class="empty-state">${state.activityLoading ? "Reading live pipeline state & subprocesses..." : "No live briefing loaded yet."}</div>`;
+      return;
+    }
+    if (els.activityDrawerSub) {
+      const updated = d.generated_utc ? d.generated_utc.replace("T", " ").replace("Z", " UTC") : "";
+      els.activityDrawerSub.textContent = `${d.project_name || ""}${d.version ? ` · ${d.version}` : ""}${updated ? ` · Updated ${updated}` : ""}`;
+    }
+
+    const tone = d.tone || "idle";
+    const prog = d.progress || {};
+    const pct = Number.isFinite(prog.pct) ? prog.pct : 0;
+    const activeWork = Array.isArray(d.active_work) ? d.active_work : [];
+    const ov = d.overseer || {};
+    const blockers = Array.isArray(d.blockers) ? d.blockers : [];
+    const upNext = Array.isArray(d.up_next) ? d.up_next : [];
+    const recent = Array.isArray(d.recent_milestones) ? d.recent_milestones : [];
+
+    const activeHtml = activeWork.length
+      ? activeWork.map((item) => {
+          const steps = Array.isArray(item.current_steps) ? item.current_steps : [];
+          const stepsHtml = steps.length
+            ? `<ul class="activity-step-list">${steps.map((st) => `
+                <li>
+                  <div class="activity-step-main">${esc(st.summary || "")}${st.etime ? ` <span class="activity-meta">(${esc(st.etime)})</span>` : ""}</div>
+                  ${st.raw ? `<code class="activity-raw-cmd">${esc(st.raw)}</code>` : ""}
+                </li>`).join("")}</ul>`
+            : "";
+          return `
+            <div class="activity-card">
+              <div class="activity-card-head">
+                <div>
+                  <span class="activity-stage-id">${esc(item.id || "")}</span>
+                  <span class="activity-role-pill">${esc(item.role || "")}</span>
+                  ${item.branch ? `<span class="activity-meta">on <code>${esc(item.branch)}</code></span>` : ""}
+                </div>
+                <div class="activity-card-right">
+                  ${item.elapsed ? `<span class="activity-elapsed">⏱ ${esc(item.elapsed)}</span>` : ""}
+                  <button class="btn-secondary btn-xs" type="button" data-activity-select-node="${esc(item.id || "")}">Inspect</button>
+                </div>
+              </div>
+              <div class="activity-primary-line">${esc(item.what_it_is_doing || "")}</div>
+              ${stepsHtml}
+            </div>`;
+        }).join("")
+      : `<div class="activity-muted">Nothing is actively executing right now.</div>`;
+
+    const blockersHtml = blockers.length
+      ? `<div class="activity-section">
+          <div class="activity-section-title">⚠ Needs Attention</div>
+          ${blockers.map((b) => `
+            <div class="activity-blocker activity-blocker-${esc(b.severity || "warning")}">
+              <div class="activity-blocker-title">${esc(b.title || "")}</div>
+              <div class="activity-blocker-detail">${esc(b.detail || "")}</div>
+            </div>`).join("")}
+        </div>`
+      : "";
+
+    const ovSteps = Array.isArray(ov.current_steps) ? ov.current_steps : [];
+    const ovStepsHtml = ovSteps.length
+      ? `<ul class="activity-step-list">${ovSteps.map((st) => `<li><div class="activity-step-main">${esc(st.summary || "")}</div></li>`).join("")}</ul>`
+      : "";
+
+    const upNextHtml = upNext.length
+      ? `<ul class="activity-bullet-list">${upNext.map((line) => `<li>${esc(line)}</li>`).join("")}</ul>`
+      : `<div class="activity-muted">No queued tasks remaining.</div>`;
+
+    const recentHtml = recent.length
+      ? `<div class="activity-pill-list">${recent.map((m) => `<span class="activity-done-pill">✓ ${esc(m)}</span>`).join("")}</div>`
+      : `<div class="activity-muted">No completed milestones yet.</div>`;
+
+    els.activityDrawerBody.innerHTML = `
+      <div class="activity-hero activity-tone-${esc(tone)}">
+        <div class="activity-headline">${esc(d.headline || "Pipeline Status")}</div>
+        <div class="activity-summary">${esc(d.summary || "")}</div>
+        <div class="activity-progress-wrap">
+          <div class="activity-progress-bar"><div class="activity-progress-fill" style="width:${pct}%"></div></div>
+          <div class="activity-progress-meta">
+            <span>${prog.completed || 0} / ${prog.total || 0} tickets done (${pct}%)</span>
+            <span>${prog.running || 0} ticket${prog.running === 1 ? "" : "s"} running · ${prog.ready || 0} ready · ${prog.blocked || 0} waiting${prog.failed ? ` · ${prog.failed} failed` : ""}</span>
+          </div>
+        </div>
+      </div>
+
+      ${blockersHtml}
+
+      <div class="activity-section">
+        <div class="activity-section-title">⚡ Active pipeline agents (${activeWork.length})</div>
+        ${activeHtml}
+      </div>
+
+      <div class="activity-section">
+        <div class="activity-section-head">
+          <div class="activity-section-title">👁 Overseer</div>
+          <div class="activity-card-right">
+            <span class="activity-ov-badge activity-ov-${esc(ov.busy ? (ov.is_read_only_inspection ? "inspect" : ov.badge === "Intervening" ? "act" : "awake") : (ov.status || "sleeping"))}">${esc(ov.badge || "Sleeping")}</span>
+            <button class="btn-secondary btn-xs" type="button" data-activity-open-overseer="1">Open Overseer</button>
+          </div>
+        </div>
+        <div class="activity-card">
+          <div class="activity-primary-line">${esc(ov.summary || "")}</div>
+          ${ovStepsHtml}
+          ${ov.last_findings ? `<div class="activity-findings"><strong>Latest note:</strong> ${esc(ov.last_findings)}</div>` : ""}
+        </div>
+      </div>
+
+      <div class="activity-section">
+        <div class="activity-section-title">⏭ Up Next</div>
+        ${upNextHtml}
+      </div>
+
+      <div class="activity-section">
+        <div class="activity-section-title">✓ Recently Completed</div>
+        ${recentHtml}
+      </div>
+    `;
+
+    els.activityDrawerBody.querySelectorAll("[data-activity-select-node]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nid = btn.dataset.activitySelectNode;
+        if (nid) {
+          setActivityDrawerOpen(false);
+          selectNode(nid);
+        }
+      });
+    });
+    const ovBtn = els.activityDrawerBody.querySelector("[data-activity-open-overseer]");
+    if (ovBtn) {
+      ovBtn.addEventListener("click", () => setOverseerDrawerOpen(true));
     }
   }
 
@@ -1064,7 +1281,10 @@
     const raw = String((ov && ov.status) || "sleeping").toLowerCase();
     const verdict = String((ov && ov.last_verdict) || "").toUpperCase();
     if (raw === "intervening" || (ov && ov.busy)) {
-      return { cls: "intervening", label: "INTERVENING" };
+      return { cls: "intervening", label: "CHECK IN PROGRESS" };
+    }
+    if (raw === "awake" && ["FAILED", "UNPARSEABLE", "CANCELLED"].includes(verdict)) {
+      return { cls: "escalated", label: `LAST CHECK · ${verdict}` };
     }
     if (raw === "awake" && verdict === "ESCALATED") {
       return { cls: "escalated", label: "AWAKE · ESCALATED" };
@@ -1211,6 +1431,8 @@
         <div class="overseer-meta-grid">
           <div><strong>Version / PR:</strong> ${esc(ver || "--")}${ov.pr_number ? ` (PR #${esc(ov.pr_number)})` : ""}</div>
           <div><strong>Last Verdict:</strong> ${esc(ov.last_verdict || "--")}</div>
+          ${ov.last_success_utc ? `<div><strong>Last successful check:</strong> ${esc(ov.last_success_verdict)} · ${esc(ov.last_success_utc)}</div>` : ""}
+          ${ov.last_error ? `<div><strong>Check error:</strong> ${esc(ov.last_error)}</div>` : ""}
           <div><strong>Awoken:</strong> ${esc(ov.woken_utc || "--")}</div>
           <div><strong>Last Heartbeat:</strong> ${esc(ov.last_heartbeat_utc || "--")}</div>
           <div><strong>Turns / Interventions:</strong> ${esc(ov.turn_count || 0)} / ${esc(ov.intervention_count || 0)}</div>
@@ -2237,6 +2459,7 @@
 
   async function fetchState({ background = false } = {}) {
     if (background && state.stateFetchInFlight) return;
+    clearMismatchedActivity();
     const seq = ++state.stateFetchSeq;
     state.stateFetchInFlight = true;
     const url = `/api/state${buildQuery({ project: state.projectId, version: state.version })}`;
@@ -2264,6 +2487,14 @@
       state.version = data.project.version;
       state.lastUpdatedAt = Date.now();
 
+      if (state.selectedLogFile && state.selectedId) {
+        const selected = data.nodes.find((n) => n.id === state.selectedId);
+        if (!selected?.runs?.some((r) => r.rel_path === state.selectedLogFile)) {
+          state.selectedLogFile = null;
+          state.logContent = "Loading log...";
+          ++state.logFetchSeq;
+        }
+      }
       renderAll();
 
       if (state.selectedId) {
@@ -2334,7 +2565,8 @@
       } else {
         const data = await res.json();
         if (seq !== state.briefFetchSeq) return;
-        state.briefContent = data.content || "(empty brief)";
+        const warning = data.truncated ? "⚠ Partial context packet — download the full packet above.\n\n" : "";
+        state.briefContent = warning + (data.content || "(empty brief)");
       }
       if (state.inspDocMode === "brief") {
         const boxEl = document.getElementById("insp-log-box");
@@ -2424,13 +2656,24 @@
     return "#64748b";
   }
 
+  function ticketEvidenceWarning(n) {
+    if (n.kind !== "ticket" || !["merged", "completed"].includes(n.status)) return "";
+    const subs = n.substeps || n.stage_details?.substeps || [];
+    return ["verify", "gates"].map((id) => {
+      const step = subs.find((s) => s.id === id);
+      if (step?.status === "completed") return "";
+      return `${id === "verify" ? "Verification" : "Shift-left gates"}: ${step?.detail || "unknown"}`;
+    }).filter(Boolean).join(" · ");
+  }
+
   function stageGateBadge(n) {
-    const subs = n.substeps || [];
+    const subs = n.substeps || n.stage_details?.substeps || [];
     if (n.status === "failed" || subs.some((s) => s.status === "failed")) {
       return { label: "Gate: Failed", cls: "gate-failed" };
     }
+    if (ticketEvidenceWarning(n)) return { label: "⚠ Gate: Unknown", cls: "gate-pending" };
     if (n.status === "completed" || n.status === "merged") {
-      return { label: "Gate: Approved", cls: "gate-approved" };
+      return { label: n.kind === "ticket" ? "Logged checks passed" : "Gate: Approved", cls: "gate-approved" };
     }
     const runningSub = subs.find((s) => s.status === "running");
     if (runningSub) {
@@ -2509,10 +2752,13 @@
       live && live.pattern_alerts && live.pattern_alerts.length
         ? `<span class="badge-alert">${live.pattern_alerts.length} ALERT</span>`
         : "";
+    const lastExit = n.runs?.[n.runs.length - 1]?.exit_code;
     const truncHtml =
-      n.merged_with_warning || (n.status === "failed" && n.exit_reason === "output_token_limit")
+      (n.merged_with_warning || n.status === "failed") && n.exit_reason === "output_token_limit"
         ? `<span class="badge-warn">⚠ TRUNCATED</span>`
-        : "";
+        : n.merged_with_warning
+          ? `<span class="badge-warn">⚠ EXIT ${esc(lastExit ?? "?")}</span>`
+          : "";
     return `
       <div class="glass-hud-row status-${esc(n.status)} ${selCls}" data-id="${esc(n.id)}">
         <span class="gh-num">${numStr}</span>
@@ -2921,7 +3167,7 @@
 
     // Hub strip: External / Windows Workers
     const crashCount = (wdh.crash_dialogs || []).length;
-    const probeWarn = wdh.win_probe_ok === false ? "  •  probe ERR" : "";
+    const probeWarn = wdh.degraded ? "  •  telemetry degraded" : wdh.win_probe_ok === false ? "  •  probe ERR" : "";
     const crashNote = crashCount ? `  •  ${crashCount} crash dialog${crashCount === 1 ? "" : "s"}` : "";
     els.hubWin.textContent = `${wd.win_workers ?? 0} active${wd.win_names && wd.win_names.length ? ` (${wd.win_names.join(", ")})` : ""}${crashNote}${probeWarn}`;
 
@@ -2968,6 +3214,7 @@
       renderPrLaunchBar();
       renderOverseerStrip(d);
       if (state.overseerOpen) renderOverseerDrawer(d);
+      if (state.activityOpen) fetchActivitySummary({ background: true });
       renderDelegationView(d);
       renderDAG(d);
       renderInspector(d);
@@ -3195,22 +3442,26 @@
       live && live.pattern_alerts && live.pattern_alerts.length
         ? `<span class="badge-alert">${live.pattern_alerts.length} ALERT</span>`
         : "";
-    const warnBadge = n.merged_with_warning
+    const evidenceWarning = ticketEvidenceWarning(n);
+    const warnBadge = (evidenceWarning ? `<span class="badge-warn" title="${esc(evidenceWarning)}">⚠ CHECKS</span>` : "") + (n.merged_with_warning
       ? `<span class="badge-warn" title="${esc(
           n.exit_reason === "output_token_limit"
-            ? "Verified merged in Git despite output token limit truncation — no restart required"
-            : `Verified merged in Git despite Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"} — no restart required`
+            ? "Git merge confirmed despite output token limit truncation"
+            : `Git merge confirmed despite Exit ${lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"}`
         )}">${n.exit_reason === "output_token_limit" ? "⚠ TRUNCATED" : `⚠ EXIT ${esc(String(lastRun && lastRun.exit_code != null ? lastRun.exit_code : "?"))}`}</span>`
       : n.status === "failed" && n.exit_reason === "output_token_limit"
         ? `<span class="badge-warn" title="Model reached its output token limit (not merged)">⚠ TRUNCATED</span>`
-        : "";
+        : "");
 
     let footerHtml = "";
     if (n.status === "running" && live) {
       const maxWall = (act && act.max_wall_sec) || 7200;
       const stallSec = (act && act.stall_sec) || 0;
       const pct = Math.min(100, Math.round(((live.elapsed_sec || 0) / maxWall) * 100));
-      const dirty = n.git && n.git.dirty_count ? `<span class="dirty-tag">${n.git.dirty_count} edited</span>` : `<span>clean</span>`;
+      const count = n.git?.dirty_count;
+      const dirty = !Number.isInteger(count) || n.git?.dirty_known === false
+        ? `<span>Git status unknown</span>`
+        : count === 0 ? `<span>clean</span>` : `<span class="dirty-tag">${count} edited</span>`;
       const attemptNum = live.attempt ?? (act && act.attempt) ?? 1;
       const rescues = live.bridge_rescues ? ` • ${live.bridge_rescues}r` : "";
       const idleWarn = stallSec > 0 && (live.idle_sec || 0) >= stallSec * 0.7 ? "⚠ " : "";
@@ -3266,7 +3517,7 @@
     }
 
     const attachedBanner = isAttached
-      ? `<div class="attached-header" title="Remediation / blocker task caused by ${esc(n.attached_to)}">↳ Remediation for <strong>${esc(n.attached_to)}</strong></div>`
+      ? `<div class="attached-header" title="Remediation / blocker task caused by ${esc(n.parent_id || n.attached_to)}">↳ Remediation for <strong>${esc(n.parent_id || n.attached_to)}</strong></div>`
       : "";
 
     return `
@@ -3778,7 +4029,7 @@
                 <strong>Verified Merged Despite Non-Zero Exit${n.exit_reason === "output_token_limit" ? " (Output Token Limit)" : ""}</strong>
                 <div>Commits on <code>${esc(n.branch || "")}</code> were verified merged into the integration branch${
                   n.merge_commit && n.merge_commit.sha ? ` (<code>${esc(n.merge_commit.sha)}</code>)` : ""
-                } after Exit ${esc(String((n.runs && n.runs.length ? n.runs[n.runs.length - 1].exit_code : "?") ?? "?"))}. No restart is required.</div>
+                } after Exit ${esc(String((n.runs && n.runs.length ? n.runs[n.runs.length - 1].exit_code : "?") ?? "?"))}. Merge status does not confirm verification.</div>
               </div>`
             : n.status === "failed" && n.exit_reason === "output_token_limit"
               ? `<div class="insp-warn-banner insp-warn-danger">
@@ -3791,6 +4042,11 @@
         }
       </div>
     `;
+
+    const evidenceWarning = ticketEvidenceWarning(n);
+    if (evidenceWarning) {
+      sections += `<div class="insp-warn-banner"><strong>⚠ Check evidence missing or failed</strong><div>${esc(evidenceWarning)}</div></div>`;
+    }
 
     if (n.architect_details) {
       const ad = n.architect_details;
@@ -3997,7 +4253,9 @@
       `;
     }
 
-    if (git.exists && git.changes && git.changes.length) {
+    if (git.worktree_status !== "absent" && (git.dirty_known === false || (git.exists && git.dirty_count == null))) {
+      sections += `<div class="insp-section"><h3>Working Tree Changes <span>Git status unknown</span></h3></div>`;
+    } else if (git.exists && git.changes && git.changes.length) {
       const rows = git.changes
         .map((c) => {
           const code = c.status;
@@ -4013,17 +4271,39 @@
       `;
     }
 
-    if (git.exists && git.commits && git.commits.length) {
+    if (git.history_known === false) {
+      sections += `<div class="insp-section"><h3>Recent Worktree Commits <span>Git history unknown</span></h3></div>`;
+    } else if (git.exists && git.commits && git.commits.length) {
       const rows = git.commits
         .slice(0, 4)
         .map((c) => `<div class="file-row"><span class="commit-tag">${esc(c.sha)}</span><span>${esc(c.subject)}</span></div>`)
         .join("");
       sections += `
         <div class="insp-section">
-          <h3>Recent Worktree Commits <span>${git.ahead_count || 0} ahead</span></h3>
+          <h3>Recent Worktree Commits <span>${git.ahead_count ?? "unknown"} ahead</span></h3>
           <div class="file-list">${rows}</div>
         </div>
       `;
+    }
+
+    const resets = d.reset_history || [];
+    const linkedTicket = (id) => {
+      if (d.nodes.some((node) => node.id === id)) {
+        return `<button class="insp-subtab" data-related="${esc(id)}">${esc(id)}</button>`;
+      }
+      const reset = resets.filter((r) => r.ticket_id === id).pop();
+      const merge = d.historical_merges?.[id];
+      return `${esc(id)} (${reset ? `reset ${esc(reset.reset_utc)}` : "dispatch unavailable"}${merge ? ` • merge ${esc(merge)}` : ""})`;
+    };
+    const history = resets.filter((r) => r.ticket_id === n.id || r.stage === n.id);
+    const missing = n.id === "ORCHESTRATOR" ? Object.entries(d.historical_merges || {}) : [];
+    if (n.parent_id || n.downstream_owner || history.length || missing.length) {
+      sections += `<div class="insp-section"><h3>Dispatch History &amp; Lineage</h3>
+        ${n.parent_id ? `<div>Upstream: ${linkedTicket(n.parent_id)}</div>` : ""}
+        ${n.downstream_owner ? `<div>Downstream owner: ${linkedTicket(n.downstream_owner)}</div>` : ""}
+        ${history.map((r) => `<div>Reset ${esc(r.reset_utc)} • ${esc(r.run_id)} (log removed)</div>`).join("")}
+        ${missing.map(([id, sha]) => `<div>${esc(id)} • merge ${esc(sha)} (dispatch unavailable)</div>`).join("")}
+      </div>`;
     }
 
     const hasRuns = Boolean(n.runs && n.runs.length);
@@ -4033,17 +4313,18 @@
       const runItems = n.runs
         .slice()
         .reverse()
-        .map((r) => {
+        .map((r, index) => {
           const isSel = r.rel_path === activeRel ? "active" : "";
+          const number = r.dispatch_number || n.runs.length - index;
           const badge =
             r.exit_code === 0
               ? "✓ 0"
               : r.exit_code == null
-                ? "● LIVE"
-                : `✗ ${r.exit_code}${r.output_truncated ? " • truncated" : ""}`;
+                ? r.is_live && n.status === "running" ? "● LIVE" : index ? "SUPERSEDED" : "UNKNOWN"
+                : `✗ ${esc(r.exit_code)}${r.output_truncated ? " • truncated" : ""}`;
           return `
             <div class="run-item ${isSel}" data-log="${esc(r.rel_path)}">
-              <span>${esc(r.dispatch_utc || r.run_id)}</span>
+              <span title="${esc(r.run_id)}${r.attempt ? ` • reported attempt ${esc(r.attempt)}` : ""}">#${esc(number)} • ${esc(r.dispatch_utc || r.run_id)}</span>
               <span>${fmtDuration(r.duration_sec)} • ${badge}</span>
             </div>
           `;
@@ -4068,11 +4349,12 @@
         <div class="insp-section">
           <h3>
             <span class="insp-subtabs">
-              ${hasRuns ? `<button class="insp-subtab ${!showBrief ? "active" : ""}" data-doc="log">Live Log Tail</button>` : ""}
+              ${hasRuns ? `<button class="insp-subtab ${!showBrief ? "active" : ""}" data-doc="log">Log Tail</button>` : ""}
               ${hasBrief ? `<button class="insp-subtab ${showBrief ? "active" : ""}" data-doc="brief">Context Packet</button>` : ""}
             </span>
             <span>${esc(activeFileLabel)}</span>
           </h3>
+          ${showBrief ? `<a download href="/api/brief${esc(buildQuery({ project: state.projectId, file: n.brief_rel_path, download: 1 }))}">Download full packet</a>` : ""}
           <pre class="log-box" id="insp-log-box">${esc(boxContent)}</pre>
         </div>
       `;
@@ -4116,7 +4398,10 @@
       });
     });
 
-    els.inspBody.querySelectorAll(".insp-subtab").forEach((btn) => {
+    els.inspBody.querySelectorAll("[data-related]").forEach((btn) => {
+      btn.addEventListener("click", () => selectStageNode(btn.dataset.related));
+    });
+    els.inspBody.querySelectorAll(".insp-subtab[data-doc]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const mode = btn.dataset.doc;
         state.inspDocMode = mode;
@@ -4195,7 +4480,7 @@
           </svg>
           <div style="font-size:11px; color:var(--text-dim); margin-top:4px;">
             Latest: ${ticks.length ? `${ticks[ticks.length - 1].tick_ms} ms (seq #${ticks[ticks.length - 1].seq})` : "--"}
-            ${wdh.version ? ` • v${esc(wdh.version)}` : ""} • ${esc(wdh.reason || "offline")}
+            ${wdh.version ? ` • v${esc(wdh.version)}` : ""} • ${esc(wdh.healthy && wdh.degraded ? `degraded: ${(wdh.degraded_reasons || []).join(", ") || "slow heartbeat"}` : wdh.reason || "offline")}
           </div>
           <div style="font-size:11px; color:var(--text-dim); margin-top:3px;">
             Runtime dir: ${esc(d.project.orch_dir || "--")}${pipe.mirror_dir ? ` • Mirror: ${esc(pipe.mirror_dir)}` : ""}
@@ -4495,6 +4780,15 @@
 
   if (els.btnOverseerClose) {
     els.btnOverseerClose.addEventListener("click", () => setOverseerDrawerOpen(false));
+  }
+  if (els.btnActivitySummary) {
+    els.btnActivitySummary.addEventListener("click", () => setActivityDrawerOpen(!state.activityOpen));
+  }
+  if (els.btnActivityClose) {
+    els.btnActivityClose.addEventListener("click", () => setActivityDrawerOpen(false));
+  }
+  if (els.btnActivityRefresh) {
+    els.btnActivityRefresh.addEventListener("click", () => fetchActivitySummary());
   }
 
   if (els.pipelineViewSwitch) {

@@ -35,6 +35,32 @@ def _init_git_repo(repo: Path) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
+def _merge_ticket(repo: Path, ver: Path, tid: str, stamp: str, run_id: str) -> str:
+    """Integrate a real branch and log its dispatch from the pre-merge SHA."""
+    impl = ver.name + "-impl"
+    branch = f"{impl}-{tid}"
+    base = _git(repo, "rev-parse", impl)
+    _git(repo, "checkout", "-qB", branch, base)
+    (repo / tid).write_text(run_id)
+    _git(repo, "add", tid)
+    _git(repo, "commit", "-qm", f"{tid}: {run_id}")
+    _git(repo, "checkout", "-q", impl)
+    _git(repo, "merge", "-q", "--no-ff", branch, "-m", f"Merge {branch}")
+    _write_run(ver, tid, stamp, base, "Done", run_id=run_id, branch=branch)
+    return _git(repo, "rev-parse", impl)
+
+
+def _write_run(ver: Path, tid: str, stamp: str, sha: str, body: str, *, run_id: str = "", branch: str = "", rc: int = 0) -> Path:
+    dt = datetime.datetime.strptime(stamp, "%Y%m%d-%H%M%S")
+    path = ver / f"{tid}-{stamp}.log"
+    path.write_text(
+        f"Ticket ID: {tid}\nRun ID: {run_id or path.stem}\nBranch: {branch or ver.name + '-impl'}\n"
+        f"Base SHA: {sha}\nDispatch UTC: {dt.isoformat()}Z\n===================================\n{body}\n"
+        f"=== ORCHESTRATOR CHILD EXIT code={rc} utc={(dt + datetime.timedelta(seconds=1)).isoformat()}Z ===\n"
+    )
+    return path
+
+
 def _http_get_json(base: str, path: str) -> tuple[int, dict]:
     try:
         with urllib.request.urlopen(f"{base}{path}", timeout=5) as resp:
@@ -176,7 +202,9 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             "    tmp = sp.with_suffix('.json.tmp')\n"
             "    tmp.write_text(json.dumps(st, indent=2), encoding='utf-8')\n"
             "    os.replace(tmp, sp)\n"
-            "def write_log(tid, body, rc=0, br='', base_sha=''):\n"
+            "def write_log(tid, body, rc=0, br='', base_sha='', dispatched=None):\n"
+            "    if not base_sha and stage in ('STAGE1-GATES', 'REVIEW-DESIGN', 'REVIEW-ART', 'CODE-REVIEW', 'RELEASE-LOCK'):\n"
+            "        base_sha = git(repo, 'rev-parse', f'{ver}-impl')\n"
             "    ts = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S')\n"
             "    rid = f'{tid}-{ts}-{os.getpid()}'\n"
             "    lp = ver_dir / f'{tid}-{ts}.log'\n"
@@ -186,7 +214,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             "        f'Run ID:       {rid}\\n'\n"
             "        f'Branch:       {br}\\n'\n"
             "        f'Base SHA:     {base_sha}\\n'\n"
-            "        f'Dispatch UTC: {utc()}\\n'\n"
+            "        f'Dispatch UTC: {dispatched or utc()}\\n'\n"
             "        f'===================================\\n'\n"
             "        f'{body}\\n'\n"
             "        f'=== ORCHESTRATOR CHILD EXIT code={rc} utc={utc()} ===\\n'\n"
@@ -258,6 +286,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             "        git(repo, 'checkout', '-q', '-B', f'{ver}-impl')\n"
             "        base = git(repo, 'rev-parse', 'HEAD')\n"
             "        for tid, fname in (('ARCH-001', 'core.txt'), ('ARCH-002', 'art.txt')):\n"
+            "            dispatch = utc()\n"
             "            tbr = f'{ver}-impl-{tid}'\n"
             "            git(repo, 'checkout', '-q', '-B', tbr, f'{ver}-impl')\n"
             "            (repo / fname).write_text(f'{tid} done\\n', encoding='utf-8')\n"
@@ -265,7 +294,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             "            git(repo, 'commit', '-q', '-m', f'{tid}: implement {fname}')\n"
             "            git(repo, 'checkout', '-q', f'{ver}-impl')\n"
             "            git(repo, 'merge', '-q', '--no-ff', tbr, '-m', f'Merge {tbr} into {ver}-impl')\n"
-            "            write_log(tid, '## Completion Report\\nPASS', 0, tbr, base)\n"
+            "            write_log(tid, '## Completion Report\\nPASS', 0, tbr, base, dispatch)\n"
             "        rid, lp = write_log('ORCHESTRATOR', 'All DAG tickets merged.', 0, f'{ver}-impl', base)\n"
             "        st['stages']['ORCHESTRATOR'] = {'status': 'completed', 'pid': None, 'run_id': rid, 'log_file': lp, 'exit_code': 0}\n"
             "        st['status'] = 'completed'\n"
@@ -703,7 +732,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 _git(repo, "checkout", "-q", "-b", "v0.4.0-impl-ARCH-001")
                 _git(repo, "checkout", "-q", "v0.4.0-impl")
                 (ver / "ARCH-001-20261214-011000.log").write_text(
-                    f"=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: ARCH-001\nRun ID: a1\nBranch: v0.4.0-impl-ARCH-001\nBase SHA: {impl_base}\n"
+                    f"=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: ARCH-001\nRun ID: a1\nDispatch UTC: 2026-12-14T01:10:00Z\nBranch: v0.4.0-impl-ARCH-001\nBase SHA: {impl_base}\n"
                     "===================================\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:11:00Z ===\n",
                     encoding="utf-8",
                 )
@@ -713,7 +742,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 _git(repo, "commit", "-q", "-m", "WIP: ARCH-002 checkpoint before resume")
                 _git(repo, "checkout", "-q", "v0.4.0-impl")
                 (ver / "ARCH-002-20261214-011200.log").write_text(
-                    f"=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: ARCH-002\nRun ID: a2\nBranch: v0.4.0-impl-ARCH-002\nBase SHA: {impl_base}\n"
+                    f"=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: ARCH-002\nRun ID: a2\nDispatch UTC: 2026-12-14T01:12:00Z\nBranch: v0.4.0-impl-ARCH-002\nBase SHA: {impl_base}\n"
                     "===================================\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:13:00Z ===\n",
                     encoding="utf-8",
                 )
@@ -751,11 +780,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 self.assertEqual(by_id["STAGE1-GATES"]["status"], "blocked", "Failed impl remediation must block Stage 1")
 
                 # Fix ARCH-001-FIX -> Stage 1 unlocks!
-                (ver / "ARCH-001-FIX-20261214-011700.log").write_text(
-                    "=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: ARCH-001-FIX\nRun ID: fix2\nRole Profile: implementer\n"
-                    "===================================\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:18:00Z ===\n",
-                    encoding="utf-8",
-                )
+                sha = _merge_ticket(repo, ver, "ARCH-001-FIX", "20261214-011700", "fix2")
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_launch):
@@ -774,19 +799,9 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     "Overall: FAIL\n| PT-01 | ART-1 | View | FAIL | Wrong framing |\n",
                     encoding="utf-8",
                 )
-                (ver / "QUALITY-GATES-v0.4.0-20261214-012000.log").write_text(
-                    "Ticket ID: QUALITY-GATES-v0.4.0\n## Gate: Code Quality\n**Decision:** **FAIL**\n"
-                    "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:21:00Z ===\n",
-                    encoding="utf-8",
-                )
-                (ver / "DESIGN-REVIEW-v0.4.0-20261214-012000.log").write_text(
-                    "Ticket ID: DESIGN-REVIEW-v0.4.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:21:00Z ===\n",
-                    encoding="utf-8",
-                )
-                (ver / "ART-REVIEW-v0.4.0-20261214-012000.log").write_text(
-                    "Ticket ID: ART-REVIEW-v0.4.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:21:00Z ===\n",
-                    encoding="utf-8",
-                )
+                _write_run(ver, "QUALITY-GATES-v0.4.0", "20261214-012000", sha, "## Gate: Code Quality\n**Decision:** **FAIL**")
+                for tid in ("DESIGN-REVIEW-v0.4.0", "ART-REVIEW-v0.4.0"):
+                    _write_run(ver, tid, "20261214-012000", sha, "Overall: PASS")  # documents still fail
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
                 st = server.collect_state(repo, "fail-repo", [], requested_version="v0.4.0")
@@ -800,11 +815,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
 
                 # Remediate Stage 1: gates re-run PASS + visual/art post-remediation addendum PASS,
                 # BUT REM1-TA remediation ticket is still failed -> CODE-REVIEW MUST STAY BLOCKED!
-                (ver / "QUALITY-GATES-v0.4.0-20261214-012500.log").write_text(
-                    "Ticket ID: QUALITY-GATES-v0.4.0\n## Gate: Code Quality\n**Decision:** **PASS**\n"
-                    "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:26:00Z ===\n",
-                    encoding="utf-8",
-                )
+                _write_run(ver, "QUALITY-GATES-v0.4.0", "20261214-012500", sha, "## Gate: Code Quality\n**Decision:** **PASS**")
                 (pt / "v0.4.0-visual-review.md").write_text(
                     "| PT-01 | ART-1 | View | FAIL | Initial |\n\n## Post-Remediation Addendum\nOverall: PASS\n",
                     encoding="utf-8",
@@ -825,12 +836,12 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 self.assertEqual(by_id["REM1-TA"]["attached_to"], "REVIEW-ART")
                 self.assertEqual(by_id["CODE-REVIEW"]["status"], "blocked", "Failed REM1-TA must block CODE-REVIEW")
 
-                # REM1-TA completes cleanly -> CODE-REVIEW unlocks and auto-starts!
-                (ver / "REM1-TA-20261214-012700.log").write_text(
-                    "=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: REM1-TA\nRun ID: rem2\nRole Profile: technical-artist\n"
-                    "===================================\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:28:00Z ===\n",
-                    encoding="utf-8",
-                )
+                # The fix changes the implementation: every parallel review must run again.
+                sha = _merge_ticket(repo, ver, "REM1-TA", "20261214-012700", "rem2")
+                st = server.collect_state(repo, "fail-repo", [], requested_version=ver.name, fresh=True)
+                self.assertEqual(next(n for n in st["nodes"] if n["id"] == "CODE-REVIEW")["status"], "blocked")
+                for tid in ("QUALITY-GATES-v0.4.0", "DESIGN-REVIEW-v0.4.0", "ART-REVIEW-v0.4.0"):
+                    _write_run(ver, tid, "20261214-012900", sha, "Overall: PASS")
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_launch):
@@ -839,11 +850,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 launched.clear()
 
                 # F6: CODE-REVIEW exits 0 with Verdict: BLOCKED -> MUST NOT unlock RELEASE-LOCK!
-                (ver / "CODE-REVIEW-v0.4.0-20261214-013000.log").write_text(
-                    "Ticket ID: CODE-REVIEW-v0.4.0\nVerdict: BLOCKED\nRemaining Findings: 2\n"
-                    "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:31:00Z ===\n",
-                    encoding="utf-8",
-                )
+                _write_run(ver, "CODE-REVIEW-v0.4.0", "20261214-013000", sha, "Verdict: BLOCKED\nRemaining Findings: 2")
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
                 st = server.collect_state(repo, "fail-repo", [], requested_version="v0.4.0")
@@ -854,12 +861,8 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     self.assertEqual(server.check_and_auto_start_handoffs(cfg), [])
 
                 # Re-run CODE-REVIEW with Verdict: APPROVED -> RELEASE-LOCK unlocks and auto-starts!
-                (ver / "CODE-REVIEW-v0.4.0-20261214-013500.log").write_text(
-                    "Ticket ID: CODE-REVIEW-v0.4.0\n## Gate: Code Quality\n**Decision:** **PASS**\n"
-                    "Verdict: APPROVED\nRemaining Findings: 0\n"
-                    "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:36:00Z ===\n",
-                    encoding="utf-8",
-                )
+                _write_run(ver, "CODE-REVIEW-v0.4.0", "20261214-013500", sha,
+                           "## Gate: Code Quality\n**Decision:** **PASS**\nVerdict: APPROVED\nRemaining Findings: 0")
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_launch):
@@ -870,6 +873,97 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     os.environ.pop("WORKFLOW_AUTO_START_FILE", None)
                 else:
                     os.environ["WORKFLOW_AUTO_START_FILE"] = prev_auto_env
+
+    def test_worker_exit_is_not_integration_and_noop_approval_is_scoped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "integration"
+            ver = repo / "Saved/Logs/orchestrator/v0.4.0"
+            self._setup_repo_scaffold(repo, ver.name)
+            self._write_autonomous_pipeline_stub(repo, Path(td) / "invocations")
+            sha = _init_git_repo(repo)
+            impl = ver.name + "-impl"
+            _git(repo, "checkout", "-qb", impl)
+            approvals = {}
+            for tid in ("ARCH-001", "ARCH-002"):
+                branch = f"{impl}-{tid}"
+                _git(repo, "branch", branch)
+                _write_run(ver, tid, "20261214-010000", sha, "approved no-op", run_id=tid, branch=branch)
+                approvals[tid] = {"approved": True, "integration_sha": sha, "run_id": tid}
+
+            def stage1():
+                state = server.collect_state(repo, repo.name, [], requested_version=ver.name, fresh=True)
+                return next(n["status"] for n in state["nodes"] if n["id"] == "STAGE1-GATES")
+
+            self.assertEqual(stage1(), "blocked")
+            self.assertEqual(server.run_stage_action(repo, ver.parent, ver.name, "QUALITY-GATES", "start")[0], 409)
+            (ver / "approved-noops.json").write_text(json.dumps(approvals))
+            self.assertEqual(stage1(), "ready")
+            _write_run(ver, "ARCH-002", "20261214-010500", sha, "PASS", branch=impl + "-ARCH-002")
+            self.assertEqual(stage1(), "blocked", "approval cannot carry across retries")
+            for tid in approvals:
+                _git(repo, "checkout", "-q", f"{impl}-{tid}")
+                (repo / tid).write_text("local work")
+                _git(repo, "add", tid)
+                _git(repo, "commit", "-qm", tid)
+            _git(repo, "checkout", "-q", impl)
+            self.assertEqual(stage1(), "blocked", "branch-local commits cannot satisfy Stage 1")
+
+    def test_current_review_chain_manual_recheck_and_reset_fence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "reviews"
+            ver = repo / "Saved/Logs/orchestrator/v0.4.0"
+            inv = Path(td) / "invocations"
+            self._setup_repo_scaffold(repo, ver.name)
+            self._write_autonomous_pipeline_stub(repo, inv)
+            _init_git_repo(repo)
+            _git(repo, "checkout", "-qb", ver.name + "-impl")
+            _merge_ticket(repo, ver, "ARCH-001", "20261214-010000", "one")
+            sha = _merge_ticket(repo, ver, "ARCH-002", "20261214-010200", "two")
+
+            def nodes(fresh=True):
+                state = server.collect_state(repo, repo.name, [], requested_version=ver.name, fresh=fresh)
+                return {n["id"]: n["status"] for n in state["nodes"]}
+
+            def denied(sid, action="start"):
+                code, resp = server.run_stage_action(repo, ver.parent, ver.name, sid, action)
+                self.assertEqual(code, 409, resp)
+                self.assertFalse(inv.exists(), "must reject before spawning")
+
+            for tid in ("REVIEW-ART", "REVIEW-DESIGN", "STAGE1-GATES"):
+                _write_run(ver, tid, "20261214-011000", sha, "Overall: PASS")
+            _write_run(ver, "CODE-REVIEW", "20261214-012000", sha, "Verdict: APPROVED")
+            self.assertEqual(nodes(False)["RELEASE-LOCK"], "ready")
+            # A branch supplied by a caller must not override the verified target.
+            self.assertEqual(server.run_stage_action(repo, ver.parent, ver.name, "RELEASE-LOCK", "start", branch="main")[0], 409)
+            # Stage 1 retry at the same SHA invalidates the earlier code review.
+            _write_run(ver, "QUALITY-GATES-v0.4.0", "20261214-012100", sha, "PASS")
+            denied("RELEASE-GATE", "resume")
+            self.assertEqual(nodes()["RELEASE-LOCK"], "blocked")
+            _write_run(ver, "CODE-REVIEW", "20261214-012150", "", "Verdict: APPROVED")
+            self.assertEqual(nodes()["RELEASE-LOCK"], "blocked", "missing integration SHA is not success")
+            _write_run(ver, "CODE-REVIEW", "20261214-012200", sha, "")
+            self.assertEqual(nodes()["CODE-REVIEW"], "failed", "missing verdict is not success")
+            _write_run(ver, "CODE-REVIEW", "20261214-012300", sha, "Verdict: APPROVED")
+            self.assertEqual(nodes()["RELEASE-LOCK"], "ready")
+            _git(repo, "commit", "--allow-empty", "-qm", "new candidate")
+            denied("RELEASE-LOCK")
+            denied("CODE-REVIEW")
+            sha = _git(repo, "rev-parse", "HEAD")
+            for tid in ("REVIEW-ART", "REVIEW-DESIGN", "STAGE1-GATES"):
+                _write_run(ver, tid, "20261214-012400", sha, "Overall: PASS")
+            _write_run(ver, "CODE-REVIEW", "20261214-012500", sha, "Verdict: APPROVED")
+            self.assertEqual(nodes()["RELEASE-LOCK"], "ready")
+            _write_run(ver, "CODE-REVIEW-FIX", "20261214-012600", sha, "failed", rc=1,
+                       branch=ver.name + "-impl-CODE-REVIEW-FIX")
+            for stage in server.POST_EXEC_AUTO_START_STAGES:
+                denied(stage, "resume")
+                server._AUTO_START_STATE["stages"][stage] = True
+            with mock.patch.object(server, "run_stage_action") as launch:
+                server.check_and_auto_start_handoffs(server.MonitorConfig([repo], []))
+                launch.assert_not_called()
+            self.assertEqual(server.run_stage_action(repo, ver.parent, ver.name, "CODE-REVIEW-FIX", "reset")[0], 200)
+            self.assertFalse(list(ver.glob("CODE-REVIEW-FIX-*.log")))
+            self.assertEqual(nodes()["RELEASE-LOCK"], "blocked", "reset does not clear an unresolved fix")
 
     def test_e2e_stall_watchdog_health_cross_version_isolation_and_dead_runner(self) -> None:
         """Verify watchdog healthy/stale/dead-PID states, stall teardown exit markers, dead runner_pid reconciliation, and cross-version isolation."""
@@ -1270,6 +1364,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 # 3. Deleted-branch truncated merge unlocks Stage 1!
                 _git(repo, "checkout", "-q", "-b", "v0.7.0-impl")
                 impl_base = _git(repo, "rev-parse", "HEAD")
+                now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 for tid, fname in (("ARCH-001", "d1.txt"), ("ARCH-002", "d2.txt")):
                     tbr = f"v0.7.0-impl-{tid}"
                     _git(repo, "checkout", "-q", "-b", tbr)
@@ -1280,7 +1375,6 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                     _git(repo, "merge", "-q", "--no-ff", tbr, "-m", f"Merge branch '{tbr}' into v0.7.0-impl")
                     # Delete ticket branch after merge!
                     _git(repo, "branch", "-D", tbr)
-                now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
                 (ver / "ARCH-001-20261214-030000.log").write_text(
                     f"=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: ARCH-001\nRun ID: del-1\nBranch: v0.7.0-impl-ARCH-001\n"
                     f"Base SHA: {impl_base}\nDispatch UTC: {now_iso}\n===================================\n"
@@ -1313,6 +1407,14 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 ):
                     server.set_stage_auto_start(cfg, "STAGE1-GATES", True)
                 self.assertEqual(launched, ["STAGE1-GATES"])
+
+                # An earlier named merge is not evidence for a new attempt
+                # dispatched from the post-merge base after branch deletion.
+                sha = _git(repo, "rev-parse", "HEAD")
+                _write_run(ver, "ARCH-001", "20301214-030000", sha, "no work", branch="v0.7.0-impl-ARCH-001")
+                with mock.patch.object(server, "fetch_github_spec_prs", return_value=snap_ok):
+                    st = server.collect_state(repo, "gh-resil", [], requested_version=ver.name, fresh=True)
+                self.assertEqual(next(n for n in st["nodes"] if n["id"] == "STAGE1-GATES")["status"], "blocked")
             finally:
                 if prev_auto_env is None:
                     os.environ.pop("WORKFLOW_AUTO_START_FILE", None)

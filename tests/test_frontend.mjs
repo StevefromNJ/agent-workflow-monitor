@@ -1076,6 +1076,57 @@ test("3D Studio HUD, Logs Rail, Glass HUD Tabs, and Model Selector sync (incl. I
   assert.equal(stagePost.body.role, "software-architect");
 });
 
+test("Inspector warns on partial context packets and offers the original download", async () => {
+  const { doc, flush } = createMockRuntime({}, ({ url }) => {
+    if (url.startsWith("/api/brief")) return { ok: true, json: async () => ({ content: "Preview", truncated: true }) };
+  });
+  await flush();
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  doc.getElementById("dag-columns").querySelector('.node-card[data-id="SOFTWARE-ARCHITECT"]').click();
+  await flush();
+  const body = doc.getElementById("insp-body");
+  body.querySelector('.insp-subtab[data-doc="brief"]').click();
+  await flush();
+  assert.match(doc.getElementById("insp-log-box").textContent, /Partial context packet.*\n\nPreview/);
+  assert.match(body.innerHTML, /SOFTWARE-ARCHITECT.md.*download=1/);
+});
+
+test("Inspector distinguishes superseded, unknown, live and reset runs; HUD reports non-token exits", async () => {
+  const node = { kind: "ticket", title: "Dispatch", owner: "Implementer", group_index: 1, group_name: "Group 1",
+    depends_on: [], checks: [], git: { exists: false } };
+  const { doc, flush } = createMockRuntime({
+    groups: [{ index: 1, name: "Group 1" }], edges: [],
+    reset_history: [{ ticket_id: "REM0-OLD", run_id: "old", reset_utc: "12:34" }],
+    nodes: [
+      { ...node, id: "ARCH-006", status: "merged", merged_with_warning: true,
+        runs: [{ run_id: "merged", exit_code: -15, rel_path: "merged.log" }] },
+      { ...node, id: "REM0-SYNC", status: "running", parent_id: "REM0-OLD", downstream_owner: "ARCH-006",
+        runs: [{ run_id: "older", exit_code: null, attempt: 2, rel_path: "older.log" },
+               { run_id: "current", exit_code: null, attempt: 2, is_live: true, rel_path: "current.log" }] },
+      { ...node, id: "ARCH-007", status: "failed", runs: [{ run_id: "gone", exit_code: null, rel_path: "gone.log" }] },
+    ],
+  });
+  await flush();
+  const hud = doc.getElementById("glass-hud-body").innerHTML;
+  assert.match(hud, /EXIT -15/);
+  assert.doesNotMatch(hud, /TRUNCATED/);
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  const dag = doc.getElementById("dag-columns");
+  dag.querySelector('.node-card[data-id="REM0-SYNC"]').click();
+  await flush();
+  const body = doc.getElementById("insp-body");
+  assert.match(body.innerHTML, /REM0-OLD \(reset 12:34\)/);
+  assert.match(body.innerHTML, /Downstream owner:/);
+  assert.match(body.querySelector('[data-log="older.log"]').innerHTML, /SUPERSEDED/);
+  assert.match(body.querySelector('[data-log="current.log"]').innerHTML, /● LIVE/);
+  body.querySelector('[data-related="ARCH-006"]').click();
+  assert.match(doc.getElementById("insp-id").innerHTML, /ARCH-006/);
+  dag.querySelector('.node-card[data-id="ARCH-007"]').click();
+  await flush();
+  assert.match(body.innerHTML, /UNKNOWN/);
+  assert.doesNotMatch(body.innerHTML, /● LIVE/);
+});
+
 test("Classic DAG view, Inspector Breakdown (Logs/Brief/Cold Review), and Bottom Drawer tabs", async () => {
   const { doc, flush } = createMockRuntime();
   await flush();
@@ -1890,6 +1941,7 @@ test("Truncated output token limit warning badges and inspector banners render f
   assert.ok(arch12Card && arch12Card.classList.contains("status-merged"), "ARCH-012 card must render as merged");
   assert.ok(arch12Card.querySelector(".badge-warn"), "ARCH-012 card must render warning badge");
   assert.match(arch12Card.innerHTML, /TRUNCATED/);
+  assert.match(arch12Card.innerHTML, /⚠ CHECKS/);
 
   assert.ok(arch13Card && arch13Card.classList.contains("status-failed"), "ARCH-013 card must render as failed");
   assert.ok(arch13Card.querySelector(".badge-warn"), "ARCH-013 card must render truncated warning badge");
@@ -1903,6 +1955,9 @@ test("Truncated output token limit warning badges and inspector banners render f
   assert.ok(inspBody.querySelector(".insp-warn-banner"), "ARCH-012 inspector must show verified-merged warning banner");
   assert.match(inspBody.innerHTML, /Verified Merged Despite Non-Zero Exit \(Output Token Limit\)/);
   assert.match(inspBody.innerHTML, /ec37a346/);
+  assert.match(inspBody.innerHTML, /Check evidence missing or failed/);
+  assert.match(inspBody.innerHTML, /Verification: unknown/);
+  assert.doesNotMatch(inspBody.innerHTML, /No restart is required/);
   assert.match(inspBody.innerHTML, /✗ 1 • truncated/);
 
   // Clicking ARCH-013 opens inspector with unmerged token-limit danger banner
@@ -1911,6 +1966,31 @@ test("Truncated output token limit warning badges and inspector banners render f
   assert.ok(inspBody.querySelector(".insp-warn-danger"), "ARCH-013 inspector must show unmerged danger banner");
   assert.match(inspBody.innerHTML, /Output Token Limit Reached \(Not Merged\)/);
   assert.match(inspBody.innerHTML, /1 unmerged commit/);
+});
+
+test("Git probe errors do not render clean or zero ahead in the DAG and inspector", async () => {
+  const nodes = [null, 0, 2].map((count, index) => ({
+    id: `ARCH-00${index + 1}`, kind: "ticket", title: "Test", owner: "Implementer",
+    group_index: 1, group_name: "Group 1", status: "running", depends_on: [], runs: [],
+    live: { elapsed_sec: 10 },
+    git: { exists: true, dirty_count: count, dirty_known: count !== null, ahead_count: null,
+      commits: [{ sha: "1234abcd", subject: "test" }] },
+  }));
+  const { doc, flush } = createMockRuntime({ nodes, edges: [] });
+  await flush();
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  await flush();
+  const cards = doc.getElementById("dag-columns").querySelectorAll(".node-card");
+  assert.match(cards[0].innerHTML, /Git status unknown/);
+  assert.doesNotMatch(cards[0].innerHTML, /clean/);
+  assert.match(cards[1].innerHTML, /clean/);
+  assert.match(cards[2].innerHTML, /2 edited/);
+  cards[0].click();
+  await flush();
+  const html = doc.getElementById("insp-body").innerHTML;
+  assert.match(html, /Git status unknown/);
+  assert.match(html, /unknown ahead/);
+  assert.doesNotMatch(html, /0 ahead/);
 });
 
 test("Watchdog drawer renders cross-group DAG-incomparable overlaps and deduplicates same-group pairs", async () => {
@@ -2566,6 +2646,111 @@ test("Overseer sits outside the pipeline DAG, renders wake/sleep gates and model
   // Close drawer
   doc.getElementById("btn-overseer-close").click();
   assert.ok(drawer.classList.contains("collapsed"));
+});
+
+test("What's Happening button opens plain-English activity drawer and fetches /api/activity", async () => {
+  const activityPayload = {
+    generated_utc: "2026-12-15T00:50:00Z",
+    project_id: "demo",
+    project_name: "Demo Project",
+    version: "v0.2.2",
+    tone: "running",
+    headline: "ORCHESTRATOR is actively running v0.2.2",
+    summary: "ORCHESTRATOR is currently: Rebuilding git worktree for ARCH-003 (v0.2.2-impl-ARCH-003). Overall progress: 9 of 13 tasks done (69%).",
+    progress: { completed: 9, total: 13, running: 1, ready: 1, blocked: 3, failed: 0, pct: 69 },
+    active_work: [
+      {
+        id: "ORCHESTRATOR",
+        kind: "pipeline",
+        title: "Execution Pipeline Handoff (v0.2.2)",
+        role: "Orchestrator",
+        branch: "v0.2.2-impl",
+        elapsed: "4m 10s",
+        what_it_is_doing: "Rebuilding git worktree for ARCH-003 (v0.2.2-impl-ARCH-003) and pulling Git LFS assets",
+        current_steps: [
+          {
+            summary: "Rebuilding git worktree for ARCH-003 (v0.2.2-impl-ARCH-003) and pulling Git LFS assets",
+            category: "git",
+            pid: "439229",
+            etime: "00:40",
+            raw: "git worktree add ../twom-ARCH-003 v0.2.2-impl-ARCH-003",
+          },
+        ],
+        log_rel_path: "v0.2.2/ORCHESTRATOR-test.log",
+      },
+    ],
+    overseer: {
+      status: "intervening",
+      busy: true,
+      badge: "Inspecting (read-only)",
+      summary: "Checking on a watchdog alert (45s). It is only reading logs/status right now — no interventions have been taken.",
+      is_read_only_inspection: true,
+      current_steps: [{ summary: "Inspecting live processes, git status, and pipeline logs (read-only health check)" }],
+      last_findings: "",
+      log_rel_path: "v0.2.2/overseer/current-turn.log",
+    },
+    blockers: [],
+    up_next: ["Verify & merge completed ticket(s): ARCH-003", "Ready to start next: ARCH-009"],
+    recent_milestones: ["ARCH-008 (merged)", "REM0-TA-SYNC (merged)"],
+  };
+
+  let failure = false;
+  const { doc, apiCalls, flush } = createMockRuntime({
+    project: { id: "demo", name: "Demo Project", version: "v0.2.2", versions: ["v0.2.2"] },
+  }, async ({ url }) => {
+    if (url.startsWith("/api/activity")) {
+      if (failure) return { ok: false, status: 503 };
+      return { ok: true, status: 200, json: async () => ({ ...activityPayload }) };
+    }
+    return undefined;
+  });
+  await flush();
+
+  const btn = doc.getElementById("btn-activity-summary");
+  const drawer = doc.getElementById("activity-drawer");
+  assert.ok(btn, "Expected What's Happening topbar button");
+  assert.ok(drawer, "Expected activity-drawer element");
+  assert.ok(drawer.classList.contains("collapsed"), "Activity drawer should start collapsed");
+
+  btn.click();
+  await flush();
+
+  assert.ok(!drawer.classList.contains("collapsed"), "Activity drawer should open on click");
+  assert.ok(apiCalls.some((c) => c.url.startsWith("/api/activity")), "Expected GET /api/activity fetch");
+  const body = doc.getElementById("activity-drawer-body");
+  assert.match(body.innerHTML, /ORCHESTRATOR is actively running v0\.2\.2/);
+  assert.match(body.innerHTML, /Rebuilding git worktree for ARCH-003/);
+  assert.match(body.innerHTML, /Inspecting \(read-only\)/);
+  assert.match(body.innerHTML, /Ready to start next: ARCH-009/);
+  assert.match(body.innerHTML, /1 ticket running/);
+  assert.match(body.innerHTML, /Active pipeline agents \(1\)/);
+
+  const refresh = doc.getElementById("btn-activity-refresh");
+  failure = true;
+  refresh.click();
+  await flush();
+  assert.match(body.innerHTML, /Failed to load live briefing: HTTP 503/);
+  assert.match(body.innerHTML, /stale/);
+  assert.doesNotMatch(body.innerHTML, /ORCHESTRATOR is actively running/);
+  failure = false;
+  activityPayload.project_id = "other";
+  refresh.click();
+  await flush();
+  assert.match(body.innerHTML, /mismatched project/);
+  assert.doesNotMatch(body.innerHTML, /ORCHESTRATOR is actively running/);
+  activityPayload.project_id = "demo";
+  activityPayload.generated_utc = "2026-12-15T00:30:00Z";
+  refresh.click();
+  await flush();
+  assert.match(body.innerHTML, /Stale briefing received/);
+  activityPayload.generated_utc = "2026-12-15T00:55:00Z";
+  refresh.click();
+  await flush();
+  assert.doesNotMatch(body.innerHTML, /Failed to load/);
+  assert.match(body.innerHTML, /ORCHESTRATOR is actively running/);
+
+  doc.getElementById("btn-activity-close").click();
+  assert.ok(drawer.classList.contains("collapsed"), "Activity drawer should close on × click");
 });
 
 

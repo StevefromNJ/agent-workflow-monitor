@@ -32,10 +32,11 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlparse
 import urllib.error
 import urllib.request
@@ -72,11 +73,67 @@ def _load_or_create_csrf_token() -> str:
 CSRF_TOKEN = _load_or_create_csrf_token()
 
 _CACHE_LOCK = threading.Lock()
-_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE: dict[tuple[Any, ...], tuple[float | None, Future]] = {}
 CACHE_TTL_SEC = 1.5
+_STATUS_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="git-status")
+_STATUS_SLOTS = threading.BoundedSemaphore(12)
+STATUS_TTL_SEC = 5.0
+STATUS_WAIT_SEC = 0.05  # Shared by all worktrees in one dashboard snapshot.
+
+
+def _snapshot_future(key: tuple[Any, ...], collect: Callable[[], Any], ttl: float, *, background: bool = False) -> Future:
+    """Share in-flight reads without holding the cache lock across I/O or waits."""
+    with _CACHE_LOCK:
+        now = time.monotonic()
+        entry = _CACHE.get(key)
+        if entry and (entry[0] is None or now < entry[0]):
+            return entry[1]
+        if len(_CACHE) >= 256:
+            for old_key, (expiry, _) in list(_CACHE.items()):
+                if expiry is not None and (now >= expiry or len(_CACHE) >= 256):
+                    del _CACHE[old_key]
+        future = Future()
+        if background and not _STATUS_SLOTS.acquire(blocking=False):
+            future.set_result(None)  # Saturated: unknown, never clean.
+            return future
+        _CACHE[key] = (None, future)
+
+    def run() -> None:
+        try:
+            result = collect()
+        except BaseException as exc:
+            with _CACHE_LOCK:
+                if _CACHE.get(key) == (None, future):
+                    del _CACHE[key]
+            future.set_exception(exc)
+        else:
+            with _CACHE_LOCK:
+                # A reset during collection may have cleared or replaced this flight.
+                if _CACHE.get(key) == (None, future):
+                    if ttl > 0:
+                        _CACHE[key] = (time.monotonic() + ttl, future)
+                    else:
+                        del _CACHE[key]
+            future.set_result(result)
+        finally:
+            if background:
+                _STATUS_SLOTS.release()
+
+    if background:
+        try:
+            _STATUS_POOL.submit(run)
+        except RuntimeError:  # Shutting down; don't leave waiters or a slot stranded.
+            _STATUS_SLOTS.release()
+            future.set_result(None)
+            with _CACHE_LOCK:
+                if _CACHE.get(key) == (None, future):
+                    del _CACHE[key]
+    else:
+        run()
+    return future
 
 _PR_CACHE_LOCK = threading.Lock()
-_PR_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_PR_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 PR_CACHE_TTL_SEC = 25.0
 
 _USAGE_CACHE_LOCK = threading.Lock()
@@ -277,7 +334,7 @@ _LOG_TAIL_CACHE: dict[tuple[str, int, int, int], str] = {}
 _LOG_TAIL_CACHE_MAX = 64
 
 _PR_SPEC_CACHE_LOCK = threading.Lock()
-_PR_SPEC_CACHE: dict[tuple[str, str, str], str] = {}
+_PR_SPEC_CACHE: dict[tuple[str, str, str, str], str] = {}
 _PR_SPEC_CACHE_MAX = 128
 
 _CPU_SAMPLE_LOCK = threading.Lock()
@@ -399,7 +456,7 @@ OUTPUT_TRUNCATED_RE = re.compile(
 )
 WIP_COMMIT_RE = re.compile(r"^WIP(?:\s*[:\-(\[]|\b)", re.I)
 MERGE_BRANCH_SUBJECT_RE = re.compile(
-    r"^Merge\s+(?:branch\s+|[^\s'\"]+\s+\()?['\"]?([^\s'\"()]+)['\"]?\)?\s+into\s+",
+    r"^Merge\s+(?:branch\s+|[^\s'\"]+\s+\()?['\"]?([^\s'\"()]+)['\"]?\)?(?:\s+into\s+|$)",
     re.I,
 )
 RUNTIME_LINE_RE = re.compile(
@@ -413,10 +470,12 @@ TICKET_ID_RE = re.compile(r"^[A-Z]{2,10}-\d+[A-Z0-9-]*$")
 VERSION_DIR_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$")
 
 
-def run_cmd(cmd: list[str], timeout: float = 4.0, *, env: dict[str, str] | None = None) -> str:
+def _command_output(cmd: list[str], timeout: float = 4.0, *, env: dict[str, str] | None = None) -> str | None:
+    """Distinguish empty Git stdout from a timeout, spawn error or failed exit."""
     try:
         run_env: dict[str, str] | None = env
-        if cmd and os.path.basename(str(cmd[0])).lower() in ("git", "git.exe"):
+        is_git = bool(cmd and os.path.basename(str(cmd[0])).lower() in ("git", "git.exe"))
+        if is_git:
             run_env = dict(os.environ if run_env is None else run_env)
             run_env["GIT_OPTIONAL_LOCKS"] = "0"
         proc = subprocess.run(
@@ -428,9 +487,14 @@ def run_cmd(cmd: list[str], timeout: float = 4.0, *, env: dict[str, str] | None 
             check=False,
             env=run_env,
         )
-        return proc.stdout or ""
-    except Exception:
-        return ""
+        # Non-Git callers historically consume diagnostic output even on failure.
+        return proc.stdout if proc.returncode == 0 or not is_git else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def run_cmd(cmd: list[str], timeout: float = 4.0, *, env: dict[str, str] | None = None) -> str:
+    return _command_output(cmd, timeout, env=env) or ""
 
 
 def safe_read_json(path: Path) -> Any:
@@ -769,7 +833,9 @@ def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
     """
     key = str(project_dir.resolve())
     orch_tools = project_dir / "tools" / "orchestrator"
-    required = ("common.py", "build_ticket_brief.py", "dispatch.py")
+    required = ("common.py", "build_ticket_brief.py", "dispatch.py") + tuple(
+        name for name in ("watchdog.py", "run_history.py") if (orch_tools / name).is_file()
+    )
     sig_items: list[tuple[str, int, int]] = []
     for name in required:
         try:
@@ -792,7 +858,7 @@ def load_orchestrator_modules(project_dir: Path) -> dict[str, Any] | None:
         # Temporarily prepend orch_tools so intra-toolkit imports resolve for this project
         orch_str = str(orch_tools)
         saved_sys_path = list(sys.path)
-        saved_modules = {m: sys.modules.get(m) for m in ("common", "build_ticket_brief", "dispatch", "watchdog")}
+        saved_modules = {m: sys.modules.get(m) for m in ("common", "build_ticket_brief", "dispatch", "watchdog", "run_history")}
         try:
             for m in list(saved_modules):
                 sys.modules.pop(m, None)
@@ -2228,7 +2294,7 @@ def _fetch_pr_product_spec_text(
 ) -> str:
     rel = f"docs/specs/{version}.md"
     sha_clean = (head_sha or "").strip()
-    cache_key = ((slug or (str(project_dir.resolve()) if project_dir and project_dir.is_dir() else "")).lower(), version, sha_clean)
+    cache_key = ((slug or "").lower(), str(project_dir.resolve()) if project_dir else "", version, sha_clean)
     if sha_clean:
         with _PR_SPEC_CACHE_LOCK:
             cached_text = _PR_SPEC_CACHE.get(cache_key)
@@ -2290,14 +2356,18 @@ def fetch_github_spec_prs(
     github_slug: str | None = None,
 ) -> dict[str, Any]:
     """Poll GitHub via `gh pr list --state open` for open versions & `vX.Y.Z-spec` PRs."""
-    now = time.time()
     slug = (github_slug or "").strip() or (_parse_github_slug(project_dir) if project_dir and project_dir.is_dir() else None)
-    key = (slug or (str(project_dir.resolve()) if project_dir else "unknown")).lower()
+    key = ((slug or "").lower(), str(project_dir.resolve()) if project_dir else "")
     if not force_refresh:
         with _PR_CACHE_LOCK:
             cached = _PR_CACHE.get(key)
-            if cached and (now - cached[0]) < PR_CACHE_TTL_SEC:
-                return _annotate_prs_with_pipeline_state(cached[1], orch_dir)
+        if cached and time.monotonic() - cached[0] < PR_CACHE_TTL_SEC:
+            return _annotate_prs_with_pipeline_state(cached[1], orch_dir)
+    raw = _snapshot_future(("prs", *key), lambda: _poll_github_prs(project_dir, slug, key), 0).result()
+    return _annotate_prs_with_pipeline_state(raw, orch_dir)
+
+
+def _poll_github_prs(project_dir: Path | None, slug: str | None, key: tuple[str, str]) -> dict[str, Any]:
 
     if not slug:
         res = {
@@ -2309,7 +2379,7 @@ def fetch_github_spec_prs(
             "error": "No GitHub origin remote",
         }
         with _PR_CACHE_LOCK:
-            _PR_CACHE[key] = (now, res)
+            _PR_CACHE[key] = (time.monotonic(), res)
         return res
 
     gh_bin = shutil.which("gh")
@@ -2323,7 +2393,7 @@ def fetch_github_spec_prs(
             "error": "gh CLI not found",
         }
         with _PR_CACHE_LOCK:
-            _PR_CACHE[key] = (now, res)
+            _PR_CACHE[key] = (time.monotonic(), res)
         return res
 
     raw = run_cmd(
@@ -2407,7 +2477,7 @@ def fetch_github_spec_prs(
             fallback = dict(prev_cached[1])
             fallback["checked_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             fallback["error"] = err
-            return _annotate_prs_with_pipeline_state(fallback, orch_dir)
+            return fallback
 
     res = {
         "checked_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -2418,8 +2488,8 @@ def fetch_github_spec_prs(
         "error": err,
     }
     with _PR_CACHE_LOCK:
-        _PR_CACHE[key] = (now, res)
-    return _annotate_prs_with_pipeline_state(res, orch_dir)
+        _PR_CACHE[key] = (time.monotonic(), res)
+    return res
 
 
 def _annotate_prs_with_pipeline_state(payload: dict[str, Any], orch_dir: Path | None) -> dict[str, Any]:
@@ -2452,15 +2522,9 @@ def _annotate_prs_with_pipeline_state(payload: dict[str, Any], orch_dir: Path | 
 
 def _get_cached_github_prs(project_dir: Path, orch_dir: Path) -> dict[str, Any]:
     slug = _parse_github_slug(project_dir) if project_dir.is_dir() else None
-    keys = [str(project_dir.resolve()).lower()]
-    if slug:
-        keys.insert(0, slug.lower())
-    cached = None
+    key = ((slug or "").lower(), str(project_dir.resolve()))
     with _PR_CACHE_LOCK:
-        for k in keys:
-            if k in _PR_CACHE:
-                cached = _PR_CACHE[k]
-                break
+        cached = _PR_CACHE.get(key)
     if cached:
         return _annotate_prs_with_pipeline_state(cached[1], orch_dir)
     return {"checked_utc": None, "repo": slug, "prs": [], "error": ""}
@@ -3373,6 +3437,30 @@ def _role_keys_for_stage(
     return keys
 
 
+def _reset_dispatches(orch_dir: Path, version: str, stage_id: str) -> list[dict[str, Any]]:
+    """Capture identifiers before either the toolkit or fallback removes the logs."""
+    records = []
+    for sid in _stage_reset_id_set(stage_id, version):
+        active = safe_read_json(orch_dir / "active" / f"{sid}.json")
+        if not isinstance(active, dict) or not _meta_matches_version(active, version):
+            active = {}
+        for path in (orch_dir / version).glob(f"{sid}*.log"):
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                run = parse_log_metadata(path, orch_dir)
+            except OSError:
+                continue
+            if run["ticket_id"] != sid:
+                continue
+            record = {k: run[k] for k in ("ticket_id", "run_id", "dispatch_utc", "rel_path", "exit_code", "attempt")}
+            act = active if active.get("run_id") == run["run_id"] else {}
+            prompt = _remediation_prompt(orch_dir, version, sid, run, exact=True)
+            record.update(_remediation_lineage(sid, act, [run], prompt))
+            records.append(record)
+    return records
+
+
 def _reset_stage_fallback(
     project_dir: Path,
     orch_dir: Path,
@@ -3565,11 +3653,21 @@ def run_stage_action(
     if not stage_id or not re.fullmatch(r"[A-Za-z0-9._-]+", stage_id):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid stage_id: {stage_id}"}
 
+    post_stage = match_post_impl_stage(stage_id.replace("_", "-"), version)
+    if post_stage:
+        stage_id = post_stage
+
     if action == "reset":
         reset_key = (str(orch_dir.resolve()), version, stage_id)
         with _LAUNCH_LOCK:
             _RESETTING_STAGES.add(reset_key)
         try:
+            # Keep a durable fence even if the toolkit deletes all logs for a
+            # remediation. A missing reset ticket is not a successful retry.
+            reset_dir = orch_dir / version / ".monitor-resets"
+            reset_dir.mkdir(parents=True, exist_ok=True)
+            (reset_dir / f"{stage_id}.reset").touch()
+            dispatches = _reset_dispatches(orch_dir, version, stage_id)
             proc: subprocess.CompletedProcess[str] | None = None
             try:
                 proc = subprocess.run(
@@ -3612,6 +3710,18 @@ def run_stage_action(
                 data["cleared_overrides"] = sorted(set((data.get("cleared_overrides") or []) + (fb.get("cleared_overrides") or [])))
             data["reset"] = True
             data["action"] = "reset"
+            # History is separate from live dispatch logs and never participates in gating.
+            removed = [r for r in dispatches if not (orch_dir / r["rel_path"]).exists()]
+            if removed:
+                utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                try:
+                    history = orch_dir / version / "monitor-resets.jsonl"
+                    history.parent.mkdir(parents=True, exist_ok=True)
+                    with history.open("a", encoding="utf-8") as fh:
+                        for r in removed:
+                            fh.write(json.dumps({**r, "reset_utc": utc, "stage": stage_id}) + "\n")
+                except OSError as exc:
+                    data["history_warning"] = f"Could not record reset history: {exc}"
             with _CACHE_LOCK:
                 _CACHE.clear()
             if stage_id in PRIMARY_AUTO_START_STAGES and stage_id != "PRODUCT-MANAGER":
@@ -3711,6 +3821,19 @@ def run_stage_action(
             "version": version,
         }
 
+    # Recollect outside the launch lock. Neither the UI cache nor a watcher
+    # decision is authorization to start (or resume) a review/release.
+    gate = None
+    if post_stage:
+        try:
+            evidence = _handoff_files(orch_dir, version)
+            state = collect_state(project_dir, project_dir.name, [], requested_version=version,
+                                  explicit_orch_rel=str(orch_dir.resolve()), fresh=True)
+            if state["project"]["version"] == version:
+                gate = next((n for n in state["nodes"] if n["kind"] == "milestone" and n["id"] == stage_id), None)
+        except Exception:
+            return HTTPStatus.CONFLICT, {"error": f"Cannot verify prerequisites for {stage_id}"}
+
     with _LAUNCH_LOCK:
         live_pid = _find_live_stage_pid(orch_dir, version, stage_id, project_dir=project_dir, check_ps=False)
         if live_pid is not None:
@@ -3721,6 +3844,22 @@ def run_stage_action(
                 "stage": stage_id,
                 "version": version,
             }
+
+        if post_stage:
+            try:
+                valid = (
+                    gate and gate["prereqs_met"] and gate["status"] in ("ready", "failed")
+                    and (not branch or branch == gate["launch_branch"])
+                    and not any(key[:2] == (str(orch_dir.resolve()), version) for key in _RESETTING_STAGES)
+                    and run_cmd(["git", "-C", str(project_dir), "rev-parse", "--verify",
+                                 f"refs/heads/{version}-impl"]).strip() == gate["integration_sha"]
+                    and evidence == _handoff_files(orch_dir, version)
+                )
+            except OSError:
+                valid = False
+            if not valid:
+                return HTTPStatus.CONFLICT, {"error": f"{stage_id}: current integration or prerequisites not verified"}
+            branch = gate["launch_branch"]
 
         # Only persist/forward model overrides when they actually differ from the role's current default
         if role and req_cfg:
@@ -3761,6 +3900,9 @@ def run_stage_action(
             if thinking:
                 cmd.extend(["--thinking", thinking])
 
+        child_env = _remediation_pass_child_env(stage_id)
+        if gate:
+            child_env["WORKFLOW_INTEGRATION_SHA"] = gate["integration_sha"]
         runner_log = ver_dir / f"stage-action-{stage_id}.log"
         fh = runner_log.open("a", encoding="utf-8")
         try:
@@ -3770,7 +3912,7 @@ def run_stage_action(
                 stdin=subprocess.DEVNULL,
                 stdout=fh,
                 stderr=subprocess.STDOUT,
-                env=_remediation_pass_child_env(stage_id),
+                env=child_env,
                 start_new_session=True,
                 close_fds=True,
             )
@@ -4604,10 +4746,26 @@ def set_stage_remediation_passes(stage_id: str, passes: Any) -> tuple[int, dict[
     return HTTPStatus.OK, get_automation_snapshot()
 
 
+def _handoff_files(orch_dir: Path, version: str) -> dict[Path, tuple[int, int]]:
+    """Detect a concurrent dispatch, exit or reset during the launch check."""
+    root = orch_dir / version
+    files = {}
+    for folder, pattern in ((root, "*.log"), (root, "*.json"), (root / "rechecks", "*.log"), (root / ".monitor-resets", "*.reset"),
+                            (orch_dir / "active", "*.json")):
+        for path in folder.glob(pattern):
+            if not path.name.startswith("stage-action-"):
+                stat = path.stat()
+                files[path] = (stat.st_mtime_ns, stat.st_size)
+    return files
+
+
 def _compute_post_exec_dep_sig(node: dict[str, Any], by_id: dict[str, dict[str, Any]], version: str) -> str:
-    deps = sorted(str(d) for d in (node.get("depends_on") or []))
-    dep_parts: list[str] = []
-    for d in deps:
+    deps = set(node.get("depends_on") or [])
+    deps.update(tid for tid, n in by_id.items() if n.get("kind") == "ticket")
+    if "CODE-REVIEW" in deps:
+        deps.update(by_id["CODE-REVIEW"].get("depends_on") or [])
+    dep_parts = [node.get("integration_sha") or version]
+    for d in sorted(deps):
         dn = by_id.get(d) or {}
         d_runs = dn.get("runs") or []
         last_r = d_runs[-1] if d_runs else {}
@@ -4748,6 +4906,7 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                         local_cloned=True,
                         project_name_override=proj.get("name"),
                         github_url=str(proj.get("github_url") or ""),
+                        fresh=True,
                     )
                     # Guard: on GitHub-backed repos, closed/stale local version dirs must NOT evaluate an active PR's state
                     if str((st.get("project") or {}).get("version") or "") != version:
@@ -4758,14 +4917,12 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                     by_id = {n["id"]: n for n in (st.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
                     for sid in post_auto:
                         node = by_id.get(sid)
-                        if not node or node.get("status") != "ready" or node.get("runs"):
+                        if not node or not node.get("prereqs_met") or node.get("status") != "ready" or node.get("runs"):
                             continue
                         if _find_live_stage_pid(o_dir, version, sid, project_dir=p_dir) is not None:
                             continue
                         dep_sig = _compute_post_exec_dep_sig(node, by_id, version)
-                        target_br = branch if sid == "RELEASE-LOCK" else str(node.get("branch") or f"{version}-impl")
-                        if target_br in ("main", "master"):
-                            target_br = branch or f"{version}-spec"
+                        target_br = node["launch_branch"]
                         candidates.append(
                             (
                                 sid,
@@ -4975,11 +5132,16 @@ def _default_overseer_state(version: str = "", project_id: str = "") -> dict[str
         "last_turn_trigger": "",
         "last_verdict": "",
         "last_summary": "",
+        "last_success_verdict": "",
+        "last_success_utc": None,
+        "rate_limit_count": 0,
+        "retry_after_ts": 0.0,
         "session_file": "",
         "turn_count": 0,
         "intervention_count": 0,
         "delegation_count": 0,
         "seen_anomalies": {},
+        "anomaly_retry_ts": {},
         "busy": False,
         "pid": None,
         "pgid": None,
@@ -5154,8 +5316,7 @@ def _is_release_lock_completed(
     if isinstance(state_payload, dict):
         for n in (state_payload.get("nodes") or []):
             if isinstance(n, dict) and n.get("id") == "RELEASE-LOCK":
-                if str(n.get("status") or "").lower() in ("completed", "merged"):
-                    return True
+                return str(n.get("status") or "").lower() in ("completed", "merged")
     if isinstance(pstate, dict):
         stages = pstate.get("stages") or {}
         rel = stages.get("RELEASE-LOCK") if isinstance(stages, dict) else None
@@ -5164,16 +5325,33 @@ def _is_release_lock_completed(
     return False
 
 
-def _parse_overseer_verdict(reply_text: str) -> tuple[str, str]:
-    """Extract structured Verdict and Observation summary from an Overseer turn response."""
-    verdict = "HEALTHY"
+def _overseer_rate_limited(text: str) -> bool:
+    return bool(re.search(
+        r"(?im)^\s*(?:error[: ]+)?(?:(?:HTTP(?:/\S+)?\s+|status(?: code)?[ :=]+)?429\b"
+        r"|too many requests\b|rate limit exceeded\b)", text,
+    ))
+
+
+def _parse_overseer_verdict(
+    reply_text: str, exit_code: int | None = 0, *, cancelled: bool = False, error: str = "",
+) -> tuple[str, str]:
+    """A report is authoritative only after a successful invocation."""
+    if cancelled or exit_code in (-2, -9, -15):
+        return "CANCELLED", f"Overseer turn cancelled (exit {exit_code})."
+    if _overseer_rate_limited(reply_text + "\n" + error):
+        return "FAILED", "Overseer provider rate limited (HTTP 429)."
+    if error or exit_code != 0:
+        return "FAILED", error[:260] or f"Overseer exited with code {exit_code}."
+    if re.search(r"(?im)^\s*(?:error:|HTTP(?:/\S+)?\s+[45]\d\d\b|[45]\d\d:|error invoking overseer:)", reply_text):
+        return "FAILED", "Overseer transport error: " + reply_text[-220:]
     m_v = re.search(
-        r"\*\*Verdict:\*\*\s*`?(HEALTHY|INTERVENED|DELEGATED|ESCALATED|READY_TO_SLEEP)`?",
+        r"\*\*Verdict:\*\*[ \t]*`?(HEALTHY|INTERVENED|DELEGATED|ESCALATED|READY_TO_SLEEP)\b`?",
         reply_text,
         re.IGNORECASE,
     )
-    if m_v:
-        verdict = m_v.group(1).upper()
+    if not m_v:
+        return "UNPARSEABLE", "Overseer returned no recognized verdict."
+    verdict = m_v.group(1).upper()
     summary = ""
     m_obs = re.search(r"\*\*Observation:\*\*\s*(.+)", reply_text)
     if m_obs:
@@ -5187,6 +5365,126 @@ def _parse_overseer_verdict(reply_text: str) -> tuple[str, str]:
     if len(summary) > 260:
         summary = summary[:257] + "..."
     return verdict, summary
+
+
+def _finish_overseer_turn(
+    orch_dir: Path, version: str, st: dict[str, Any], rc: int | None, error: str = "",
+) -> None:
+    """Commit the turn once, under _OVERSEER_LOCK, including interrupted turns after restart."""
+    text = safe_read_tail(_overseer_dir(orch_dir, version) / "current-turn.log", max_lines=500).strip()
+    verdict, summary = _parse_overseer_verdict(text, rc, cancelled=bool(st.pop("cancel_requested", False)), error=error)
+    now = time.time()
+    utc = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    anomalies = st.pop("active_anomalies", [])
+    trigger = st.get("active_trigger", "")
+    model = st.pop("active_model", "")
+    st.update(
+        status="sleeping" if st.get("status") == "sleeping" else "awake",
+        busy=False, pid=None, pgid=None, proc_start_ticks=None, active_trigger="",
+        last_turn_utc=utc, last_turn_trigger=trigger, last_verdict=verdict, last_summary=summary,
+        turn_count=int(st.get("turn_count") or 0) + 1, last_error="", retry_after_ts=0.0,
+    )
+    if verdict in ("FAILED", "CANCELLED", "UNPARSEABLE"):
+        st["last_error"] = summary
+        if verdict == "FAILED" and _overseer_rate_limited(text + "\n" + error):
+            count = min(5, int(st.get("rate_limit_count") or 0) + 1)
+            st["rate_limit_count"] = count
+            delay = OVERSEER_ANOMALY_COOLDOWN_SEC * 2 ** (count - 1)
+            retry = re.search(r"(?im)\bretry-after:\s*(\d{1,8})", text)
+            st["retry_after_ts"] = now + max(delay, int(retry[1]) if retry else 0)
+        elif anomalies:
+            # Suppress only the failed inspection's incidents, never a new critical alert.
+            st["anomaly_retry_ts"].update({
+                a["key"]: now + OVERSEER_ANOMALY_COOLDOWN_SEC for a in anomalies if a.get("key")
+            })
+    else:
+        st.update(last_success_utc=utc, last_success_verdict=verdict, rate_limit_count=0)
+        st["seen_anomalies"].update({a["key"]: now for a in anomalies if a.get("key")})
+        if verdict in ("INTERVENED", "DELEGATED"):
+            st["intervention_count"] += 1
+        if verdict == "DELEGATED":
+            st["delegation_count"] += 1
+    _write_overseer_state(orch_dir, version, st)
+    _append_overseer_journal(orch_dir, version, {
+        "type": "turn", "utc": utc, "trigger": trigger, "verdict": verdict, "exit_code": rc,
+        "model": model, "anomalies": [a.get("summary") for a in anomalies[:5]],
+        "summary": summary, "output_tail": text[-1200:],
+    })
+
+
+def _overseer_process_start(pid: int) -> str | None:
+    """Linux PID reuse guard; a zombie cannot be running a turn."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        return "dead" if fields[0] in ("Z", "X") else fields[19]
+    except (OSError, IndexError, UnicodeError):
+        return None
+
+
+def _overseer_claim_log(path: Path) -> Any:
+    # The child inherits this lease on stdout, even if the monitor exits before publishing its PID.
+    fh = path.open("a", encoding="utf-8", buffering=1)
+    try:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except BlockingIOError:
+        fh.close()
+        return None
+    except Exception:
+        fh.close()
+        raise
+
+
+def _overseer_busy(orch_dir: Path, version: str, st: dict[str, Any]) -> bool:
+    """Shared locked check for heartbeat, manual triggers, cancellation and snapshots."""
+    key = (str(orch_dir.resolve()), version)
+    if (_OVERSEER_ACTIVE.get(key) or {}).get("busy"):
+        return True
+    if not st.get("busy") and st.get("status") != "intervening":
+        return False
+    pid = st.get("pid")
+    if isinstance(pid, int) and pid > 0 and pid_alive(pid):
+        start = _overseer_process_start(pid)
+        expected = st.get("proc_start_ticks")
+        if start != "dead" and (not start or not expected or start == str(expected)):
+            return True
+    lease = _overseer_claim_log(_overseer_dir(orch_dir, version) / "current-turn.log")
+    if lease is None:
+        return True
+    with lease:
+        _finish_overseer_turn(orch_dir, version, st, None, "Monitor restarted; Overseer exit status unavailable.")
+    return False
+
+
+def _cancel_overseer_turn(orch_dir: Path, version: str, st: dict[str, Any]) -> bool:
+    if not _overseer_busy(orch_dir, version, st):
+        return False
+    rec = _OVERSEER_ACTIVE.get((str(orch_dir.resolve()), version))
+    pid = st.get("pid")
+    if rec:
+        rec["cancel_requested"] = True
+        pid = rec.get("pid")
+    else:
+        # Only terminate a recovered session leader with a matching process identity.
+        if not pid or st.get("pgid") != pid:
+            return False
+        if st.get("proc_start_ticks"):
+            if _overseer_process_start(pid) != str(st["proc_start_ticks"]):
+                return False
+        else:
+            try:
+                argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                session = st.get("session_file")
+                if not session or argv[argv.index(b"--session") + 1] != os.fsencode(session):
+                    return False
+            except (OSError, ValueError, IndexError):
+                return False
+    if pid and not _terminate_pgid_or_pid(pid if st.get("pgid") == pid else None, pid):
+        return False
+    st["cancel_requested"] = True
+    return True
 
 
 def wake_overseer(
@@ -5255,21 +5553,11 @@ def sleep_overseer(
     if not version or not VERSION_DIR_RE.match(version):
         return _default_overseer_state(version=version)
     now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    key = (str(orch_dir.resolve()), version)
     with _OVERSEER_LOCK:
-        rec = _OVERSEER_ACTIVE.get(key)
-        if rec and rec.get("busy"):
-            _terminate_pgid_or_pid(rec.get("pgid"), rec.get("pid"))
-            rec["busy"] = False
-            rec["pid"] = None
-            rec["pgid"] = None
         st = _read_overseer_state(orch_dir, version)
+        _cancel_overseer_turn(orch_dir, version, st)
         was_sleeping = st.get("status") == "sleeping"
         st["status"] = "sleeping"
-        st["busy"] = False
-        st["pid"] = None
-        st["pgid"] = None
-        st["active_trigger"] = ""
         st["slept_utc"] = now_utc
         st["slept_reason"] = reason
         if release_lock_completed is not None:
@@ -5293,6 +5581,54 @@ def sleep_overseer(
     with _CACHE_LOCK:
         _CACHE.clear()
     return st
+
+
+def _overseer_watchdog_incidents(
+    alerts: list[str], nodes: list[dict[str, Any]], version: str,
+) -> list[dict[str, Any]]:
+    """Watchdog lines are newest first. Ignore diagnostic continuations and superseded runs."""
+    by_id = {str(n.get("id")): n for n in nodes}
+    incidents: dict[str, dict[str, Any]] = {}
+    resolved: set[str] = set()
+    for raw in alerts[:20]:
+        line = str(raw).strip()
+        match = re.match(r"(?:(\d{4}-\d\d-\d\dT\S+)\s+)?(?:===\s+)?([\w:-]+)", line)
+        if not match:
+            continue
+        stamp, code = match.groups()
+        code = code.upper()
+        if not any(tok in code for tok in ("ALERT_PATTERN", "STALL", "CRASH", "DEAD", "KILL", "DISK_LOW",
+                                          "LOW_DISK", "ACP_ENV_BLOCKER", "TIMEOUT", "STALE_GIT_LOCK")):
+            continue
+        fields = dict(re.findall(r"\b(ticket(?:_id)?|run(?:_id)?|log|probe|version)=([^\s]+)", line))
+        if fields.get("version", version) != version:
+            continue
+        ticket = fields.get("ticket") or fields.get("ticket_id") or "WATCHDOG"
+        node = by_id.get(ticket, {})
+        if node.get("status") in ("completed", "merged") or node.get("stopped_by_user"):
+            continue
+        latest = (node.get("runs") or [{}])[-1]
+        current = (node.get("live") or {}).get("run_id") or node.get("run_id") or latest.get("run_id")
+        run = fields.get("run_id") or fields.get("run") or Path(fields.get("log", "")).stem
+        if run and current and run != current:
+            continue
+        if stamp and (parse_iso_utc(stamp) or float("inf")) < (parse_iso_utc(latest.get("dispatch_utc")) or 0):
+            continue
+        kind = re.sub(r"_(RESOLVED|CLEARED|RECOVERED)$", "", code).removesuffix("_DETECTED")
+        if fields.get("probe"):
+            kind += ":" + fields["probe"]
+        key = f"watchdog_alert:{run or current or version}:{ticket}:{kind}"
+        if key in incidents or key in resolved:
+            continue
+        if re.search(r"(?:_|\b)(RESOLVED|CLEARED|RECOVERED)\b", code) or re.search(r"\bresolved=true\b", line, re.I):
+            resolved.add(key)
+            continue
+        critical = any(tok in code for tok in ("CRASH", "DEAD", "KILL", "LOW_DISK", "DISK_LOW", "ACP_ENV_BLOCKER", "OOM", "ENOSPC"))
+        incidents[key] = {
+            "key": key, "kind": "watchdog_alert", "severity": "critical" if critical else "warning",
+            "stage_id": ticket, "summary": f"Watchdog alert: {line[:180]}",
+        }
+    return list(incidents.values())
 
 
 def detect_overseer_anomalies(
@@ -5333,9 +5669,8 @@ def detect_overseer_anomalies(
                     "summary": f"Stage {nid} is marked running but pid={live_pid} is no longer alive.",
                 })
             elif idle_sec >= OVERSEER_STALL_IDLE_SEC:
-                bucket = int(idle_sec // OVERSEER_STALL_IDLE_SEC)
                 anomalies.append({
-                    "key": f"stalled_stage:{nid}:{bucket}",
+                    "key": f"stalled_stage:{nid}:{run_sig}",
                     "kind": "stalled_stage",
                     "severity": "warning",
                     "stage_id": nid,
@@ -5366,7 +5701,7 @@ def detect_overseer_anomalies(
                 first_seen = _OVERSEER_READY_SINCE.setdefault(ready_key, now)
             if (now - first_seen) >= OVERSEER_HANDOFF_GRACE_SEC:
                 anomalies.append({
-                    "key": f"missed_handoff:{nid}:{int(first_seen)}",
+                    "key": f"missed_handoff:{nid}",
                     "kind": "missed_handoff",
                     "severity": "warning",
                     "stage_id": nid,
@@ -5386,20 +5721,7 @@ def detect_overseer_anomalies(
             "summary": f"Watchdog unhealthy while pipeline stages are active: {wd_health.get('reason') or wd_health.get('status')}.",
         })
 
-    alerts = state_payload.get("alerts") or []
-    if alerts:
-        latest_alert = str(alerts[0]).strip()
-        if latest_alert and any(
-            tok in latest_alert.upper()
-            for tok in ("ALERT_PATTERN", "STALL", "CRASH", "DEAD", "KILL", "DISK_LOW", "ACP_ENV_BLOCKER", "TIMEOUT")
-        ):
-            anomalies.append({
-                "key": f"watchdog_alert:{hashlib.sha1(latest_alert.encode('utf-8')).hexdigest()[:12]}",
-                "kind": "watchdog_alert",
-                "severity": "warning",
-                "stage_id": "WATCHDOG",
-                "summary": f"Watchdog alert: {latest_alert[:180]}",
-            })
+    anomalies.extend(_overseer_watchdog_incidents(state_payload.get("alerts") or [], nodes, version))
 
     release_done = _is_release_lock_completed(state_payload, state_payload.get("pipeline_state"))
     if release_done and isinstance(pr_merge_info, dict) and pr_merge_info.get("checked") and not pr_merge_info.get("merged"):
@@ -5411,7 +5733,7 @@ def detect_overseer_anomalies(
             "summary": f"RELEASE-LOCK completed for {version}, but GitHub PR is still {pr_merge_info.get('state') or 'OPEN'} (not merged).",
         })
 
-    return anomalies
+    return sorted(anomalies, key=lambda a: a["severity"] != "critical")
 
 
 def _build_overseer_turn_prompt(
@@ -5498,13 +5820,16 @@ def trigger_overseer_turn(
     ov_cfg, rem_cfg = _resolve_overseer_models(project_dir, orch_dir, version)
 
     with _OVERSEER_LOCK:
-        cur = _OVERSEER_ACTIVE.get(key)
-        if cur and cur.get("busy"):
-            return HTTPStatus.CONFLICT, {"error": f"Overseer is already running a turn for {version}."}
-
         odir = _overseer_dir(orch_dir, version)
         odir.mkdir(parents=True, exist_ok=True)
         st = _read_overseer_state(orch_dir, version, project_id=project_id)
+        if _overseer_busy(orch_dir, version, st):
+            return HTTPStatus.CONFLICT, {"error": f"Overseer is already running a turn for {version}."}
+        automatic = trigger.startswith("anomaly:") or trigger == "periodic_health_check"
+        if automatic and st.get("status") == "sleeping":
+            return HTTPStatus.CONFLICT, {"error": "Overseer is sleeping."}
+        if time.time() < st["retry_after_ts"]:
+            return HTTPStatus.TOO_MANY_REQUESTS, {"error": "Overseer retry deferred.", "retry_after_ts": st["retry_after_ts"]}
         if st.get("status") == "sleeping":
             now_wake = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             st["woken_utc"] = st.get("woken_utc") or now_wake
@@ -5521,29 +5846,87 @@ def trigger_overseer_turn(
         else:
             session_file = Path(session_file_str)
 
+        cmd = _overseer_command(project_id, project_dir, orch_dir, version, trigger, anomalies_list,
+                                state_payload, pr_merge_info, st, ov_cfg, rem_cfg, session_file, is_first_turn)
         turn_log = odir / "current-turn.log"
-        turn_log.write_text("", encoding="utf-8")
+        fh = _overseer_claim_log(turn_log)
+        if fh is None:
+            return HTTPStatus.CONFLICT, {"error": "Overseer turn log is in use."}
         started_ts = time.time()
-        st["status"] = "intervening"
-        st["busy"] = True
-        st["active_trigger"] = trigger
-        st["turn_started_ts"] = started_ts
-        st["log_file"] = str(turn_log)
-        st["last_error"] = ""
-        _write_overseer_state(orch_dir, version, st)
-
-        active_rec: dict[str, Any] = {
-            "busy": True,
-            "pid": None,
-            "pgid": None,
-            "log_file": str(turn_log),
-            "started_ts": started_ts,
-            "trigger": trigger,
-            "model_cfg": dict(ov_cfg),
-            "remediator_cfg": dict(rem_cfg),
-        }
+        st.update(
+            status="intervening", busy=True, pid=None, pgid=None, proc_start_ticks=None,
+            active_trigger=trigger, turn_started_ts=started_ts, log_file=str(turn_log), last_error="",
+            active_anomalies=anomalies_list, cancel_requested=False,
+            active_model=f"{ov_cfg['provider']}/{ov_cfg['model']} ({ov_cfg['thinking']})",
+        )
+        try:
+            fh.truncate(0)
+            _write_overseer_state(orch_dir, version, st)
+        except Exception:
+            fh.close()
+            raise
+        active_rec: dict[str, Any] = {"busy": True, "pid": None, "started_ts": started_ts}
         _OVERSEER_ACTIVE[key] = active_rec
 
+    def _finish(rc: int | None, error: str = "") -> None:
+        with _OVERSEER_LOCK, fh:
+            if _OVERSEER_ACTIVE.get(key) is not active_rec:
+                return
+            _OVERSEER_ACTIVE.pop(key)
+            current = _read_overseer_state(orch_dir, version)
+            if current.get("turn_started_ts") != started_ts:
+                return
+            _finish_overseer_turn(orch_dir, version, current, rc, error)
+        with _CACHE_LOCK:
+            _CACHE.clear()
+
+    def _worker() -> None:
+        rc = None
+        error = ""
+        try:
+            env = _overseer_child_env(ov_cfg, rem_cfg)
+            with _OVERSEER_LOCK:
+                if _OVERSEER_ACTIVE.get(key) is not active_rec or active_rec.get("cancel_requested"):
+                    return
+                current = _read_overseer_state(orch_dir, version)
+                if current.get("turn_started_ts") != started_ts or current.get("cancel_requested"):
+                    return
+                proc = subprocess.Popen(
+                    cmd, cwd=str(project_dir), stdin=subprocess.DEVNULL, stdout=fh,
+                    stderr=subprocess.STDOUT, env=env, start_new_session=True,
+                )
+                active_rec["pid"] = proc.pid
+                current.update(pid=proc.pid, pgid=proc.pid, proc_start_ticks=_overseer_process_start(proc.pid))
+                try:
+                    _write_overseer_state(orch_dir, version, current)
+                except OSError as exc:
+                    # Still reap the child and retain the lease if PID publication fails.
+                    error = str(exc)
+            rc = proc.wait()
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            _finish(rc, error)
+
+    try:
+        threading.Thread(target=_worker, daemon=True).start()
+    except RuntimeError as exc:
+        _finish(None, str(exc))
+        return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
+    with _CACHE_LOCK:
+        _CACHE.clear()
+    return HTTPStatus.OK, {
+        "ok": True, "started": True, "version": version, "trigger": trigger,
+        "model": ov_cfg, "remediator_model": rem_cfg,
+    }
+
+
+def _overseer_command(
+    project_id: str, project_dir: Path, orch_dir: Path, version: str, trigger: str,
+    anomalies_list: list[dict[str, Any]], state_payload: dict[str, Any] | None,
+    pr_merge_info: dict[str, Any] | None, st: dict[str, Any], ov_cfg: dict[str, str],
+    rem_cfg: dict[str, str], session_file: Path, is_first_turn: bool,
+) -> list[str]:
     prompt_msg = _build_overseer_turn_prompt(
         project_id=project_id,
         project_dir=project_dir,
@@ -5604,136 +5987,30 @@ def trigger_overseer_turn(
     if append_sys_prompt:
         cmd.extend(["--append-system-prompt", append_sys_prompt])
     cmd.extend(["--", prompt_msg])
+    return cmd
 
-    def _worker() -> None:
-        env = _clean_pi_child_env()
-        if ov_cfg["provider"] == "antigravity":
-            env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
-            env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
-            env["ANTIGRAVITY_ACP_MODE"] = "auto"
-        if _SERVER_BASE_URL:
-            env["WORKFLOW_MONITOR_URL"] = _SERVER_BASE_URL
-        env["WORKFLOW_CSRF_TOKEN"] = CSRF_TOKEN
-        env["OVERSEER_ESCALATION_PROVIDER"] = rem_cfg["provider"]
-        env["OVERSEER_ESCALATION_MODEL"] = rem_cfg["model"]
-        env["OVERSEER_ESCALATION_THINKING"] = rem_cfg["thinking"]
 
-        rc = -1
-        err_note = ""
-        try:
-            with turn_log.open("w", encoding="utf-8", buffering=1) as fh:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=str(project_dir),
-                    stdin=subprocess.DEVNULL,
-                    stdout=fh,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    start_new_session=True,
-                )
-                with _OVERSEER_LOCK:
-                    active_rec["pid"] = proc.pid
-                    try:
-                        active_rec["pgid"] = os.getpgid(proc.pid)
-                    except OSError:
-                        active_rec["pgid"] = proc.pid
-                    st_live = _read_overseer_state(orch_dir, version, project_id=project_id)
-                    st_live["pid"] = proc.pid
-                    st_live["pgid"] = active_rec["pgid"]
-                    _write_overseer_state(orch_dir, version, st_live)
-                rc = proc.wait()
-        except Exception as exc:
-            err_note = str(exc)
-
-        reply_text = ""
-        if turn_log.is_file():
-            reply_text = turn_log.read_text(encoding="utf-8", errors="replace").strip()
-        if not reply_text and err_note:
-            reply_text = f"Error invoking Overseer: {err_note}"
-        elif not reply_text:
-            reply_text = f"(Overseer exited with code {rc} without text output.)"
-
-        verdict, summary = _parse_overseer_verdict(reply_text)
-        done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        with _OVERSEER_LOCK:
-            st_done = _read_overseer_state(orch_dir, version, project_id=project_id)
-            # Never auto-sleep on turn finish/failure; sleep only happens via explicit Sleep or RELEASE-LOCK+PR-merged gate.
-            if st_done.get("status") != "sleeping":
-                st_done["status"] = "awake"
-            st_done["busy"] = False
-            st_done["pid"] = None
-            st_done["pgid"] = None
-            st_done["active_trigger"] = ""
-            st_done["last_turn_utc"] = done_utc
-            st_done["last_turn_trigger"] = trigger
-            st_done["last_verdict"] = verdict
-            st_done["last_summary"] = summary
-            st_done["turn_count"] = int(st_done.get("turn_count") or 0) + 1
-            if verdict == "INTERVENED":
-                st_done["intervention_count"] = int(st_done.get("intervention_count") or 0) + 1
-            elif verdict == "DELEGATED":
-                st_done["intervention_count"] = int(st_done.get("intervention_count") or 0) + 1
-                st_done["delegation_count"] = int(st_done.get("delegation_count") or 0) + 1
-            st_done["last_error"] = err_note if err_note else ("" if rc == 0 else f"Overseer exited with code {rc}")
-            _write_overseer_state(orch_dir, version, st_done)
-
-            active_rec["busy"] = False
-            active_rec["pid"] = None
-            active_rec["pgid"] = None
-
-            _append_overseer_journal(
-                orch_dir,
-                version,
-                {
-                    "type": "turn",
-                    "utc": done_utc,
-                    "trigger": trigger,
-                    "verdict": verdict,
-                    "exit_code": rc,
-                    "model": f"{ov_cfg['provider']}/{ov_cfg['model']} ({ov_cfg['thinking']})",
-                    "anomalies": [a.get("summary") for a in anomalies_list[:5]],
-                    "summary": summary,
-                    "output_tail": reply_text[-1200:],
-                },
-            )
-        with _CACHE_LOCK:
-            _CACHE.clear()
-
-    t = threading.Thread(target=_worker, daemon=True)
-    t.start()
-    with _CACHE_LOCK:
-        _CACHE.clear()
-    return HTTPStatus.OK, {
-        "ok": True,
-        "started": True,
-        "version": version,
-        "trigger": trigger,
-        "model": ov_cfg,
-        "remediator_model": rem_cfg,
-    }
+def _overseer_child_env(ov_cfg: dict[str, str], rem_cfg: dict[str, str]) -> dict[str, str]:
+    env = _clean_pi_child_env()
+    if ov_cfg["provider"] == "antigravity":
+        env["ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS"] = "1"
+        env["ANTIGRAVITY_ACP_AUTO_APPROVE"] = "1"
+        env["ANTIGRAVITY_ACP_MODE"] = "auto"
+    if _SERVER_BASE_URL:
+        env["WORKFLOW_MONITOR_URL"] = _SERVER_BASE_URL
+    env["WORKFLOW_CSRF_TOKEN"] = CSRF_TOKEN
+    env["OVERSEER_ESCALATION_PROVIDER"] = rem_cfg["provider"]
+    env["OVERSEER_ESCALATION_MODEL"] = rem_cfg["model"]
+    env["OVERSEER_ESCALATION_THINKING"] = rem_cfg["thinking"]
+    return env
 
 
 def stop_overseer_turn(orch_dir: Path, version: str) -> tuple[int, dict[str, Any]]:
     if not version or not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
-    key = (str(orch_dir.resolve()), version)
-    stopped = False
     with _OVERSEER_LOCK:
-        rec = _OVERSEER_ACTIVE.get(key)
-        if rec and rec.get("busy"):
-            stopped = _terminate_pgid_or_pid(rec.get("pgid"), rec.get("pid"))
-            rec["busy"] = False
-            rec["pid"] = None
-            rec["pgid"] = None
         st = _read_overseer_state(orch_dir, version)
-        if st.get("pid"):
-            stopped = _terminate_pgid_or_pid(st.get("pgid"), st.get("pid")) or stopped
-        if st.get("status") == "intervening":
-            st["status"] = "awake"
-        st["busy"] = False
-        st["pid"] = None
-        st["pgid"] = None
-        st["active_trigger"] = ""
+        stopped = _cancel_overseer_turn(orch_dir, version, st)
         _write_overseer_state(orch_dir, version, st)
     with _CACHE_LOCK:
         _CACHE.clear()
@@ -5743,12 +6020,15 @@ def stop_overseer_turn(orch_dir: Path, version: str) -> tuple[int, dict[str, Any
 def reset_overseer_state(orch_dir: Path, version: str) -> tuple[int, dict[str, Any]]:
     if not version or not VERSION_DIR_RE.match(version):
         return HTTPStatus.BAD_REQUEST, {"error": f"Invalid version: {version}"}
-    stop_overseer_turn(orch_dir, version)
     odir = _overseer_dir(orch_dir, version)
-    if odir.is_dir():
-        shutil.rmtree(odir, ignore_errors=True)
     with _OVERSEER_LOCK:
-        _OVERSEER_ACTIVE.pop((str(orch_dir.resolve()), version), None)
+        st = _read_overseer_state(orch_dir, version)
+        if _overseer_busy(orch_dir, version, st):
+            _cancel_overseer_turn(orch_dir, version, st)
+            _write_overseer_state(orch_dir, version, st)
+            return HTTPStatus.CONFLICT, {"error": "Overseer turn is still active. Retry reset after it exits."}
+        if odir.is_dir():
+            shutil.rmtree(odir)
     with _CACHE_LOCK:
         _CACHE.clear()
     return HTTPStatus.OK, {"ok": True, "reset": True, "version": version}
@@ -5778,18 +6058,7 @@ def get_overseer_snapshot(
     with _OVERSEER_LOCK:
         st = _read_overseer_state(orch_dir, version, project_id=project_id)
         rec = _OVERSEER_ACTIVE.get(key)
-        busy = bool(rec and rec.get("busy"))
-        if not busy and st.get("busy"):
-            pid = st.get("pid")
-            if isinstance(pid, int) and pid > 0 and pid_alive(pid):
-                busy = True
-            else:
-                st["busy"] = False
-                if st.get("status") == "intervening":
-                    st["status"] = "awake"
-                st["pid"] = None
-                st["pgid"] = None
-                _write_overseer_state(orch_dir, version, st)
+        busy = _overseer_busy(orch_dir, version, st)
         started_ts = float((rec or {}).get("started_ts") or st.get("turn_started_ts") or 0.0)
         log_path_str = str((rec or {}).get("log_file") or st.get("log_file") or "")
 
@@ -5806,7 +6075,7 @@ def get_overseer_snapshot(
                 log_rel = ""
 
     st["busy"] = busy
-    if busy:
+    if busy and st["status"] != "sleeping":
         st["status"] = "intervening"
     st["model_cfg"] = ov_cfg
     st["remediator_cfg"] = rem_cfg
@@ -5854,7 +6123,7 @@ def tick_overseer_watchers(
                 pm_grabbed
                 and ov_st.get("status") == "sleeping"
                 and not ov_st.get("woken_utc")
-                and ov_st.get("slept_reason") != "release_lock_completed_and_pr_merged"
+                and not ov_st.get("slept_reason")
             ):
                 pr_raw = pstate_dict.get("pr_number")
                 pr_int = int(pr_raw) if isinstance(pr_raw, int) or (isinstance(pr_raw, str) and pr_raw.isdigit()) else None
@@ -5909,6 +6178,8 @@ def tick_overseer_watchers(
 
             with _OVERSEER_LOCK:
                 ov_now = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
+                if ov_now.get("status") == "sleeping":
+                    continue
                 ov_now["last_heartbeat_utc"] = now_utc
                 ov_now["release_lock_completed"] = release_done
                 ov_now["pr_merged_confirmed"] = bool(pr_merge_info.get("merged"))
@@ -5933,82 +6204,45 @@ def tick_overseer_watchers(
                 })
                 continue
 
-            # Skip triggering new turns if one is already running
-            snap_key = (str(o_dir.resolve()), version)
+            # 3. Keep acknowledgements only while the incident remains in the current window.
             with _OVERSEER_LOCK:
-                active_rec = _OVERSEER_ACTIVE.get(snap_key)
-                if active_rec and active_rec.get("busy"):
+                ov_now = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
+                if ov_now["status"] == "sleeping" or _overseer_busy(o_dir, version, ov_now):
                     continue
+                if now < ov_now["retry_after_ts"]:
+                    continue
+                anomalies = detect_overseer_anomalies(
+                    p_dir, o_dir, version, st_payload, ov_now, pr_merge_info, now,
+                )
+                seen = ov_now.get("seen_anomalies") or {}
+                retry = ov_now["anomaly_retry_ts"]
+                deferred = {a["key"]: retry[a["key"]] for a in anomalies if retry.get(a["key"], 0) > now}
+                fresh = [a for a in anomalies if a["key"] not in seen and a["key"] not in deferred]
+                retained = {a["key"]: seen[a["key"]] for a in anomalies if a["key"] in seen}
+                if not spawn_turns:  # Simulated heartbeat: no worker will commit the acknowledgement.
+                    retained.update({a["key"]: now for a in fresh})
+                if retained != seen or retry != deferred:
+                    ov_now["anomaly_retry_ts"] = deferred
+                    ov_now["seen_anomalies"] = retained
+                    _write_overseer_state(o_dir, version, ov_now)
 
-            # 3. Deterministic anomaly detection (zero tokens while healthy)
-            anomalies = detect_overseer_anomalies(
-                project_dir=p_dir,
-                orch_dir=o_dir,
-                version=version,
-                state_payload=st_payload,
-                overseer_state=ov_now,
-                pr_merge_info=pr_merge_info,
-                now_ts=now,
-            )
-            seen_map = dict(ov_now.get("seen_anomalies") or {})
-            fresh_anomalies: list[dict[str, Any]] = []
-            for anom in anomalies:
-                akey = str(anom.get("key") or "")
-                last_seen = float(seen_map.get(akey) or 0.0)
-                if (now - last_seen) >= OVERSEER_ANOMALY_COOLDOWN_SEC:
-                    fresh_anomalies.append(anom)
-                    seen_map[akey] = now
-
-            if fresh_anomalies:
-                # Prune very old anomaly keys
-                seen_map = {k: v for k, v in seen_map.items() if (now - float(v)) < 86400.0}
-                with _OVERSEER_LOCK:
-                    ov_upd = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
-                    ov_upd["seen_anomalies"] = seen_map
-                    _write_overseer_state(o_dir, version, ov_upd)
-                trigger_name = f"anomaly:{fresh_anomalies[0].get('kind') or 'detected'}"
-                if spawn_turns:
-                    trigger_overseer_turn(
-                        project_id=str(proj["id"]),
-                        project_dir=p_dir,
-                        orch_dir=o_dir,
-                        version=version,
-                        trigger=trigger_name,
-                        anomalies=fresh_anomalies,
-                        state_payload=st_payload,
-                        pr_merge_info=pr_merge_info,
-                    )
-                events.append({
-                    "event": "anomaly_turn",
-                    "project": proj["id"],
-                    "version": version,
-                    "trigger": trigger_name,
-                    "anomalies": fresh_anomalies,
-                })
-                continue
-
-            # 4. Periodic health check cadence while awake
-            check_interval = _overseer_check_interval_sec()
-            if check_interval > 0:
-                ref_ts = parse_iso_utc(ov_now.get("last_turn_utc")) or parse_iso_utc(ov_now.get("woken_utc")) or 0.0
-                if ref_ts > 0 and (now - ref_ts) >= check_interval:
-                    if spawn_turns:
-                        trigger_overseer_turn(
-                            project_id=str(proj["id"]),
-                            project_dir=p_dir,
-                            orch_dir=o_dir,
-                            version=version,
-                            trigger="periodic_health_check",
-                            anomalies=[],
-                            state_payload=st_payload,
-                            pr_merge_info=pr_merge_info,
-                        )
-                    events.append({
-                        "event": "periodic_turn",
-                        "project": proj["id"],
-                        "version": version,
-                        "trigger": "periodic_health_check",
-                    })
+            event = {"project": proj["id"], "version": version}
+            if fresh:
+                event.update(event="anomaly_turn", trigger=f"anomaly:{fresh[0]['kind']}", anomalies=fresh)
+            else:
+                interval = _overseer_check_interval_sec()
+                ref_ts = parse_iso_utc(ov_now.get("last_turn_utc")) or parse_iso_utc(ov_now.get("woken_utc"))
+                if interval <= 0 or not ref_ts or now - ref_ts < interval:
+                    continue
+                event.update(event="periodic_turn", trigger="periodic_health_check")
+            if spawn_turns:
+                code, _ = trigger_overseer_turn(
+                    project_id=str(proj["id"]), project_dir=p_dir, orch_dir=o_dir, version=version,
+                    trigger=event["trigger"], anomalies=fresh, state_payload=st_payload, pr_merge_info=pr_merge_info,
+                )
+                if code != HTTPStatus.OK:
+                    continue
+            events.append(event)
     return events
 
 
@@ -6067,20 +6301,22 @@ def stop_pipeline_run(project_dir: Path, version: str, orch_dir: Path | None = N
     return HTTPStatus.OK, data
 
 
-def _collect_git_refs(project_dir: Path) -> tuple[dict[str, str], dict[str, str], set[str]]:
+def _collect_git_refs(project_dir: Path) -> tuple[dict[str, str], dict[str, str], set[str]] | None:
     """Fetch all local branches, remote tracking branches, and tags in one fast `git for-each-ref` call."""
     local_branches: dict[str, str] = {}
     remote_branches: dict[str, str] = {}
     tags: set[str] = set()
     if not is_git_repo(project_dir):
         return local_branches, remote_branches, tags
-    out = run_cmd(
+    out = _command_output(
         ["git", "-C", str(project_dir), "for-each-ref", "--format=%(refname)\t%(objectname)"],
         timeout=3.0,
     )
+    if out is None:
+        return None
     for line in out.splitlines():
         if "\t" not in line:
-            continue
+            return None
         ref, sha = line.split("\t", 1)
         ref = ref.strip()
         sha = sha.strip()
@@ -6408,24 +6644,27 @@ def parse_log_metadata(
         pass
 
     def find_field(text: str, key: str) -> str | None:
-        m = re.search(rf"^{re.escape(key)}:\s*(.+)$", text, re.M)
+        m = re.search(rf"^{re.escape(key)}:[ \t]*(.*)$", text, re.M)
         return m.group(1).strip() if m else None
 
-    raw_ticket_id = find_field(head_text, "Ticket ID")
+    header = re.split(r"^={5,}\s*$", head_text, maxsplit=1, flags=re.M)[0]
+    raw_ticket_id = find_field(header, "Ticket ID")
     ts_name_match = re.match(r"^([A-Z0-9][A-Z0-9._-]+?)-\d{8}-\d{6}\.log$", log_path.name)
     ticket_id = raw_ticket_id or (ts_name_match.group(1) if ts_name_match else log_path.stem)
 
-    dispatch_utc = find_field(head_text, "Dispatch UTC")
-    raw_run_id = find_field(head_text, "Run ID")
+    dispatch_utc = find_field(header, "Dispatch UTC")
+    raw_run_id = find_field(header, "Run ID")
     run_id = raw_run_id or log_path.stem
     attempt_str = find_field(head_text, "Attempt")
     role_raw = find_field(head_text, "Role Profile") or ""
     runtime_raw = find_field(head_text, "Runtime") or ""
     model_raw = find_field(head_text, "Model Route") or ""
-    branch = find_field(head_text, "Branch")
-    worktree = find_field(head_text, "Worktree")
-    base_sha = find_field(head_text, "Base SHA") or ""
-    caused_by = find_field(head_text, "Caused By") or find_field(head_text, "Attached To") or ""
+    branch = find_field(header, "Branch")
+    worktree = find_field(header, "Worktree")
+    base_sha = find_field(header, "Base SHA") or ""
+    caused_by = (find_field(header, "Caused By") or find_field(header, "Parent ID")
+                 or find_field(header, "Parent Ticket") or find_field(header, "Attached To") or "")
+    pid_str = find_field(header, "PID") or ""
 
     role = ""
     if role_raw:
@@ -6546,6 +6785,8 @@ def parse_log_metadata(
         "worktree": worktree or "",
         "base_sha": base_sha,
         "caused_by": caused_by,
+        "downstream_owner": find_field(header, "Downstream Owner") or "",
+        "pid": int(pid_str) if re.fullmatch(r"[0-9]{1,10}", pid_str) else None,
         "dispatch_utc": dispatch_utc,
         "completed_utc": completed_utc,
         "duration_sec": duration_sec,
@@ -6566,61 +6807,76 @@ def parse_log_metadata(
     return result
 
 
+def _read_git_status(root: str) -> tuple[int, list[dict[str, str]]] | None:
+    out = _command_output(["git", "--no-optional-locks", "-C", root, "status", "--short"], timeout=3.0)
+    if out is None:
+        return None
+    lines = out.splitlines()
+    if any(len(line) < 4 or line[2] != " " for line in lines):
+        return None
+    return len(lines), [{"status": line[:2].strip(), "path": line[3:].strip()} for line in lines[:80]]
+
+
+def _git_history(root: str, ref: str, base_sha: str | None) -> tuple[list[dict[str, str]], int | None]:
+    out = _command_output(["git", "-C", root, "log", "--format=%h|%s|%ci", "-n", "5", ref], timeout=3.0)
+    commits = []
+    for line in (out or "").splitlines():
+        sha, _, rest = line.partition("|")
+        subject, sep, date = rest.rpartition("|")
+        if not sha or not sep or not date:
+            return [], None
+        commits.append({"sha": sha, "subject": subject, "date": date})
+    ahead = None
+    if commits and base_sha:
+        cnt = run_cmd(["git", "-C", root, "rev-list", "--count", f"{base_sha}..{ref}"], timeout=3.0).strip()
+        if cnt.isdecimal():
+            ahead = int(cnt)
+    return commits, ahead
+
+
 def get_worktree_git_info(
     project_dir: Path | None,
     wt_path: Path | None,
     branch_name: str,
     base_sha: str | None = None,
     existing_branches: set[str] | None = None,
-    wt_status_cache: dict[str, list[dict[str, str]]] | None = None,
+    *,
+    tip_sha: str | None = None,
+    status_future: Future | None = None,
+    status_deadline: float = 0,
 ) -> dict[str, Any]:
-    changes: list[dict[str, str]] = []
-    has_wt = bool(wt_path and wt_path.is_dir())
-    if has_wt and wt_path is not None:
-        wt_key = str(wt_path)
-        if wt_status_cache is not None and wt_key in wt_status_cache:
-            changes = list(wt_status_cache[wt_key])
-        else:
-            status_out = run_cmd(["git", "--no-optional-locks", "-C", wt_key, "status", "--short"], timeout=3.0)
-            for line in status_out.splitlines():
-                if len(line) >= 4:
-                    code = line[:2].strip() or "?"
-                    fpath = line[3:].strip()
-                    changes.append({"status": code, "path": fpath})
-            if wt_status_cache is not None:
-                wt_status_cache[wt_key] = list(changes)
+    if wt_path is None and (project_dir is None or not is_git_repo(project_dir)
+                            or (existing_branches is not None and branch_name not in existing_branches)):
+        return {"exists": False, "worktree_status": "absent", "dirty_count": None, "ahead_count": None}
 
-    if not has_wt and (project_dir is None or not is_git_repo(project_dir)):
-        return {"exists": False}
+    root = str(wt_path or project_dir)
+    if tip_sha:
+        # History is immutable for a fixed pair of object IDs. Never cache by branch name alone.
+        commits, ahead = _snapshot_future(
+            ("history", root, tip_sha, base_sha), lambda: _git_history(root, tip_sha, base_sha), 30.0,
+        ).result()
+    else:
+        commits, ahead = _git_history(root, "HEAD" if wt_path else branch_name, base_sha)
 
-    # Fast-path: skip spawning `git log` for branches that don't exist locally
-    if not has_wt and existing_branches is not None and branch_name not in existing_branches:
-        return {"exists": False}
-
-    git_root = str(wt_path) if has_wt else str(project_dir)
-    ref = "HEAD" if has_wt else branch_name
-    log_out = run_cmd(["git", "-C", git_root, "log", "--format=%h|%s|%ci", "-n", "5", ref], timeout=3.0)
-    commits: list[dict[str, str]] = []
-    for line in log_out.splitlines():
-        parts = line.split("|", 2)
-        if len(parts) == 3:
-            commits.append({"sha": parts[0], "subject": parts[1], "date": parts[2]})
-
-    if not has_wt and not commits:
-        return {"exists": False}
-
-    ahead_count = 0
-    if base_sha:
-        cnt = run_cmd(["git", "-C", git_root, "rev-list", "--count", f"{base_sha}..{ref}"], timeout=3.0).strip()
-        if cnt.isdigit():
-            ahead_count = int(cnt)
-
+    status = None
+    if status_future is not None:
+        try:
+            status = status_future.result(timeout=max(0, status_deadline - time.monotonic()))
+        except FutureTimeout:
+            pass  # A later snapshot can consume the finished poll.
+    elif wt_path is not None and wt_path.is_dir():
+        status = _read_git_status(root)
+    dirty_count, changes = status if status is not None else (None, [])
     return {
         "exists": True,
-        "dirty_count": len(changes),
-        "changes": changes[:80],
+        "worktree_status": ("absent" if wt_path is None else "unknown" if status is None
+                            else "dirty" if dirty_count else "clean"),
+        "dirty_known": status is not None,
+        "dirty_count": dirty_count,
+        "changes": changes,
+        "history_known": bool(commits),
         "commits": commits,
-        "ahead_count": ahead_count,
+        "ahead_count": ahead,
     }
 
 
@@ -6736,6 +6992,9 @@ def evaluate_watchdog_health(orch_dir: Path, status_json: dict[str, Any], now: f
 
     return {
         "healthy": healthy,
+        "degraded": bool(status_json.get("degraded") or status_json.get("fs_probe_ok") is False
+                         or int(status_json.get("tick_ms") or 0) > interval_sec * 1000),
+        "degraded_reasons": status_json.get("degraded_reasons") or [],
         "stale": stale,
         "pid_alive": alive,
         "pid": pid,
@@ -6887,6 +7146,66 @@ def _extract_gate_results(log_text: str) -> tuple[dict[str, dict[str, Any]], int
     return gates_map, gate_runs
 
 
+_TICKET_CHECK_ID = r"(?:T-CORE|T-ENG|T-TOOL|LINT-ART|PT|TEST|QA|CHK)-\d+"
+_TICKET_RESULT = re.compile(
+    rf"\b(?P<name>{_TICKET_CHECK_ID}|(?:full|scoped)[ -]+(?:art[- ]?)?lint(?:_art\.py)?|"
+    r"render checkpoint|verify-all\.sh|pytest|unittest)\b[ :|=–—-]+(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED|SKIP(?:PED)?)\b",
+    re.I,
+)
+
+
+def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, str, str]:
+    """Report only observed results. Scoped lint never clears an outstanding full run."""
+    results: dict[str, str] = {}
+    required = {str(c).upper() for c in checks if re.fullmatch(_TICKET_CHECK_ID, str(c), re.I)}
+    if art:
+        required.add("Render checkpoint")
+    log = re.sub(r"^Ran [1-9]\d* tests?[^\n]*\n\s*(OK|FAILED)\b",
+                 lambda m: "unittest PASS" if m[1] == "OK" else "unittest FAIL", log, flags=re.M)
+    for line in log.splitlines():
+        line = line.replace("**", "").replace("`", "")
+        # A tally is one outcome, not a PASS followed by an unrelated FAIL.
+        tally = re.search(r"\b(\d+)\s+PASS\b[, /·|]+(\d+)\s+FAIL\b(?:[, /·|]+(\d+)\s+SKIP\b)?", line, re.I)
+        if tally:
+            prefix = line[:tally.start()]
+            scope = re.search(r"\b(full|scoped)\b[^;]*\blint", prefix, re.I)
+            name = f"{scope[1].title()} lint" if scope else "Check tally"
+            results[name] = "FAIL" if int(tally[2]) else ("SKIP" if int(tally[3] or 0) or not int(tally[1]) else "PASS")
+            if int(tally[2]) and name == "Check tally":
+                # A later, unlabeled success cannot establish the same scope.
+                results["Unresolved failures"] = "FAIL"
+        for m in _TICKET_RESULT.finditer(line):
+            name, verdict = m["name"].lower(), m["result"].upper()
+            if name.startswith(("full", "scoped")):
+                name = "Full lint" if name.startswith("full") else "Scoped lint"
+            elif name == "render checkpoint":
+                name = "Render checkpoint"
+            elif re.fullmatch(_TICKET_CHECK_ID, name, re.I):
+                name = name.upper()
+                if name.startswith("LINT-ART-"):
+                    qualifier = line[:m.start()].rsplit(";", 1)[-1]
+                    if re.search(r"\bscoped\b", qualifier, re.I) or re.match(r"\s*\(scoped\b", line[m.end():], re.I):
+                        name = "Scoped " + name
+            results[name] = {"PASSED": "PASS", "FAILED": "FAIL", "SKIPPED": "SKIP"}.get(verdict, verdict)
+        tests = re.fullmatch(r"[= ]*((?:\d+ (?:passed|failed|errors?|skipped)[, ]*)+)in [\d.]+s[= ]*", line)
+        if tests:
+            results["pytest"] = "FAIL" if re.search(r"[1-9]\d* (?:failed|error)", tests[1]) else (
+                "PASS" if re.search(r"[1-9]\d* passed", tests[1]) else "SKIP"
+            )
+    if any(k.startswith("Scoped ") for k in results):
+        required.add("Full lint")
+    missing = required - results.keys()
+    failed = any(v in ("FAIL", "BLOCKED") for v in results.values())
+    partial = missing or "SKIP" in results.values() or not (results.keys() - {"Render checkpoint", "Check tally"})
+    status = "failed" if failed else ("unknown" if partial else "completed")
+    parts = [f"{k}: {v}" for k, v in results.items()]
+    if missing:
+        parts.append("Unknown: " + ", ".join(sorted(missing)))
+    elif status == "unknown":
+        parts.append("Checks unknown")
+    return status, " · ".join(parts), results.get("Render checkpoint", "Unknown" if art else "N/A")
+
+
 def parse_ticket_substeps(
     orch_dir: Path,
     node: dict[str, Any],
@@ -6895,8 +7214,12 @@ def parse_ticket_substeps(
     st = node["status"]
     runs = node.get("runs") or []
     git = node.get("git") or {}
-    log_text = _read_latest_run_log(orch_dir, runs)
+    latest = runs[-1] if runs else {}
+    current_id = (node.get("active_meta") or {}).get("run_id") or (node.get("live") or {}).get("run_id")
+    stale = (current_id and latest.get("run_id") != current_id) or (st == "running" and latest.get("exit_code") is not None)
+    log_text = "" if stale else _read_latest_run_log(orch_dir, runs)
     role_key = node.get("role_key") or ""
+    terminal = st in ("completed", "merged", "failed")
 
     # 1. Context & Worktree
     has_brief = bool(node.get("brief_rel_path"))
@@ -6909,9 +7232,9 @@ def parse_ticket_substeps(
         ctx_det = "Queued"
 
     # 2. Authoring & Commits
-    ahead = int(git.get("ahead_count") or 0)
-    dirty = int(git.get("dirty_count") or 0)
-    if ahead > 0 and st in ("completed", "merged"):
+    ahead = git.get("ahead_count")
+    dirty = git.get("dirty_count")
+    if ahead and st in ("completed", "merged"):
         auth_st = "completed"
         auth_det = f"{ahead} commit{'s' if ahead != 1 else ''}"
     elif st == "running":
@@ -6919,7 +7242,12 @@ def parse_ticket_substeps(
         auth_det = f"{dirty} edited" if dirty else (f"{ahead} committed" if ahead else "Authoring...")
     elif st == "failed":
         auth_st = "failed"
-        auth_det = f"{dirty} dirty / {ahead} commits" if (dirty or ahead) else "Failed"
+        auth_det = " / ".join(detail for detail in (
+            f"{dirty} dirty" if dirty else "", f"{ahead} commits" if ahead else "",
+        ) if detail) or "Failed"
+    elif st == "completed" and ahead is None:
+        auth_st = "pending"
+        auth_det = "Git history unknown"
     elif st in ("completed", "merged"):
         auth_st = "completed"
         auth_det = "Committed"
@@ -6929,34 +7257,17 @@ def parse_ticket_substeps(
 
     # 3. Focused Verification & Intermediate Render Checkpoints
     is_art_role = role_key in ("technical-artist", "character-artist", "designer")
-    has_preview = bool(re.search(r"Saved/Previews/|contact.?sheet|render\s+checkpoint|swatch", log_text, re.I))
-    verify_pass_m = re.findall(r"(?:PASS|passed|Ran\s+\d+\s+tests?.*?\bOK\b|0\s+failed)", log_text, re.I)
-    verify_fail_m = re.findall(r"(?:\bFAIL(?:ED)?\b|AssertionError|exit\s+code\s+[1-9])", log_text)
-    has_verify_cmd = bool(re.search(r"verify-all\.sh|unittest|pytest|lint_art\.py|T-CORE-|T-ENG-|LINT-ART-|PT-\d+", log_text))
-    if st in ("completed", "merged"):
-        ver_st = "completed"
-        if is_art_role and has_preview:
-            ver_det = "Checks + Previews PASS"
-        elif verify_pass_m:
-            ver_det = "Checks PASS"
-        else:
-            ver_det = "Verified"
-    elif st == "running" and (has_verify_cmd or has_preview):
-        ver_st = "running"
-        ver_det = "Previews + checks..." if (is_art_role and has_preview) else "Running checks..."
-    elif st == "failed" and verify_fail_m:
-        ver_st = "failed"
-        ver_det = "Check failure"
-    else:
+    ver_st, ver_det, render_result = _ticket_verification(log_text, node.get("checks") or [], is_art_role)
+    if not terminal and ver_st == "unknown":
         ver_st = "pending"
-        ver_det = "Tests + Previews" if is_art_role else "Focused checks"
+        if st == "running" and re.search(r"verify-all\.sh|unittest|pytest|lint_art\.py|render checkpoint", log_text, re.I):
+            ver_st = "running"
 
     # 4. Shift-Left Deterministic Quality Gates (CQ / RC / SP)
     gates_map, gate_runs = _extract_gate_results(log_text)
+    gates_map = {k: g for k, g in gates_map.items() if k in {"CQ", "RC", "SP", "AQ"}}
     if gates_map:
-        all_pass = all(g["decision"] == "PASS" for g in gates_map.values())
-        any_fail = any(g["decision"] in ("FAIL", "BLOCKED") for g in gates_map.values())
-        g_st = "completed" if all_pass else ("running" if (st == "running" and any_fail) else "failed")
+        g_st = "completed" if all(g["decision"] == "PASS" for g in gates_map.values()) else "failed"
         parts: list[str] = []
         for k, g in gates_map.items():
             med = int((g.get("findings") or {}).get("medium", 0) or 0)
@@ -6968,18 +7279,30 @@ def parse_ticket_substeps(
     elif "run_gates.py" in log_text and st == "running":
         g_st = "running"
         g_det = "Running CQ/RC/SP..."
-    elif st in ("completed", "merged"):
-        g_st = "completed"
-        g_det = "Shift-left PASS"
+    elif terminal:
+        g_st = "unknown"
+        g_det = "Shift-left unknown"
     else:
         g_st = "pending"
         g_det = "CQ · RC · SP"
+
+    if node.get("reverification") and st == "merged":
+        ver_st = g_st = "completed"
+        ver_det = g_det = f"Reverified PASS · {node['reverification']}"
+        if is_art_role:
+            render_result = "PASS"
 
     # 5. Audit & Merge to vX.Y.Z-impl
     has_report = bool(re.search(r"##\s*Completion\s+Report|Verification\s+Results", log_text, re.I))
     if st == "merged":
         m_st = "completed"
         m_det = "Merged"
+    elif st == "completed" and (ahead is None or git.get("worktree_status") == "unknown" or git.get("merge_known") is False):
+        m_st = "pending"
+        m_det = "Git status unknown"
+    elif st == "completed" and dirty:
+        m_st = "pending"
+        m_det = "Uncommitted changes"
     elif st == "completed":
         m_st = "running" if not has_report else "completed"
         m_det = "Ready to merge"
@@ -6999,7 +7322,7 @@ def parse_ticket_substeps(
     metrics = [
         {"label": "Context Packet", "value": ctx_det},
         {"label": "Shift-Left Runs", "value": str(gate_runs) if gate_runs else "0"},
-        {"label": "Render Checkpoint", "value": "Detected" if has_preview else ("N/A" if not is_art_role else "Pending")},
+        {"label": "Render Checkpoint", "value": render_result},
         {"label": "Completion Report", "value": "Present" if has_report else "Pending"},
     ]
     return {
@@ -7007,7 +7330,7 @@ def parse_ticket_substeps(
         "substeps": substeps,
         "gates": list(gates_map.values()),
         "metrics": metrics,
-        "notes": [],
+        "notes": [f"{s['label']}: {s['detail']}" for s in substeps if s["id"] in ("verify", "gates") and s["status"] in ("unknown", "failed")],
     }
 
 
@@ -7021,7 +7344,8 @@ def parse_orchestrator_substeps(
     done_states = {"completed", "merged"}
     wd_ok = bool(watchdog_health.get("healthy"))
     wd_st = "completed" if wd_ok else ("running" if orch_status == "running" else "pending")
-    wd_det = f"v{watchdog_health.get('version') or '5.1'} healthy" if wd_ok else str(watchdog_health.get("state") or "Offline")
+    wd_signal = "degraded" if watchdog_health.get("degraded") else "healthy"
+    wd_det = f"v{watchdog_health.get('version') or '5.1'} {wd_signal}" if wd_ok else str(watchdog_health.get("state") or "Offline")
 
     total_t = len(ticket_nodes)
     done_t = sum(1 for n in ticket_nodes if n["status"] in done_states)
@@ -7655,23 +7979,13 @@ def match_post_impl_stage(ticket_id: str, version: str) -> str | None:
     v_up = version.upper()
     if up in ("STAGE1-GATES", "QUALITY-GATES", f"QUALITY-GATES-{v_up}", f"STAGE1-GATES-{v_up}"):
         return "STAGE1-GATES"
-    if (
-        up in ("REVIEW-DESIGN", "DESIGN-REVIEW", f"DESIGN-REVIEW-{v_up}", f"REVIEW-DESIGN-{v_up}")
-        or up.startswith("DESIGN-REVIEW-")
-    ):
+    if up in ("REVIEW-DESIGN", "DESIGN-REVIEW", f"DESIGN-REVIEW-{v_up}", f"REVIEW-DESIGN-{v_up}"):
         return "REVIEW-DESIGN"
-    if (
-        up in ("REVIEW-ART", "ART-REVIEW", f"ART-REVIEW-{v_up}", f"REVIEW-ART-{v_up}")
-        or up.startswith("ART-REVIEW-")
-    ):
+    if up in ("REVIEW-ART", "ART-REVIEW", f"ART-REVIEW-{v_up}", f"REVIEW-ART-{v_up}"):
         return "REVIEW-ART"
-    if up in ("CODE-REVIEW", f"CODE-REVIEW-{v_up}") or up.startswith("CODE-REVIEW-"):
+    if up in ("CODE-REVIEW", f"CODE-REVIEW-{v_up}"):
         return "CODE-REVIEW"
-    if (
-        up in ("RELEASE-LOCK", "RELEASE-GATE", f"RELEASE-LOCK-{v_up}", f"RELEASE-GATE-{v_up}")
-        or up.startswith("RELEASE-LOCK-")
-        or up.startswith("RELEASE-GATE-")
-    ):
+    if up in ("RELEASE-LOCK", "RELEASE-GATE", f"RELEASE-LOCK-{v_up}", f"RELEASE-GATE-{v_up}"):
         return "RELEASE-LOCK"
     return None
 
@@ -7725,6 +8039,48 @@ def _extract_prompt_focus_text(prompt_text: str) -> str:
     return prompt_text[:16384]
 
 
+def _remediation_prompt(orch_dir: Path, version: str, tid: str, run: dict[str, Any], *, exact: bool = False) -> str:
+    if not version or not re.fullmatch(r"[A-Za-z0-9._-]+", tid):
+        return ""
+    pdir = orch_dir / version / "prompts"
+    run_id = str(run.get("run_id") or "")
+    files = sorted(pdir.glob(f"{tid}-*.prompt.txt"), reverse=True)
+    if not files:
+        return ""
+    path = next((p for p in files if p.name == f"{run_id}.prompt.txt"), None)
+    if not path and exact:
+        return ""
+    return _extract_prompt_focus_text(safe_read_head(path or files[0], max_bytes=65536)[0])
+
+
+def _remediation_lineage(tid: str, act: dict[str, Any], runs: list[dict[str, Any]], prompt: str) -> dict[str, str]:
+    """Keep the immediate cause distinct from the DAG column and handoff recipient."""
+    def field(*keys: str) -> str:
+        for source in (act, *reversed(runs)):
+            for key in keys:
+                value = str(source.get(key) or "").strip()
+                if value != tid and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", value):
+                    return value
+        return ""
+
+    parent = field("parent_id", "parent_ticket", "caused_by", "upstream_ticket", "attached_to")
+    downstream = field("downstream_owner", "downstream_ticket")
+    ticket = r"\b([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+)\b"
+    if not downstream:
+        match = re.search(r"(?i:\b(?:downstream|hand[ -]?off to|owned by)\b)[^\n]{0,40}?" + ticket, prompt)
+        if match:
+            downstream = match[1]
+    if not parent:
+        match = re.search(r"(?i:\b(?:upstream|parent|caused by|after merged|with merged)\b)[^\n]{0,32}?" + ticket, prompt)
+        if match and match[1] not in (tid, downstream):
+            parent = match[1]
+        else:
+            refs = set(re.findall(r"\b(?:REM\d*|QG-FIX|CR-FIX)(?:-[A-Z0-9]+)+\b", prompt)) - {tid, downstream}
+            if len(refs) == 1:
+                parent = refs.pop()
+    return {"parent_id": parent, "downstream_owner": downstream}
+
+
 def _infer_remediation_parent(
     tid: str,
     act: dict[str, Any],
@@ -7735,6 +8091,7 @@ def _infer_remediation_parent(
     orch_dir: Path,
     version: str,
     extra_parent_map: dict[str, str] | None = None,
+    lineage: dict[str, str] | None = None,
 ) -> str:
     """Infer the causing ticket or pipeline stage ID for an error/blocker/remediation task."""
     spec_ids = [t["id"] for t in spec_tickets]
@@ -7752,16 +8109,22 @@ def _infer_remediation_parent(
             return extra_parents[val]
         return ""
 
-    # 1. Explicit metadata from watchdog/dispatch (active JSON or dispatch log header)
-    for key in ("attached_to", "parent_ticket", "caused_by"):
-        resolved = _resolve_candidate(str(act.get(key) or ""))
-        if resolved:
-            return resolved
-    for run in reversed(runs):
-        for key in ("caused_by", "attached_to", "parent_ticket"):
-            resolved = _resolve_candidate(str(run.get(key) or ""))
-            if resolved:
-                return resolved
+    # 1. An explicit upstream beats incidental mentions of a later integration owner.
+    last_run = runs[-1] if runs else {}
+    prompt = _remediation_prompt(orch_dir, version, tid, last_run)
+    links = _remediation_lineage(tid, act, runs, prompt)
+    if not links["downstream_owner"] and runs:
+        report = _read_latest_run_log(orch_dir, runs)
+        recipient = re.search(r"(?im)^\s*\*{0,2}`?((?:ARCH|TASK)-\d+)`?\s*(?:[/—:-]\s*LINT-ART-|[—:-]\s*(?:regenerate|resolve|rerun))", report)
+        if recipient:
+            links["downstream_owner"] = recipient[1].upper()
+    if lineage is not None:
+        lineage.update(links)
+    if links["parent_id"]:
+        return _resolve_candidate(links["parent_id"]) or ("ORCHESTRATOR" if "ORCHESTRATOR" in available_stage_ids else "")
+    if links["downstream_owner"]:
+        spec_tickets = [t for t in spec_tickets if t["id"] != links["downstream_owner"]]
+        spec_ids = [t["id"] for t in spec_tickets]
 
     up = tid.upper()
 
@@ -7806,9 +8169,8 @@ def _infer_remediation_parent(
                 return grp_candidates[0]["id"]
 
     # 4. Prompt / log / brief text inspection (task-focused prompt sections + full prompt up to 64 KiB)
-    task_texts: list[str] = []
+    task_texts: list[str] = [prompt] if prompt else []
     brief_texts: list[str] = []
-    last_run = runs[-1] if runs else {}
     if last_run.get("rel_path"):
         lp = orch_dir / str(last_run["rel_path"])
         if lp.is_file():
@@ -7817,14 +8179,6 @@ def _infer_remediation_parent(
             except OSError:
                 pass
     if version:
-        pdir = orch_dir / version / "prompts"
-        if pdir.is_dir():
-            for pf in sorted(pdir.glob(f"{tid}*.prompt.txt"), reverse=True)[:1]:
-                try:
-                    raw_prompt = pf.read_text(encoding="utf-8", errors="replace")[:65536]
-                    task_texts.append(_extract_prompt_focus_text(raw_prompt))
-                except OSError:
-                    pass
         bpath = orch_dir / version / "briefs" / f"{tid}.md"
         if bpath.is_file():
             try:
@@ -7906,6 +8260,65 @@ def _infer_remediation_parent(
     return ""
 
 
+def _run_order(run: dict[str, Any]) -> tuple[float, float]:
+    # Copying or appending to an old log must not supersede a newer attempt.
+    modified = run["mtime"]
+    started = parse_iso_utc(run.get("dispatch_utc"))
+    if not started:
+        match = re.search(r"-(\d{8}-\d{6})\.log$", run["rel_path"])
+        if match:
+            try:
+                dt = datetime.datetime.strptime(match[1], "%Y%m%d-%H%M%S")
+                started = dt.replace(tzinfo=datetime.timezone.utc).timestamp()
+            except ValueError:
+                pass
+    return (started or parse_iso_utc(run.get("completed_utc")) or modified, modified)
+
+
+def _reverified_merge(directory: Path, receipts: Any, tid: str, run: dict[str, Any], tip: str) -> str:
+    """An external recheck is valid only for this exact dispatch and merged side tip."""
+    item = receipts.get(tid) if isinstance(receipts, dict) else None
+    if not isinstance(item, dict) or not tip or not run.get("run_id"):
+        return ""
+    if item.get("tip") != tip or item.get("run_id") != run["run_id"] or item.get("result") != "PASS":
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", tid):
+        return ""
+    report = directory / "rechecks" / f"{tid}.log"
+    try:
+        if report.stat().st_size > 2**20 or not report.resolve().is_relative_to(directory.resolve()):
+            return ""
+        raw = report.read_bytes()
+    except OSError:
+        return ""
+    if not raw or hashlib.sha256(raw).hexdigest() != item.get("sha256"):
+        return ""
+    text = raw.decode("utf-8", errors="replace")
+    if not text.startswith(f"Reverified: {tid} {tip} {run['run_id']}\n") or not text.rstrip().endswith("Reverification: PASS"):
+        return ""
+    if re.search(r"(?im)^\s*(?:\[FAIL\]|[-* ]*Decision[^\n]*\b(?:FAIL|BLOCKED)\b|rc=(?!0\s*$))", text):
+        return ""
+    if not all(marker in text for marker in ("Focused checks: PASS", "Render checkpoint: PASS", "Shift-left: PASS")):
+        return ""
+    gates, _ = _extract_gate_results(text)
+    if not all((gates.get(k) or {}).get("decision") == "PASS" for k in ("CQ", "RC", "SP", "AQ")):
+        return ""
+    return f"{directory.name}/rechecks/{tid}.log"
+
+
+def _current_review(run: dict[str, Any], sha: str, upstream: list[dict[str, Any]]) -> bool:
+    start = parse_iso_utc(run.get("dispatch_utc"))
+    end = parse_iso_utc(run.get("completed_utc"))
+    if (not sha or run.get("base_sha") != sha or not start or not end or start > end
+            or run.get("output_truncated") or run.get("stopped_by_user")):
+        return False
+    for prior in upstream:
+        finished = parse_iso_utc(prior.get("completed_utc"))
+        if not finished or start < finished or (start == finished and run["mtime"] < prior["mtime"]):
+            return False
+    return True
+
+
 def collect_state(
     project_dir: Path | None,
     project_id: str,
@@ -7916,6 +8329,7 @@ def collect_state(
     local_cloned: bool = True,
     project_name_override: str | None = None,
     github_url: str = "",
+    fresh: bool = False,
 ) -> dict[str, Any]:
     # Defensive compatibility if callers accidentally pass (project_dir, orch_dir_path, version_str)
     if isinstance(project_id, Path):
@@ -7930,35 +8344,58 @@ def collect_state(
             requested_version = projects_list
         projects_list = []
 
-    now = time.time()
-    cache_key = f"{github_slug or project_dir}:{explicit_orch_rel or ''}:{requested_version or 'auto'}"
-    with _CACHE_LOCK:
-        cached = _CACHE.get(cache_key)
-        if cached and (now - cached[0]) < CACHE_TTL_SEC:
-            if projects_list:
-                return {**cached[1], "projects": projects_list}
-            return cached[1]
-
     has_local = bool(local_cloned and project_dir is not None and project_dir.is_dir())
-    effective_dir = project_dir if (project_dir is not None) else Path.home()
-    orch_dir = resolve_orch_dir(effective_dir, explicit_orch_rel) if has_local else Path("/nonexistent-remote-orch")
+    effective_dir = project_dir.resolve() if project_dir else Path.home()
+    orch_dir = resolve_orch_dir(effective_dir, explicit_orch_rel).resolve() if has_local else Path("/nonexistent-remote-orch")
+    key = ("state", project_id, effective_dir, orch_dir, has_local, github_slug, requested_version,
+           project_name_override, github_url)
+    def snapshot():
+        return _collect_state_snapshot(
+            effective_dir, orch_dir, has_local, project_id, requested_version, github_slug,
+            project_name_override, github_url, fresh=fresh,
+        )
+    payload = snapshot() if fresh else _snapshot_future(key, snapshot, CACHE_TTL_SEC).result()
+    return {**payload, "projects": projects_list}
+
+
+def _collect_state_snapshot(
+    effective_dir: Path, orch_dir: Path, has_local: bool, project_id: str, requested_version: str | None,
+    github_slug: str | None, project_name_override: str | None, github_url: str, *, fresh: bool = False,
+) -> dict[str, Any]:
+    now = time.time()
     worktrees = get_worktrees(effective_dir) if has_local else []
-    local_branches, remote_branches, git_tags = _collect_git_refs(effective_dir) if has_local else ({}, {}, set())
-    existing_branch_names = set(local_branches.keys())
-    wt_status_cache: dict[str, list[dict[str, str]]] = {}
+    refs = _collect_git_refs(effective_dir) if has_local else None
+    local_branches, remote_branches, git_tags = refs or ({}, {}, set())
+    # A successful worktree listing always includes the main checkout. An empty
+    # listing is not proof that every worker tree has been removed.
+    inventory_known = bool(worktrees) and refs is not None
+    existing_branch_names = set(local_branches)
+    status_deadline = None
     git_info_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
 
-    def _cached_git_info(wt_p: Path | None, br_name: str, b_sha: str | None) -> dict[str, Any]:
+    def _cached_git_info(wt_p: Path | None, br_name: str, b_sha: str | None,
+                         run: dict[str, Any] | None = None) -> dict[str, Any]:
+        nonlocal status_deadline
         gkey = (str(wt_p) if wt_p else "", br_name, b_sha or "")
         if gkey not in git_info_cache:
+            tip = local_branches.get(br_name)
+            poll = None
+            if wt_p is not None and not (fresh and run):
+                if status_deadline is None:
+                    status_deadline = time.monotonic() + STATUS_WAIT_SEC
+                # Never promote an exit using a clean poll from a running or previous attempt.
+                attempt = ((run or {}).get("run_id"), (run or {}).get("exit_code"))
+                poll = _snapshot_future(
+                    ("status", project_id, effective_dir, orch_dir, wt_p, br_name, tip, attempt),
+                    lambda: _read_git_status(str(wt_p)), STATUS_TTL_SEC, background=True,
+                )
             git_info_cache[gkey] = get_worktree_git_info(
-                effective_dir if has_local else None,
-                wt_p,
-                br_name,
-                b_sha,
-                existing_branches=existing_branch_names if has_local else None,
-                wt_status_cache=wt_status_cache,
+                effective_dir if has_local else None, wt_p, br_name, b_sha,
+                existing_branches=existing_branch_names, tip_sha=tip,
+                status_future=poll, status_deadline=status_deadline or 0,
             )
+            if not inventory_known and has_local and is_git_repo(effective_dir):
+                git_info_cache[gkey].update(worktree_status="unknown", dirty_known=False, dirty_count=None)
         return git_info_cache[gkey]
 
     gh_slug = (github_slug or "").strip() or (_parse_github_slug(effective_dir) if has_local else None)
@@ -8083,19 +8520,27 @@ def collect_state(
                 "parallel": g["parallel"],
             }
 
+    def immutable_git(*args: str) -> str:
+        # Only cache object-ID queries; live branch, status and launch checks must remain fresh.
+        def query():
+            return run_cmd(["git", "-C", str(effective_dir), *args]).strip()
+        if fresh:
+            return query()
+        return _snapshot_future(("git-proof", effective_dir, args), query, 60.0).result()
+
     # Find impl branch HEAD to check merged tickets (reusing single git for-each-ref snapshot)
-    impl_wt = next((w for w in worktrees if w.get("branch") == f"{version}-impl"), None)
     impl_merged_branches: set[str] = set()
     impl_merge_by_parent: dict[str, dict[str, Any]] = {}
     impl_merge_by_branch: dict[str, dict[str, Any]] = {}
-    impl_base_sha: str | None = (impl_wt.get("head") if impl_wt else None) or local_branches.get(f"{version}-impl")
-    if impl_base_sha and has_local and is_git_repo(effective_dir):
-        merged_out = run_cmd(["git", "-C", str(effective_dir), "branch", "--merged", f"{version}-impl"], timeout=3.0)
-        for line in merged_out.splitlines():
+    impl_base_sha = local_branches.get(f"{version}-impl")
+    merge_known = False
+    if impl_base_sha and inventory_known:
+        merged_out = _command_output(["git", "-C", str(effective_dir), "branch", "--merged", impl_base_sha], timeout=3.0)
+        for line in (merged_out or "").splitlines():
             b = line.strip().lstrip("*+ ").strip()
             if b:
                 impl_merged_branches.add(b)
-        merges_out = run_cmd(
+        merges_out = _command_output(
             [
                 "git",
                 "-C",
@@ -8106,11 +8551,12 @@ def collect_state(
                 "--format=%h|%P|%ct|%s",
                 "-n",
                 "200",
-                f"{version}-impl",
+                impl_base_sha,
             ],
             timeout=3.0,
         )
-        for line in merges_out.splitlines():
+        merge_known = merged_out is not None and merges_out is not None
+        for line in (merges_out or "").splitlines():
             parts = line.split("|", 3)
             if len(parts) != 4:
                 continue
@@ -8120,10 +8566,10 @@ def collect_state(
                 m_epoch = int(epoch_str.strip())
             except ValueError:
                 m_epoch = 0
-            mc_info = {"sha": m_sha.strip(), "subject": subj.strip(), "epoch": m_epoch}
+            mc_info = {"sha": m_sha.strip(), "subject": subj.strip(), "epoch": m_epoch,
+                       "tip": parents[1] if len(parents) == 2 else ""}
             for p_sha in parents[1:]:
                 impl_merge_by_parent.setdefault(p_sha, mc_info)
-                impl_merge_by_parent.setdefault(p_sha[:8], mc_info)
             bm = MERGE_BRANCH_SUBJECT_RE.match(subj.strip())
             if bm:
                 impl_merge_by_branch.setdefault(bm.group(1), mc_info)
@@ -8149,6 +8595,12 @@ def collect_state(
             continue
         runs_by_ticket.setdefault(tid, []).append(meta)
         all_runs.append(meta)
+    for tid, attempts in runs_by_ticket.items():
+        if tid not in pre_exec_ids:
+            attempts.sort(key=_run_order)
+    resets = {p.stem: p.stat().st_mtime for p in (orch_dir / version / ".monitor-resets").glob("*.reset")}
+    approvals = safe_read_json(orch_dir / version / "approved-noops.json")
+    receipts = safe_read_json(orch_dir / version / "reverified-merges.json")
     stage_ticket_ids: dict[str, list[str]] = {}
     extra_tickets: list[dict[str, Any]] = []
     seen_extra: set[str] = set()
@@ -8218,6 +8670,7 @@ def collect_state(
         runs = runs_by_ticket.get(tid, [])
         last = runs[-1] if runs else {}
         act = active_meta.get(tid) or {}
+        lineage: dict[str, str] = {}
         attached_parent = _infer_remediation_parent(
             tid,
             act,
@@ -8228,16 +8681,10 @@ def collect_state(
             orch_dir,
             version,
             extra_parent_map=extra_parent_map,
+            lineage=lineage,
         )
         if attached_parent:
             extra_parent_map[tid] = attached_parent
-        if attached_parent and attached_parent in ticket_group_map:
-            parent_grp = ticket_group_map[attached_parent]
-            ticket_group_map[tid] = {
-                "index": parent_grp["index"],
-                "name": parent_grp["name"],
-                "parallel": parent_grp["parallel"],
-            }
         extra_tickets.append({
             "id": tid,
             "title": f"Task / Remediation ({tid})",
@@ -8251,37 +8698,28 @@ def collect_state(
             "hardware_notes": "",
             "verification_cmd": "",
             "attached_to": attached_parent,
+            **lineage,
         })
 
-    # Second pass for chained remediations whose parent remediation appeared later in iteration order
-    if extra_parent_map:
-        for et in extra_tickets:
-            if et.get("attached_to"):
-                continue
+    # Resolve chains independently of log iteration order, keeping the direct parent for display.
+    extra_by_id = {et["id"]: et for et in extra_tickets}
+    for et in extra_tickets:
+        parent = et["parent_id"]
+        seen = {et["id"]}
+        while parent in extra_by_id and parent not in seen:
+            seen.add(parent)
+            upstream = extra_by_id[parent]
+            parent = upstream["parent_id"] or upstream["attached_to"]
+        if parent in spec_ids or parent in available_stage_ids:
+            et["attached_to"] = parent
+        elif not et["attached_to"] and extra_parent_map:
             tid = et["id"]
-            runs = runs_by_ticket.get(tid, [])
-            act = active_meta.get(tid) or {}
-            attached_parent = _infer_remediation_parent(
-                tid,
-                act,
-                runs,
-                spec_tickets,
-                ticket_group_map,
-                available_stage_ids,
-                orch_dir,
-                version,
-                extra_parent_map=extra_parent_map,
+            et["attached_to"] = _infer_remediation_parent(
+                tid, active_meta.get(tid) or {}, runs_by_ticket.get(tid, []), spec_tickets,
+                ticket_group_map, available_stage_ids, orch_dir, version, extra_parent_map=extra_parent_map,
             )
-            if attached_parent:
-                et["attached_to"] = attached_parent
-                extra_parent_map[tid] = attached_parent
-                if attached_parent in ticket_group_map:
-                    parent_grp = ticket_group_map[attached_parent]
-                    ticket_group_map[tid] = {
-                        "index": parent_grp["index"],
-                        "name": parent_grp["name"],
-                        "parallel": parent_grp["parallel"],
-                    }
+        if et["attached_to"] in ticket_group_map:
+            ticket_group_map[et["id"]] = dict(ticket_group_map[et["attached_to"]])
 
     combined_tickets = spec_tickets + extra_tickets
 
@@ -8401,18 +8839,26 @@ def collect_state(
         run_base_sha = (act or {}).get("base_sha") or (latest_run or {}).get("base_sha") or ""
         base_sha = run_base_sha or impl_base_sha
 
-        git_info = _cached_git_info(wt_path, branch_name, base_sha)
+        git_info = _cached_git_info(wt_path, branch_name, base_sha, latest_run)
+        git_info["merge_known"] = merge_known
+        ahead_count = git_info.get("ahead_count")
         branch_tip_sha = local_branches.get(branch_name) or ""
-        merge_commit = (
-            impl_merge_by_parent.get(branch_tip_sha)
-            or (impl_merge_by_parent.get(branch_tip_sha[:8]) if branch_tip_sha else None)
-            or impl_merge_by_branch.get(branch_name)
-        )
+        # Never fall back to an older merge by name for a live (possibly
+        # recreated) branch. For a pruned branch inspect the actual side tip.
+        merge_commit = (impl_merge_by_parent.get(branch_tip_sha) if branch_tip_sha
+                        else impl_merge_by_branch.get(branch_name))
+        merged_tip = branch_tip_sha or (merge_commit or {}).get("tip", "")
         latest_commit_subject = (
             str(git_info["commits"][0].get("subject") or "")
             if git_info.get("commits")
             else ""
         )
+        landed_at = (merge_commit or {}).get("epoch", 0)
+        if merged_tip and (not branch_tip_sha or (not merge_commit and branch_name in impl_merged_branches)):
+            tip_info = immutable_git("show", "-s", "--format=%ct|%s", merged_tip)
+            epoch, _, latest_commit_subject = tip_info.partition("|")
+            if not merge_commit and epoch.isdigit():
+                landed_at = int(epoch)  # fast-forward integration
         is_wip_tip = bool(WIP_COMMIT_RE.match(latest_commit_subject))
 
         is_running = bool(act or live_stat or _has_live_stage_process(tid))
@@ -8422,56 +8868,46 @@ def collect_state(
             and not is_running
             and (latest_run.get("exit_code") is None or latest_run.get("exit_code") != 0)
         )
-        # Safeguard: only promote a ticket to merged when Git proves non-WIP work
-        # from this run landed on <version>-impl with a clean working tree (blocks 0-commit
-        # branches sitting at base_sha, unmerged truncated runs, WIP commits, and failed re-runs).
-        has_zero_commit_branch = bool(
-            run_base_sha
-            and git_info.get("exists")
-            and git_info.get("ahead_count", 0) == 0
-            and branch_tip_sha not in impl_merge_by_parent
-            and (not branch_tip_sha or branch_tip_sha[:8] not in impl_merge_by_parent)
-        )
-        has_verified_commits = bool(
-            not is_wip_tip
-            and (
-                (bool(run_base_sha) and git_info.get("ahead_count", 0) > 0)
-                or (
-                    not run_base_sha
-                    and bool(branch_tip_sha)
-                    and (
-                        branch_tip_sha in impl_merge_by_parent
-                        or branch_tip_sha[:8] in impl_merge_by_parent
-                    )
-                )
+        run = latest_run or {}
+        dispatched = parse_iso_utc(run.get("dispatch_utc"))
+        finished = parse_iso_utc(run.get("completed_utc"))
+        current_run = bool(
+            impl_base_sha and not is_running and dispatched and finished and dispatched <= finished
+            and run["mtime"] > resets.get(tid, 0) and dispatched >= int(resets.get(tid, 0))
+            and not run.get("stopped_by_user")
+            and merge_known and (
+                (wt_path is None and git_info.get("worktree_status") == "absent")
+                or (wt and wt.get("head") == branch_tip_sha and git_info.get("dirty_known")
+                    and git_info.get("dirty_count") == 0)
             )
         )
-        run_dispatch_ts = parse_iso_utc((latest_run or {}).get("dispatch_utc")) if latest_run else None
-        deleted_branch_merged = bool(
-            not git_info.get("exists")
-            and branch_name not in local_branches
-            and merge_commit is not None
-            and run_dispatch_ts is not None
-            and int(merge_commit.get("epoch") or 0) >= int(run_dispatch_ts) - 5
+        is_merged = bool(
+            current_run and merged_tip and latest_commit_subject and not is_wip_tip
+            and (not branch_tip_sha or (git_info.get("history_known") and ahead_count is not None and ahead_count > 0))
+            and branch_name != f"{version}-impl" and landed_at >= dispatched
+            and (branch_name in impl_merged_branches or (not branch_tip_sha and merge_commit))
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", run_base_sha)
+            and merged_tip != run_base_sha
         )
-        clean_merged = bool(
-            has_clean_exit
-            and not is_wip_tip
-            and git_info.get("dirty_count", 0) == 0
-            and (
-                (branch_name in impl_merged_branches and not has_zero_commit_branch)
-                or deleted_branch_merged
-            )
+        if is_merged:
+            ancestor = immutable_git("merge-base", run_base_sha, merged_tip)
+            if not ancestor:
+                git_info["merge_known"] = False
+            is_merged = bool(ancestor and ancestor.strip() == run_base_sha)
+        merged_after_nonzero_exit = is_merged and has_failed_exit
+        # A local operator may approve a no-op for ONE successful run on ONE
+        # integration. Never infer approval from worker output or an empty diff.
+        approval = approvals.get(tid) if isinstance(approvals, dict) else None
+        approved_noop = bool(
+            current_run and has_clean_exit and run_base_sha == impl_base_sha
+            and (not branch_tip_sha or branch_tip_sha == impl_base_sha)
+            and isinstance(approval, dict) and approval.get("approved") is True
+            and approval.get("run_id") == run["run_id"] and approval.get("integration_sha") == impl_base_sha
         )
-        merged_after_nonzero_exit = bool(
-            has_failed_exit
-            and git_info.get("dirty_count", 0) == 0
-            and (
-                (branch_name in impl_merged_branches and has_verified_commits)
-                or deleted_branch_merged
-            )
-        )
-        is_merged = clean_merged or merged_after_nonzero_exit
+        # Preserve actual merges with a warning, but a failed remediation
+        # cannot authorize another stage even if its branch was merged.
+        proof = _reverified_merge(orch_dir / version, receipts, tid, run, merged_tip) if is_merged and tid in spec_ids else ""
+        integrated = approved_noop or (is_merged and (has_clean_exit or proof != "" or (tid in spec_ids and run["output_truncated"])))
 
         if is_running:
             status = "running"
@@ -8481,7 +8917,7 @@ def collect_state(
             status = "completed"
         elif has_failed_exit or is_wip_tip:
             status = "failed"
-        elif git_info.get("ahead_count", 0) > 0 and not is_wip_tip:
+        elif ahead_count is not None and ahead_count > 0 and not is_wip_tip:
             status = "completed"
         else:
             status = "pending"
@@ -8528,7 +8964,12 @@ def collect_state(
             "group_name": grp["name"],
             "parallel": grp["parallel"],
             "attached_to": t.get("attached_to") or "",
+            "parent_id": t.get("parent_id") or t.get("attached_to") or "",
+            "downstream_owner": t.get("downstream_owner") or "",
             "status": status,
+            "integration_verified": integrated,
+            "reverification": proof,
+            "approved_noop": approved_noop,
             "merged_with_warning": bool(merged_after_nonzero_exit),
             "output_truncated": bool(latest_run and latest_run.get("output_truncated")),
             "exit_reason": str((latest_run or {}).get("exit_reason") or ""),
@@ -8546,6 +8987,8 @@ def collect_state(
             "git": git_info,
         })
 
+    integrated_ids = {n["id"] for n in nodes if n["integration_verified"]}
+
     # Compute DAG streaming plan when project provides tools/orchestrator/dispatch.py
     done_states = {"completed", "merged"}
     dag_plan: dict[str, Any] = {
@@ -8559,7 +9002,7 @@ def collect_state(
     if parsed_toolkit_specs and orch_mods:
         try:
             dispatch_mod = orch_mods["dispatch"]
-            merged_ids = {tid for tid, st in node_status_map.items() if st in done_states}
+            merged_ids = integrated_ids
             active_ids = {tid for tid, st in node_status_map.items() if st == "running"}
             active_bounds = {
                 tid: list(meta.get("owns") or []) + list(meta.get("shared_edits") or [])
@@ -8576,6 +9019,8 @@ def collect_state(
         except Exception:
             pass
 
+    dag_plan["next_wave"] = [w for w in dag_plan.get("next_wave", [])
+                             if node_status_map.get(w["ticket_id"]) == "pending"]
     next_wave_map = {item["ticket_id"]: item for item in dag_plan.get("next_wave", [])}
     ready_plan_map = {item["ticket_id"]: item for item in dag_plan.get("ready", [])}
     blocked_plan_map = {item["ticket_id"]: item for item in dag_plan.get("blocked", [])}
@@ -8598,7 +9043,7 @@ def collect_state(
                 n["block_reason"] = f"Owns overlap with {', '.join(conflicts)}"
             else:
                 deps = n["depends_on"]
-                if not deps or all(node_status_map.get(d) in done_states for d in deps):
+                if not deps or all(d in integrated_ids for d in deps):
                     n["status"] = "ready"
                 else:
                     n["status"] = "blocked"
@@ -8695,6 +9140,8 @@ def collect_state(
 
             if stage_running:
                 st = "running"
+            elif st_meta == "blocked" or (sid == "ORCHESTRATOR" and pipeline_state.get("status") == "blocked"):
+                st = "blocked"
             elif st_meta in ("completed", "skipped") or (latest and latest.get("exit_code") == 0) or fallback_completed:
                 st = "completed"
             elif st_meta == "failed" or (latest and (latest.get("exit_code") is None or latest.get("exit_code") != 0)):
@@ -8738,7 +9185,7 @@ def collect_state(
                 "hardware_flag": "",
                 "needs_hardware": False,
                 "next_wave": False,
-                "block_reason": "",
+                "block_reason": (stage_meta.get("owner_action") or pipeline_state.get("owner_action") or "") if st_meta == "blocked" else "",
                 "mirror_dir": "",
                 "brief_rel_path": None,
                 "brief_bytes": 0,
@@ -8898,7 +9345,7 @@ def collect_state(
                 key=lambda r: str(r.get("dispatch_utc") or r.get("run_id") or ""),
             )
         any_ticket_activity = any(n["status"] in ("running", "completed", "merged", "failed") for n in nodes)
-        all_tickets_done = bool(spec_tickets) and all(node_status_map.get(t["id"]) in done_states for t in spec_tickets)
+        all_tickets_done = bool(spec_tickets) and spec_ids <= integrated_ids
         orch_node = build_pre_stage(
             "ORCHESTRATOR",
             f"Execution Pipeline Handoff ({version})",
@@ -8957,15 +9404,25 @@ def collect_state(
         leaf_ticket_ids = [t["id"] for t in spec_tickets if t["id"] not in all_dep_targets]
         if not leaf_ticket_ids:
             leaf_ticket_ids = [spec_tickets[-1]["id"]]
-        impl_remediation_blocking = any(
-            (not et.get("attached_to") or et.get("attached_to") in spec_ids or et.get("attached_to") == "ORCHESTRATOR")
-            and node_status_map.get(et["id"]) not in done_states
-            for et in extra_tickets
-        )
-        all_impl_done = (
-            all(node_status_map.get(t["id"]) in done_states for t in spec_tickets)
-            and not impl_remediation_blocking
-        )
+        # Remediation attachment controls layout, not authorization. Every
+        # implementation and fix must be accounted for, even after a reset.
+        reset_tickets = set(resets) - pre_exec_ids - set(POST_EXEC_AUTO_START_STAGES)
+        all_impl_done = bool(impl_base_sha and (spec_ids | seen_extra | reset_tickets) <= integrated_ids)
+        ticket_runs = [runs_by_ticket[tid][-1] for tid in integrated_ids]
+        for sid in pre_exec_ids:
+            prior = runs_by_ticket.get(sid, [])
+            if sid in resets and (not prior or prior[-1]["mtime"] <= resets[sid] or prior[-1]["exit_code"] != 0):
+                all_impl_done = False
+        # A restarted execution run supersedes earlier reviews, even when it
+        # leaves the same implementation SHA behind.
+        execution = runs_by_ticket.get("ORCHESTRATOR", [])
+        if execution:
+            ticket_runs.append(execution[-1])
+            all_impl_done &= execution[-1]["exit_code"] == 0
+        if has_pre_exec:
+            all_impl_done &= not any(node_status_map.get(sid) in ("running", "failed") for sid in pre_exec_ids)
+            all_impl_done &= node_status_map.get("ORCHESTRATOR") != "blocked" and pipeline_state.get("status") != "blocked"
+        review_runs: dict[str, dict[str, Any]] = {}
 
         def build_stage_node(
             stage_id: str,
@@ -8983,7 +9440,7 @@ def collect_state(
             runs: list[dict[str, Any]] = []
             for mtid in mapped_tids:
                 runs.extend(runs_by_ticket.get(mtid, []))
-            runs.sort(key=lambda r: (float(r.get("mtime") or 0.0), str(r.get("dispatch_utc") or r.get("run_id") or "")))
+            runs.sort(key=_run_order)
             latest = runs[-1] if runs else None
             act = None
             live_stat = None
@@ -9009,24 +9466,30 @@ def collect_state(
             stage_running = bool(act or live_stat or _has_live_stage_process(stage_id))
             release_tagged = bool(stage_id == "RELEASE-LOCK" and version and version in git_tags and prereqs_done)
 
+            upstream = ticket_runs + [review_runs[d] for d in deps if d in review_runs]
+            current = bool(latest and prereqs_done and latest["mtime"] > resets.get(stage_id, 0)
+                           and _current_review(latest, impl_base_sha, upstream))
             if stage_running:
                 st = "running"
-            elif latest and latest.get("exit_code") == 0:
-                st = "completed"
-            elif latest and (latest.get("exit_code") is None or latest.get("exit_code") != 0):
+            elif not prereqs_done:
+                st = "blocked"
+            elif latest and latest.get("exit_code") != 0:
                 st = "failed"
+            elif current:
+                st = "completed"
             elif release_tagged:
                 st = "completed"
-            elif prereqs_done:
-                st = "ready"
             else:
-                st = "blocked"
+                st = "ready"
 
             stage_role_key = PIPELINE_ROLE_ALIASES.get(str(owner).strip().lower(), "")
             eff_prov, eff_mod, eff_think, eff_src = resolve_stage_routing(stage_role_key)
             node_obj: dict[str, Any] = {
                 "id": stage_id,
                 "kind": "milestone",
+                "prereqs_met": prereqs_done,
+                "integration_sha": impl_base_sha,
+                "launch_branch": default_branch,
                 "title": title,
                 "owner": owner,
                 "role_key": stage_role_key,
@@ -9044,7 +9507,8 @@ def collect_state(
                 "hardware_flag": (act or {}).get("hardware_flag") or "",
                 "needs_hardware": False,
                 "next_wave": False,
-                "block_reason": "",
+                "block_reason": ("Integration or required reviews not verified" if st == "blocked" else
+                                 "Previous result is stale or missing integration evidence" if st == "ready" and latest else ""),
                 "mirror_dir": (act or {}).get("mirror_dir") or "",
                 "brief_rel_path": brief_rel,
                 "brief_bytes": brief_bytes,
@@ -9055,7 +9519,7 @@ def collect_state(
                 "output_truncated": bool(latest and latest.get("output_truncated")),
                 "exit_reason": str((latest or {}).get("exit_reason") or ""),
                 "stopped_by_user": bool(latest and latest.get("stopped_by_user")),
-                "branch": br,
+                "branch": default_branch if st in ("failed", "ready") else br,
                 "worktree": str(wt_path) if wt_path else "",
                 "live": live_stat,
                 "active_meta": act,
@@ -9088,6 +9552,17 @@ def collect_state(
                         (sub_by_id.get("verdict") or {}).get("status") == "failed"
                         or (sub_by_id.get("gates") or {}).get("status") == "failed"
                     )
+                if stage_id != "RELEASE-LOCK":
+                    # Require an affirmative verdict in THIS log, not just a
+                    # zero exit, inferred substep status or a previous report.
+                    text = _read_latest_run_log(orch_dir, runs).replace("*", "").replace("`", "")
+                    verdicts = re.findall(r"(?im)^\s*(?:[-+]\s+)?(?:(?:overall|verdict|decision)\s*:\s*)?"
+                                          r"(PASS|FAIL|BLOCKED|APPROVED|CHANGES APPLIED|REJECTED)\b", text)
+                    allowed = {"APPROVED", "CHANGES APPLIED"} if stage_id == "CODE-REVIEW" else {"PASS"}
+                    verdict_failed |= not verdicts or verdicts[-1].upper() not in allowed
+                    verdict_failed |= any(v.upper() in {"BLOCKED", "FAIL", "REJECTED"} for v in verdicts)
+                    if stage_id == "CODE-REVIEW":
+                        verdict_failed |= bool(re.search(r"(?i)Remaining Findings\s*:\s*[1-9]", text))
                 if verdict_failed:
                     st = "failed"
                     node_obj["status"] = st
@@ -9095,6 +9570,8 @@ def collect_state(
 
             node_obj["substeps"] = md["substeps"]
             node_obj["stage_details"] = md
+            if st == "completed" and latest:
+                review_runs[stage_id] = latest
             node_status_map[stage_id] = st
             return node_obj
 
@@ -9157,15 +9634,7 @@ def collect_state(
             stage1_ids.append("REVIEW-ART")
 
         prev_ids = stage1_ids or leaf_ticket_ids
-        stage1_remediation_blocking = any(
-            et.get("attached_to") in set(stage1_ids)
-            and node_status_map.get(et["id"]) not in done_states
-            for et in extra_tickets
-        )
-        prev_done = (
-            all(node_status_map.get(sid) in done_states for sid in prev_ids)
-            and not stage1_remediation_blocking
-        )
+        prev_done = all_impl_done and all(sid in review_runs for sid in stage1_ids)
         if stage1_ids:
             next_group_idx += 1
 
@@ -9185,15 +9654,7 @@ def collect_state(
                 )
             )
             prev_ids = ["CODE-REVIEW"]
-            stage2_remediation_blocking = any(
-                et.get("attached_to") == "CODE-REVIEW"
-                and node_status_map.get(et["id"]) not in done_states
-                for et in extra_tickets
-            )
-            prev_done = (
-                node_status_map.get("CODE-REVIEW") in done_states
-                and not stage2_remediation_blocking
-            )
+            prev_done = prev_done and "CODE-REVIEW" in review_runs
             next_group_idx += 1
 
         release_branch = str(pipeline_state.get("branch") or f"{version}-spec")
@@ -9223,6 +9684,23 @@ def collect_state(
                     "active": rn["status"] in ("running", "ready") and node_status_map.get(dep) in done_states,
                     "done": rn["status"] in done_states and node_status_map.get(dep) in done_states,
                 })
+
+    # Null exit is not liveness. Match the dispatch, not the (often reused) attempt number.
+    for n in nodes:
+        stage = (pipeline_state.get("stages") or {}).get(n["id"]) or {}
+        current = n.get("active_meta") or n.get("live") or (stage if stage.get("status") == "running" else {})
+        pid = current.get("pid")
+        live_id = current.get("run_id") if (
+            n["status"] == "running" and type(pid) is int and pid > 0 and pid_alive(pid)
+        ) else None
+        runs = n.get("runs") or []
+        live_run = next((r for r in reversed(runs) if live_id and r["run_id"] == live_id), None)
+        for number, run in enumerate(runs, 1):
+            run["dispatch_number"] = number
+            run["is_live"] = bool(
+                run is live_run and run["exit_code"] is None and not run.get("completed_utc")
+                and (run.get("pid") is None or run["pid"] == pid)
+            )
 
     # Ensure every attached remediation inherits its parent node's column group metadata
     parent_by_id = {pn["id"]: pn for pn in nodes}
@@ -9254,9 +9732,34 @@ def collect_state(
 
     # Activity timeline
     timeline: list[dict[str, Any]] = []
+    # Historical merges can outlive dispatch files. Don't recreate runnable nodes or infer a reset.
+    historical_merges = {}
+    for branch, merge in impl_merge_by_branch.items():
+        prefix = f"{version}-impl-"
+        tid = branch.removeprefix(prefix)
+        if not branch.startswith(prefix) or tid in parent_by_id or not re.match(r"^(REM\d*|QG-FIX|CR-FIX)-", tid):
+            continue
+        historical_merges[tid] = merge["sha"]
+        timeline.append({
+            "time": datetime.datetime.fromtimestamp(merge["epoch"], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "type": "merge", "ticket": tid, "message": f"{tid} merge {merge['sha']} — dispatch unavailable",
+        })
+    reset_history = []
+    for line in safe_read_tail(orch_dir / version / "monitor-resets.jsonl", max_lines=100).splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) for k in ("ticket_id", "run_id", "reset_utc")):
+            continue
+        reset_history.append(entry)
+        timeline.append({"time": entry["reset_utc"], "type": "reset", "ticket": entry["ticket_id"],
+                         "message": f"Reset {entry['ticket_id']} — dispatch {entry['run_id']} removed"})
     for r in all_runs:
         if r.get("dispatch_utc"):
-            att = f", attempt {r['attempt']}" if r.get("attempt") else ""
+            att = f", dispatch #{r['dispatch_number']}" if r.get("dispatch_number") else ""
+            if r.get("attempt"):
+                att += f", reported attempt {r['attempt']}"
             timeline.append({
                 "time": r["dispatch_utc"],
                 "type": "dispatch",
@@ -9321,7 +9824,6 @@ def collect_state(
     proj_name = project_name_override or (effective_dir.name if has_local else (gh_slug.split("/")[-1] if gh_slug else project_id))
     payload = {
         "server_time_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "projects": projects_list,
         "project": {
             "id": project_id,
             "name": proj_name,
@@ -9377,12 +9879,506 @@ def collect_state(
         "nodes": nodes,
         "edges": edges,
         "timeline": timeline[:40],
+        "reset_history": reset_history,
+        "historical_merges": historical_merges,
         "previews": previews,
     }
 
-    with _CACHE_LOCK:
-        _CACHE[cache_key] = (now, payload)
     return payload
+
+
+def _get_ps_tree_rows() -> list[dict[str, Any]]:
+    """Snapshot all visible processes (pid, ppid, cpu, etime, args) for child-tree tracing."""
+    out = run_cmd(["ps", "-eo", "pid,ppid,pcpu,etime,args"], timeout=3.0)
+    rows: list[dict[str, Any]] = []
+    for line in out.splitlines()[1:]:
+        parts = line.strip().split(None, 4)
+        if len(parts) < 5:
+            continue
+        pid_s, ppid_s, cpu_s, etime, args = parts
+        if not pid_s.isdigit():
+            continue
+        try:
+            cpu_val = float(cpu_s)
+        except ValueError:
+            cpu_val = 0.0
+        rows.append({
+            "pid": int(pid_s),
+            "ppid": int(ppid_s) if ppid_s.isdigit() else 0,
+            "cpu": cpu_val,
+            "etime": etime,
+            "args": args,
+        })
+    return rows
+
+
+def _extract_ticket_id(text: str) -> str:
+    m = re.search(r"\b((?:ARCH|TASK|REM\d*)-[A-Z0-9-]+)\b", text or "", re.IGNORECASE)
+    return m.group(1).upper() if m else ""
+
+
+def _describe_command_human(cmd: str, is_overseer: bool = False) -> tuple[str, str] | None:
+    """Translate a raw subprocess command into (human_summary, category), or None for noisy wrappers."""
+    raw = " ".join((cmd or "").strip().split())
+    if not raw:
+        return None
+    low = raw.lower()
+
+    # Skip internal runtime wrappers that don't tell the user what work is happening
+    if (
+        re.fullmatch(r"(?:/\S+/)?(?:pi|sh|bash|zsh)", low)
+        or "agy acp" in low
+        or "pi-profile " in low
+        or "pipeline.py stage-start" in low
+        or re.match(r"^(?:/bin/)?(?:sh|bash)\s+-c\s+git-lfs\s+filter-process", low)
+    ):
+        return None
+
+    ticket = _extract_ticket_id(raw)
+    ticket_suffix = f" for {ticket}" if ticket else ""
+
+    # Only a standalone, recognized query is evidence of inspection. A path or
+    # `git status` inside a shell script says nothing about its other actions.
+    if is_overseer and re.fullmatch(
+        r"(?:/\S+/)?(?:git status|ps (?:aux|-ef)|(?:cat|tail|head) [\w./-]+(?:\.log|\.json))(?: [\w./=-]+)*", low
+    ):
+        return ("Inspecting pipeline status (read-only command observed)", "inspect")
+
+    if "git worktree add" in low or "git worktree prune" in low:
+        branch_m = re.search(r"git\s+worktree\s+add\s+\S+\s+([A-Za-z0-9._/-]+)", raw)
+        branch = branch_m.group(1) if branch_m else ""
+        if not ticket and branch:
+            ticket = _extract_ticket_id(branch)
+            ticket_suffix = f" for {ticket}" if ticket else ""
+        br_txt = f" ({branch})" if branch else ""
+        lfs_txt = " and pulling Git LFS assets" if "lfs pull" in low else ""
+        action = "Rebuilding" if "rm -rf" in low or "prune" in low else "Creating"
+        return (f"{action} git worktree{ticket_suffix}{br_txt}{lfs_txt}", "git")
+
+    if "git-lfs" in low or "git lfs" in low:
+        return (f"Downloading Git LFS assets{ticket_suffix}", "git")
+
+    if "build.bat" in low or "unrealbuildtool" in low or "msbuild" in low or "cl.exe" in low:
+        target_m = re.search(r"build\.bat\s+([A-Za-z0-9_]+)", raw, re.IGNORECASE)
+        target = f" ({target_m.group(1)})" if target_m else ""
+        return (f"Compiling Unreal Engine C++ target{target}{ticket_suffix}", "build")
+
+    if "unrealeditor-cmd" in low or "run_ue_steps.py" in low or "run_playtests.py" in low:
+        if "playtest" in low:
+            return (f"Running Unreal Engine automated playtests{ticket_suffix}", "test")
+        return (f"Running Unreal Engine editor automation steps{ticket_suffix}", "build")
+
+    if "sync_win_mirror" in low or "robocopy" in low or "rsync" in low:
+        return (f"Syncing workspace files to the Windows build mirror{ticket_suffix}", "sync")
+
+    if "dispatch.py" in low:
+        if "verify-deferred" in low:
+            return (f"Running deferred build/verification{ticket_suffix}", "verify")
+        if "merge" in low:
+            return (f"Merging completed work{ticket_suffix}", "git")
+        return (f"Dispatching sub-agent work{ticket_suffix}", "dispatch")
+
+    if "blender" in low or "build_all_meshes.py" in low or "pack_pbr_maps.py" in low or "render_contact_sheets.py" in low:
+        if "contact_sheets" in low:
+            return (f"Rendering visual contact sheets{ticket_suffix}", "art")
+        if "pack_pbr" in low:
+            return (f"Packing PBR texture maps{ticket_suffix}", "art")
+        return (f"Generating 3D meshes and art assets in Blender{ticket_suffix}", "art")
+
+    if any(tok in low for tok in ("run_gates.py", "verify-all.sh", "pytest", "unittest", "node --test", "npm test")):
+        return (f"Running automated tests and quality gates{ticket_suffix}", "test")
+
+    if re.search(r"\bgit merge(?:\s|$)", low):
+        return (f"Merging branch changes{ticket_suffix}", "git")
+    if "git rebase" in low:
+        return (f"Rebasing branch{ticket_suffix}", "git")
+    if "git push" in low:
+        return (f"Pushing commits to GitHub{ticket_suffix}", "git")
+    if "git commit" in low:
+        return (f"Committing changes{ticket_suffix}", "git")
+    if "git reset" in low:
+        return (f"Checking out / resetting git files{ticket_suffix}", "git")
+    if "gh pr " in low:
+        return (f"Updating or checking GitHub pull request{ticket_suffix}", "command")
+    if not is_overseer and ("git status" in low or "git diff" in low or "git log" in low):
+        return (f"Inspecting repository status and changes{ticket_suffix}", "inspect")
+
+    short = raw if len(raw) <= 110 else raw[:107] + "..."
+    return (f"Running command: {short}", "command")
+
+
+def _collect_descendant_activities(
+    root_pids: set[int],
+    ps_rows: list[dict[str, Any]],
+    is_overseer: bool = False,
+) -> list[dict[str, str]]:
+    """Walk descendant processes of root_pids and return deduplicated human-readable step items."""
+    if not root_pids:
+        return []
+    children_by_ppid: dict[int, list[dict[str, Any]]] = {}
+    by_pid: dict[int, dict[str, Any]] = {}
+    for row in ps_rows:
+        pid = int(row.get("pid") or 0)
+        ppid = int(row.get("ppid") or 0)
+        by_pid[pid] = row
+        children_by_ppid.setdefault(ppid, []).append(row)
+
+    visited: set[int] = set()
+    queue: list[int] = [p for p in root_pids if p > 1 and p in by_pid]
+    descendants: list[dict[str, Any]] = []
+    while queue:
+        cur = queue.pop(0)
+        if cur in visited:
+            continue
+        visited.add(cur)
+        if cur in by_pid:
+            descendants.append(by_pid[cur])
+        for child in children_by_ppid.get(cur, []):
+            cpid = int(child.get("pid") or 0)
+            if cpid and cpid not in visited:
+                queue.append(cpid)
+
+    steps: list[dict[str, str]] = []
+    seen_labels: set[str] = set()
+    for row in descendants:
+        args = str(row.get("args") or "")
+        described = _describe_command_human(args, is_overseer=is_overseer)
+        if not described:
+            continue
+        label, category = described
+        if label in seen_labels:
+            continue
+        seen_labels.add(label)
+        short_raw = args if len(args) <= 180 else args[:177] + "..."
+        steps.append({
+            "summary": label,
+            "category": category,
+            "pid": str(row.get("pid") or ""),
+            "etime": str(row.get("etime") or ""),
+            "raw": short_raw,
+        })
+    # Classify the whole snapshot before limiting the number of displayed rows.
+    return steps
+
+
+def _extract_log_blocker_hint(orch_dir: Path | None, rel_path: str | None) -> str:
+    """Extract a concise human-readable blocker line from the tail of a stage log, if present."""
+    if not orch_dir or not rel_path:
+        return ""
+    try:
+        target = (orch_dir / rel_path).resolve()
+        if not str(target).startswith(str(orch_dir.resolve()) + os.sep) or not target.is_file():
+            return ""
+        text = target.read_text(encoding="utf-8", errors="replace")[-6000:]
+    except OSError:
+        return ""
+    for pattern in (
+        r"(?:Environmental Blocker|Blocker)\s*[—:-]\s*([^\n]+)",
+        r"Action Required[^:\n]*:\s*([^\n]+)",
+        r"SDK validation failed:\s*([^\n]+)",
+    ):
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            cleaned = re.sub(r"[*`]+", "", m.group(1)).strip()
+            return cleaned[:220]
+    return ""
+
+
+def _humanize_duration(sec: int | float | None) -> str:
+    if sec is None:
+        return ""
+    s = max(0, int(sec))
+    if s < 60:
+        return f"{s}s"
+    m, rem = divmod(s, 60)
+    if m < 60:
+        return f"{m}m {rem}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m}m"
+
+
+def build_pipeline_activity_summary(
+    state: dict[str, Any],
+    orch_dir: Path | None = None,
+    ps_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build a plain-English, zero-token live briefing of what the pipeline and overseer are doing."""
+    proj = state.get("project") or {}
+    version = str(proj.get("version") or "")
+    proj_name = str(proj.get("display_name") or proj.get("name") or proj.get("id") or "Project")
+    nodes = state.get("nodes") or []
+    pipeline_state = state.get("pipeline_state") or {}
+    overseer = state.get("overseer") or {}
+    watchdog_health = state.get("watchdog_health") or {}
+    alerts = state.get("alerts") or []
+
+    rows = ps_rows if ps_rows is not None else _get_ps_tree_rows()
+
+    # 1. Identify active work (running stages/tickets) and trace their live child commands
+    active_work: list[dict[str, Any]] = []
+    for n in nodes:
+        if n.get("status") != "running":
+            continue
+        nid = str(n.get("id") or "")
+        role_key = str(n.get("role_key") or "")
+        title = str(n.get("title") or nid)
+        live = n.get("live") or {}
+        runs = n.get("runs") or []
+        latest_run = runs[-1] if runs else {}
+
+        # Only follow this run's recorded PID. Role, version and repository
+        # names can all be shared by unrelated checkouts on the same host.
+        active = n.get("active_meta") or {}
+        stage = (pipeline_state.get("stages") or {}).get(nid) or {}
+        anchor = active if active.get("pid") else live
+        if not anchor.get("pid") and stage.get("status") == "running":
+            anchor = stage
+        pid = anchor.get("pid")
+        if not pid and nid == "ORCHESTRATOR" and pipeline_state.get("status") == "running" and (
+            stage.get("status") == "running" or str(pipeline_state.get("phase") or "").upper() == nid
+        ):
+            pid = pipeline_state.get("runner_pid")
+        run_id = active.get("run_id") or latest_run.get("run_id")
+        if run_id and anchor.get("run_id") not in (None, "", run_id):
+            pid = None
+        root_pids = {int(pid)} if str(pid).isdigit() else set()
+        steps = _collect_descendant_activities(root_pids, rows)[:6]
+        elapsed_sec = live.get("elapsed_sec") if isinstance(live, dict) else None
+        if elapsed_sec is None and latest_run.get("dispatch_utc"):
+            dts = parse_iso_utc(latest_run.get("dispatch_utc"))
+            if dts is not None:
+                elapsed_sec = max(0, int(time.time() - dts))
+
+        if steps:
+            primary_action = steps[0]["summary"]
+        else:
+            primary_action = "Activity unknown (no matching command observed)"
+
+        active_work.append({
+            "id": nid,
+            "kind": str(n.get("kind") or "ticket"),
+            "title": title,
+            "role": str(n.get("owner") or role_key or "Agent"),
+            "branch": str(n.get("branch") or ""),
+            "elapsed": _humanize_duration(elapsed_sec),
+            "what_it_is_doing": primary_action,
+            "current_steps": steps,
+            "log_rel_path": latest_run.get("rel_path") or "",
+        })
+
+    # 2. Translate Overseer state into plain English
+    ov_status = str(overseer.get("status") or "sleeping")
+    ov_busy = bool(overseer.get("busy"))
+    ov_pid = int(overseer["pid"]) if str(overseer.get("pid")).isdigit() else 0
+    ov_trigger = str(overseer.get("active_trigger") or "")
+    ov_elapsed = _humanize_duration(overseer.get("elapsed_sec")) if ov_busy else ""
+    ov_steps = _collect_descendant_activities({ov_pid} if ov_pid else set(), rows, is_overseer=True) if ov_busy else []
+
+    trigger_map = {
+        "anomaly:watchdog_alert": "a watchdog alert",
+        "anomaly:failed_stage": "a failed pipeline stage",
+        "anomaly:truncated_output": "a truncated agent output",
+        "anomaly:stalled_stage": "a stalled stage",
+        "anomaly:missed_handoff": "a missed stage handoff",
+        "manual_check": "a manual check request",
+        "periodic_checkin": "a scheduled health check-in",
+    }
+    trigger_human = trigger_map.get(ov_trigger, ov_trigger.replace("_", " ") if ov_trigger else "")
+
+    is_read_only_inspection = bool(ov_steps) and all(s["category"] == "inspect" for s in ov_steps)
+    if ov_busy:
+        ov_summary = f"Current turn: {trigger_human or 'trigger unknown'} ({ov_elapsed or 'just started'}). "
+        changes = [s for s in ov_steps if s["category"] in ("git", "dispatch", "sync")]
+        if changes:
+            ov_badge = "Intervening"
+            ov_summary += changes[0]["summary"]
+        elif is_read_only_inspection:
+            ov_badge = "Inspecting (read-only)"
+            ov_summary += "Only inspection commands observed in this snapshot."
+        else:
+            ov_badge = "Activity unknown"
+            ov_summary += "Current activity cannot be determined from the process snapshot."
+    elif ov_status == "awake":
+        ov_badge = "Watching (idle)"
+        ov_summary = "Awake and monitoring the pipeline at zero token cost; will only run a turn if an anomaly occurs."
+    else:
+        ov_badge = "Sleeping"
+        ov_summary = "Asleep — not actively monitoring this run."
+
+    ov_findings = str(overseer.get("last_summary") or "").strip()
+    if ov_findings.startswith("(Overseer exited with code -9"):
+        ov_findings = ""
+
+    overseer_info = {
+        "status": ov_status,
+        "busy": ov_busy,
+        "badge": ov_badge,
+        "summary": ov_summary,
+        "trigger_human": trigger_human,
+        "is_read_only_inspection": is_read_only_inspection,
+        "current_steps": ov_steps[:6],
+        "last_findings": ov_findings[:320],
+        "log_rel_path": str(overseer.get("log_rel_path") or ""),
+    }
+
+    # 3. Progress & Up Next
+    ticket_nodes = [n for n in nodes if n.get("kind") == "ticket"]
+    total_tasks = len(ticket_nodes)
+    done_tasks = sum(n.get("status") in ("completed", "merged") for n in ticket_nodes)
+    ready_nodes = [n for n in ticket_nodes if n.get("status") == "ready"]
+    unmerged_completed = [n for n in ticket_nodes if n.get("status") == "completed"]
+    blocked_nodes = [n for n in ticket_nodes if n.get("status") in ("blocked", "pending")]
+    failed_nodes = [n for n in nodes if n.get("status") == "failed"]
+    pct = int(round((done_tasks / total_tasks) * 100)) if total_tasks > 0 else 0
+
+    up_next: list[str] = []
+    if unmerged_completed:
+        ids = ", ".join(str(n.get("id")) for n in unmerged_completed[:3])
+        up_next.append(f"Verify & merge completed ticket(s): {ids}")
+    if ready_nodes:
+        ids = ", ".join(str(n.get("id")) for n in ready_nodes[:4])
+        up_next.append(f"Ready to start next: {ids}")
+    if blocked_nodes:
+        ids = ", ".join(str(n.get("id")) for n in blocked_nodes[:4])
+        more = f" (+{len(blocked_nodes) - 4} more)" if len(blocked_nodes) > 4 else ""
+        up_next.append(f"Waiting tickets: {ids}{more}")
+    post_milestones = [n for n in nodes if n.get("kind") == "milestone" and n.get("status") not in ("completed", "merged")]
+    if post_milestones:
+        parallel_ids = {"STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"}
+        reviews = [str(n["id"]) for n in post_milestones if n["id"] in parallel_ids]
+        gates = [str(n["id"]) for n in post_milestones if n["id"] not in parallel_ids]
+        if reviews:
+            gates.insert(0, "Parallel: " + " + ".join(reviews) if len(reviews) > 1 else reviews[0])
+        up_next.append("Remaining release gates: " + " → ".join(gates))
+
+    # 4. Blockers & Warnings
+    blockers: list[dict[str, str]] = []
+    for fn in failed_nodes:
+        reason = str(fn.get("exit_reason") or fn.get("block_reason") or "exited with an error")
+        blockers.append({
+            "severity": "error",
+            "title": f"{fn.get('id')} failed",
+            "detail": reason,
+        })
+    for tn in ticket_nodes:
+        if tn.get("status") not in ("completed", "merged"):
+            continue
+        steps = {s["id"]: s for s in tn.get("substeps") or (tn.get("stage_details") or {}).get("substeps") or []}
+        checks = [steps.get(k) or {"detail": f"{k} unknown"} for k in ("verify", "gates")]
+        outstanding = [s for s in checks if s.get("status") != "completed"]
+        if outstanding:
+            failed = any(s.get("status") == "failed" for s in outstanding)
+            blockers.append({
+                "severity": "error" if failed else "warning",
+                "title": f"{tn.get('id')} {tn['status']} — verification {'failed' if failed else 'unknown'}",
+                "detail": " · ".join(str(s.get("detail") or "Missing check evidence") for s in outstanding),
+            })
+    for tn in nodes:
+        if tn.get("output_truncated") and tn.get("status") != "merged":
+            blockers.append({
+                "severity": "warning",
+                "title": f"{tn.get('id')} hit output token limit",
+                "detail": "Its output was truncated and may need a resume or retry.",
+            })
+
+    orch_node = next((n for n in nodes if n.get("id") == "ORCHESTRATOR"), None)
+    remaining_work = len(ready_nodes) + len(blocked_nodes) + len(unmerged_completed)
+    if pipeline_state.get("status") == "blocked":
+        blockers.insert(0, {"severity": "error", "title": "Orchestrator blocked",
+                            "detail": pipeline_state.get("owner_action") or pipeline_state.get("error") or "Check the latest dispatch."})
+    elif orch_node and orch_node.get("status") == "completed" and remaining_work > 0 and not active_work:
+        orch_runs = orch_node.get("runs") or []
+        orch_log = orch_runs[-1].get("rel_path") if orch_runs else ""
+        hint = _extract_log_blocker_hint(orch_dir, orch_log)
+        detail = hint or f"Orchestrator stopped with exit code 0 while {remaining_work} task(s) are still unfinished."
+        blockers.append({
+            "severity": "warning",
+            "title": "Orchestrator paused early with unfinished tasks",
+            "detail": detail,
+        })
+
+    if active_work and watchdog_health.get("degraded"):
+        blockers.append({"severity": "warning", "title": "Watchdog telemetry degraded",
+                         "detail": ", ".join(watchdog_health.get("degraded_reasons") or []) or "Heartbeat exceeded polling interval"})
+    if active_work and not watchdog_health.get("healthy"):
+        blockers.append({
+            "severity": "warning",
+            "title": "Watchdog is not healthy",
+            "detail": str(watchdog_health.get("reason") or watchdog_health.get("state") or "offline"),
+        })
+
+    for line in alerts[:5]:
+        sline = str(line)
+        if "WARN_PROBE_TIMEOUT" in sline and "fs_walk" in sline:
+            continue
+        if any(tok in sline for tok in ("ALERT_", "STALL", "CRASH", "FAIL", "ERROR")):
+            blockers.append({
+                "severity": "warning",
+                "title": "Recent watchdog alert",
+                "detail": sline[:200],
+            })
+            break
+
+    # 5. Recent completed/merged milestones
+    recent_milestones: list[str] = []
+    for n in reversed(nodes):
+        if n.get("status") in ("merged", "completed") and n.get("kind") in ("ticket", "milestone", "pipeline"):
+            label = "merged" if n.get("status") == "merged" else "completed"
+            recent_milestones.append(f"{n.get('id')} ({label})")
+            if len(recent_milestones) >= 6:
+                break
+
+    # 6. Top-level human-readable Headline & Narrative
+    ver_label = f" {version}" if version else ""
+    if active_work:
+        lead = active_work[0]
+        tone = "attention" if any(b["severity"] == "error" for b in blockers) else "running"
+        headline = f"{lead['id']} is actively running{ver_label}"
+        extra = f" (+{len(active_work) - 1} other active)" if len(active_work) > 1 else ""
+        summary_text = (
+            f"{lead['id']} is currently: {lead['what_it_is_doing']}{extra}. "
+            f"Ticket progress: {done_tasks} of {total_tasks} done ({pct}%)."
+        )
+    elif blockers:
+        tone = "attention"
+        headline = f"Pipeline{ver_label} needs attention"
+        summary_text = f"{blockers[0]['title']} — {blockers[0]['detail']}"
+    elif total_tasks > 0 and done_tasks >= total_tasks and not post_milestones and not unmerged_completed:
+        tone = "completed"
+        headline = f"Pipeline{ver_label} is complete"
+        summary_text = f"All {total_tasks} tasks and release gates for {proj_name}{ver_label} have finished."
+    else:
+        tone = "idle"
+        headline = f"Pipeline{ver_label} is currently idle"
+        summary_text = (
+            f"No agents are running right now. {done_tasks} of {total_tasks} tasks are done"
+            + (f", with {len(ready_nodes)} ready to run." if ready_nodes else ".")
+        )
+
+    return {
+        "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "project_id": str(proj.get("id") or ""),
+        "project_name": proj_name,
+        "version": version,
+        "tone": tone,
+        "headline": headline,
+        "summary": summary_text,
+        "progress": {
+            "completed": done_tasks,
+            "total": total_tasks,
+            "running": sum(n.get("status") == "running" for n in ticket_nodes),
+            "active_agents": len(active_work),
+            "ready": len(ready_nodes),
+            "blocked": len(blocked_nodes),
+            "failed": sum(n.get("status") == "failed" for n in ticket_nodes),
+            "pct": pct,
+        },
+        "active_work": active_work,
+        "overseer": overseer_info,
+        "blockers": blockers,
+        "up_next": up_next,
+        "recent_milestones": recent_milestones,
+    }
 
 
 class MonitorConfig:
@@ -9399,6 +10395,10 @@ class MonitorConfig:
         self.github_owner = github_owner
 
     def get_projects(self) -> list[dict[str, Any]]:
+        # Share concurrent scans, without retaining stale checkout mappings for actions.
+        return _snapshot_future(("projects", self), self._discover_projects, 0).result()
+
+    def _discover_projects(self) -> list[dict[str, Any]]:
         owner = self.github_owner
         if owner is None and not self.explicit_projects:
             owner = detect_github_owner()
@@ -9643,6 +10643,33 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(get_overseer_snapshot(proj["id"], p_dir, o_dir, version))
             return
 
+        if path in ("/api/state", "/api/activity"):
+            version = qs.get("version", [None])[0]
+            proj, projects = self.config.resolve_project(project_id)
+            if project_id and project_id != proj["id"]:
+                matches = [p for p in projects if p.get("github_slug") == project_id]
+                if len(matches) != 1:
+                    status = HTTPStatus.CONFLICT if matches else HTTPStatus.NOT_FOUND
+                    self.send_json({"error": "Unknown or ambiguous project; select a checkout ID"}, status=status)
+                    return
+            p_dir = Path(proj["path"]) if proj.get("path") else None
+            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
+            state_data = collect_state(
+                p_dir,
+                project_id=proj["id"],
+                projects_list=projects,
+                requested_version=version,
+                explicit_orch_rel=str(o_dir) if o_dir else self.config.explicit_orch_rel,
+                github_slug=proj.get("github_slug") or None,
+                local_cloned=bool(proj.get("local_cloned", True)),
+                project_name_override=proj.get("name"),
+                github_url=str(proj.get("github_url") or ""),
+            )
+            if path == "/api/activity":
+                state_data = build_pipeline_activity_summary(state_data, orch_dir=o_dir)
+            self.send_json(state_data)
+            return
+
         if path == "/api/project-file":
             rel = qs.get("path", [""])[0]
             proj, _ = self.config.resolve_project(project_id)
@@ -9693,24 +10720,6 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             self.send_json(collect_usage_snapshot(p_dir, force_refresh=refresh))
             return
 
-        if path == "/api/state":
-            version = qs.get("version", [None])[0]
-            proj, projects = self.config.resolve_project(project_id)
-            p_dir = Path(proj["path"]) if proj.get("path") else None
-            data = collect_state(
-                p_dir,
-                project_id=proj["id"],
-                projects_list=projects,
-                requested_version=version,
-                explicit_orch_rel=self.config.explicit_orch_rel,
-                github_slug=proj.get("github_slug") or None,
-                local_cloned=bool(proj.get("local_cloned", True)),
-                project_name_override=proj.get("name"),
-                github_url=str(proj.get("github_url") or ""),
-            )
-            self.send_json(data)
-            return
-
         if path == "/api/log":
             rel = qs.get("file", [""])[0]
             raw_tail = qs.get("tail", ["200"])[0] or "200"
@@ -9737,7 +10746,27 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             if target is None:
                 self.send_json({"error": "Brief file not found"}, status=HTTPStatus.NOT_FOUND)
                 return
-            content, truncated = safe_read_head(target, max_bytes=131072)
+            if qs.get("download", [""])[0] == "1":
+                # Stream the complete packet without an unbounded JSON allocation.
+                try:
+                    source = target.open("rb")
+                except OSError:
+                    self.send_json({"error": "Brief unavailable"}, status=HTTPStatus.NOT_FOUND)
+                    return
+                with source:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(target.name)}")
+                    self.send_header("Content-Length", str(os.fstat(source.fileno()).st_size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        shutil.copyfileobj(source, self.wfile)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                return
+            content, truncated = safe_read_head(target, max_bytes=1024 * 1024)
             self.send_json({
                 "file": rel,
                 "size_bytes": target.stat().st_size,

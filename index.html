@@ -44,6 +44,7 @@
           <input type="checkbox" id="auto-refresh" checked />
           <span>Live (3s)</span>
         </label>
+        <button id="btn-activity-summary" class="btn-secondary btn-activity" type="button" title="Plain-English live summary of what the pipeline, orchestrator, and overseer are doing right now">💬 What's Happening</button>
         <button id="btn-shared-files" class="btn-secondary" type="button" title="Browse and share AI-generated files (images, PDFs, docs, etc.) saved in ~/agent-files">📁 Files</button>
         <button id="btn-default-models" class="btn-secondary" type="button" title="Configure and persist default models for all roles (individual pipeline cards act as per-run overrides)">⚙ Default Models</button>
         <button id="btn-check-prs" class="btn-secondary" title="Check GitHub for open vX.Y.Z-spec pull requests">Check PRs</button>
@@ -272,6 +273,23 @@
       </div>
       <div class="overseer-drawer-body" id="overseer-drawer-body">
         <div class="empty-state">Select a project/version to inspect Overseer telemetry.</div>
+      </div>
+    </aside>
+
+    <!-- What's Happening Slide-Over Drawer (Plain-English Live Pipeline Summary) -->
+    <aside class="activity-drawer collapsed" id="activity-drawer" aria-label="What's Happening in the Pipeline">
+      <div class="defaults-header">
+        <div>
+          <div class="defaults-title">💬 What's Happening Right Now</div>
+          <div class="defaults-sub" id="activity-drawer-sub">Plain-English live briefing of active work, subprocesses, and Overseer</div>
+        </div>
+        <div class="activity-header-actions">
+          <button id="btn-activity-refresh" class="btn-secondary btn-xs" type="button" title="Refresh live briefing">Refresh</button>
+          <button id="btn-activity-close" class="btn-icon" type="button" title="Close What's Happening Drawer">&times;</button>
+        </div>
+      </div>
+      <div class="activity-drawer-body" id="activity-drawer-body">
+        <div class="empty-state">Click Refresh or wait a moment to load the live pipeline briefing.</div>
       </div>
     </aside>
 

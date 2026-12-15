@@ -23,6 +23,10 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import server  # noqa: E402
+if __package__:
+    from .test_e2e_pipeline import _git, _init_git_repo, _merge_ticket, _write_run
+else:
+    from test_e2e_pipeline import _git, _init_git_repo, _merge_ticket, _write_run
 
 
 class TestProjectDiscoveryAndParsing(unittest.TestCase):
@@ -71,6 +75,30 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         self.assertEqual(tickets[0]["checks"], ["TEST-01"])
         self.assertEqual(len(groups), 2)
         self.assertTrue(groups[1]["parallel"])
+
+    def test_dispatch_liveness_requires_matching_run_and_pid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            orch = repo / "Saved/Logs/orchestrator"
+            ver = orch / "v0.6.0"
+            ver.mkdir(parents=True)
+            (orch / "active").mkdir()
+            for i in range(2):
+                path = ver / f"ARCH-006-{i}.log"
+                path.write_text(f"Ticket ID: ARCH-006\nRun ID: run-{i}\nAttempt: 2\nPID: {os.getpid()}\n"
+                                f"Dispatch UTC: 2026-12-14T21:0{i}:00Z\n", encoding="utf-8")
+                os.utime(path, (100 + i, 100 + i))
+            for pid, run_id, expected in ((os.getpid(), "run-1", True), (os.getppid(), "run-1", False),
+                                          (os.getpid(), "unrelated", False), (None, "run-1", False)):
+                (orch / "active/ARCH-006.json").write_text(json.dumps({
+                    "ticket_id": "ARCH-006", "run_id": run_id, "pid": pid, "version": ver.name,
+                }), encoding="utf-8")
+                server._CACHE.clear()
+                st = server.collect_state(repo, orch, ver.name)
+                runs = next(n for n in st["nodes"] if n["id"] == "ARCH-006")["runs"]
+                self.assertEqual([r["is_live"] for r in runs], [False, expected])
+                self.assertEqual([r["dispatch_number"] for r in runs], [1, 2])
+                self.assertEqual([r["attempt"] for r in runs], ["2", "2"])
 
     def test_log_metadata_supports_provider_model_and_exit_footer(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -535,6 +563,56 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertIn("CQ: PASS", by_step["gates"]["detail"])
             self.assertIn("SP: PASS", by_step["gates"]["detail"])
             self.assertEqual(by_step["merge"]["status"], "completed")
+
+    def test_ticket_evidence_is_run_specific_and_independent_of_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = Path(td)
+            (orch / "old.log").write_text("Ran 6 tests in 0.1s\nOK\n## Gate: Code Quality\n**Decision:** **PASS**")
+            (orch / "latest.log").write_text("PASS: 24 assets; Saved/Previews/sheet.png\nwatchdog teardown")
+            node = {
+                "kind": "ticket", "id": "ARCH-006", "role_key": "technical-artist", "status": "merged",
+                "runs": [{"rel_path": "old.log"}, {"rel_path": "latest.log", "exit_code": -15}],
+            }
+            details = server.parse_ticket_substeps(orch, node)
+            steps = {s["id"]: s for s in details["substeps"]}
+            self.assertEqual(steps["merge"]["detail"], "Merged")
+            self.assertEqual(steps["verify"]["status"], "unknown")
+            self.assertEqual(steps["gates"]["status"], "unknown")
+            self.assertNotIn("PASS", str(details))
+            self.assertIn("Render checkpoint", steps["verify"]["detail"])
+            node["substeps"] = details["substeps"]
+            act = server.build_pipeline_activity_summary({"nodes": [node]}, ps_rows=[])
+            self.assertEqual(act["progress"]["completed"], 1)
+            self.assertEqual(act["tone"], "attention")
+            self.assertIn("ARCH-006 merged — verification unknown", act["blockers"][0]["title"])
+            self.assertEqual(act["blockers"][0]["severity"], "warning")
+            node.update(status="running", active_meta={"run_id": "new"}, runs=[{"rel_path": "old.log", "run_id": "old"}])
+            self.assertNotIn("PASS", str(server.parse_ticket_substeps(orch, node)))
+
+    def test_ticket_evidence_full_lint_failure_survives_scoped_success(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = Path(td)
+            log = orch / "rem.log"
+            node = {"id": "REM0-TA-SYNC", "kind": "ticket", "status": "merged", "role_key": "technical-artist",
+                    "runs": [{"rel_path": log.name, "exit_code": 0}]}
+            log.write_text("Full lint: **10 PASS, 1 FAIL, 1 SKIP**\nScoped lint PASS\n"
+                           "Render checkpoint: PASS\n## Gate: Art Quality\n**Decision:** **PASS**\n")
+            node.update(server.parse_ticket_substeps(orch, node))
+            steps = {s["id"]: s for s in node["substeps"]}
+            self.assertEqual(steps["gates"]["status"], "completed")
+            self.assertEqual(steps["verify"]["status"], "failed")
+            self.assertIn("Full lint: FAIL", steps["verify"]["detail"])
+            self.assertIn("Scoped lint: PASS", steps["verify"]["detail"])
+            act = server.build_pipeline_activity_summary({"nodes": [node]}, ps_rows=[])
+            self.assertEqual(act["blockers"][0]["severity"], "error")
+            self.assertIn("Full lint: FAIL", act["blockers"][0]["detail"])
+            self.assertEqual(server._ticket_verification("Scoped lint: PASS", [], False)[0], "unknown")
+            self.assertEqual(server._ticket_verification("Full lint FAIL; Scoped lint PASS", [], False)[0], "failed")
+            self.assertEqual(server._ticket_verification("Full lint: PASS\nRender checkpoint: PASS", [], True)[0], "completed")
+            self.assertEqual(server._ticket_verification("T-CORE-01 PASS", ["T-ENG-06"], False)[0], "unknown")
+            self.assertEqual(server._ticket_verification("T-ENG-06 FAIL\n19 passed in 3.0s", [], False)[0], "failed")
+            self.assertEqual(server._ticket_verification("LINT-ART-12 FAIL\nLINT-ART-12 PASS (scoped)", [], False)[0], "failed")
+            self.assertEqual(server._ticket_verification("10 PASS, 1 FAIL, 1 SKIP\n10 PASS, 0 FAIL", [], False)[0], "failed")
 
     def test_github_owner_project_discovery_merges_local_and_remote_only_repos(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1006,7 +1084,9 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
 
             (orch / "v0.5.0" / "ARCH-001.log").write_text("line 1\nline 2\n", encoding="utf-8")
-            (orch / "v0.5.0" / "briefs" / "ARCH-001.md").write_text("# Brief ARCH-001\n", encoding="utf-8")
+            packet = "# Brief ARCH-001\n" + "a" * 171021 + "\nVerification map: ✓\n"
+            packet_path = orch / "v0.5.0" / "briefs" / "ARCH-001.md"
+            packet_path.write_text(packet, encoding="utf-8")
             (repo / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
             (repo / "docs" / "references" / "v0.5.0" / "mock.png").write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
             (repo / "Saved" / "Logs" / "look-lock" / "v0.5.0" / "v0.5.0-look-lock.pdf").write_bytes(b"%PDF-1.4\nFAKE")
@@ -1029,12 +1109,22 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 brief_res = json.loads(
                     urllib.request.urlopen(f"{base}/api/brief?project=files-demo&file=v0.5.0/briefs/ARCH-001.md", timeout=3).read().decode("utf-8")
                 )
-                self.assertIn("# Brief ARCH-001", brief_res["content"])
+                self.assertEqual(packet, brief_res["content"])
+                self.assertFalse(brief_res["truncated"])
+                packet_path.write_text(packet * 8, encoding="utf-8")
+                url = f"{base}/api/brief?project=files-demo&file=v0.5.0/briefs/ARCH-001.md"
+                preview = json.loads(urllib.request.urlopen(url, timeout=3).read())
+                self.assertTrue(preview["truncated"])
+                self.assertLess(len(preview["content"]), preview["size_bytes"])
+                with urllib.request.urlopen(url + "&download=1", timeout=3) as response:
+                    self.assertIn("attachment", response.headers["Content-Disposition"])
+                    self.assertEqual(response.read(), packet_path.read_bytes())
 
                 # Path traversal blocked on /api/log and /api/brief
                 for bad_url in (
                     f"{base}/api/log?project=files-demo&file=../../../secret.txt",
                     f"{base}/api/brief?project=files-demo&file=../../../secret.txt",
+                    f"{base}/api/brief?project=files-demo&file=../../../secret.txt&download=1",
                     f"{base}/api/project-file?project=files-demo&path=secret.txt",
                     f"{base}/api/project-file?project=files-demo&path=docs/references/../../secret.txt",
                     f"{base}/api/pm-chat/pdf?project=files-demo&version=../../bad",
@@ -1913,6 +2003,9 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(by_id["ARCH-001"]["runs"], [])
             self.assertEqual(by_id["ORCHESTRATOR"]["status"], "ready")
             self.assertEqual(by_id["ORCHESTRATOR"]["runs"], [])
+            self.assertEqual([r["ticket_id"] for r in st["reset_history"]], ["ARCH-001", "ORCHESTRATOR"])
+            self.assertEqual(st["reset_history"][0]["rel_path"], "v0.9.4/ARCH-001-20261213-180000.log")
+            self.assertEqual(len([e for e in st["timeline"] if e["type"] == "reset"]), 2)
 
     def test_parse_tech_spec_numeric_execution_plan_groups(self) -> None:
         spec_text = """
@@ -2174,11 +2267,9 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            # Mark ARCH-001 completed via clean exit log so Stage 1 nodes become "ready"
-            (ver / "ARCH-001-20261213-120000.log").write_text(
-                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T12:05:00Z ===\n",
-                encoding="utf-8",
-            )
+            _init_git_repo(repo)
+            _git(repo, "checkout", "-qb", "v0.7.0-impl")
+            sha = _merge_ticket(repo, ver, "ARCH-001", "20261213-120000", "core")
 
             auto_file = Path(td) / "auto-start.json"
             cfg = server.MonitorConfig([repo], [])
@@ -2221,25 +2312,15 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     self.assertTrue(reloaded[sid], f"Expected {sid} to persist in auto-start.json")
 
                 # Complete Stage 1 stages -> CODE-REVIEW becomes ready and auto-launches
-                for tid, fname in (
-                    ("QUALITY-GATES-v0.7.0", "QUALITY-GATES-v0.7.0-20261213-121000.log"),
-                    ("DESIGN-REVIEW-v0.7.0", "DESIGN-REVIEW-v0.7.0-20261213-121000.log"),
-                    ("ART-REVIEW-v0.7.0", "ART-REVIEW-v0.7.0-20261213-121000.log"),
-                ):
-                    (ver / fname).write_text(
-                        f"Ticket ID: {tid}\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T12:15:00Z ===\n",
-                        encoding="utf-8",
-                    )
+                for tid in ("QUALITY-GATES-v0.7.0", "DESIGN-REVIEW-v0.7.0", "ART-REVIEW-v0.7.0"):
+                    _write_run(ver, tid, "20261213-121000", sha, "Overall: PASS")
                 server._CACHE.clear()
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
                     server.check_and_auto_start_handoffs(cfg)
                 self.assertEqual([x["stage_id"] for x in launched], ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW"])
 
                 # Complete CODE-REVIEW -> RELEASE-LOCK becomes ready and auto-launches
-                (ver / "CODE-REVIEW-v0.7.0-20261213-122000.log").write_text(
-                    "Ticket ID: CODE-REVIEW-v0.7.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T12:25:00Z ===\n",
-                    encoding="utf-8",
-                )
+                _write_run(ver, "CODE-REVIEW-v0.7.0", "20261213-122000", sha, "Verdict: APPROVED")
                 server._CACHE.clear()
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_stage_action):
                     server.check_and_auto_start_handoffs(cfg)
@@ -2354,7 +2435,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 "if cmd == 'stage-start' and stage == 'STAGE1-GATES':\n"
                 "    # Real pipeline.py writes STAGE1-GATES log WITHOUT creating active/STAGE1-GATES.json\n"
                 "    lp = ver_dir / f'STAGE1-GATES-{int(time.time())}.log'\n"
-                "    lp.write_text('=== ORCHESTRATOR CHILD DISPATCH ===\\nTicket ID: STAGE1-GATES\\n===================================\\nRunning gates...\\n', encoding='utf-8')\n"
+                "    lp.write_text('=== ORCHESTRATOR CHILD DISPATCH ===\\nTicket ID: STAGE1-GATES\\nDispatch UTC: 2026-12-13T14:59:00Z\\n===================================\\nRunning gates...\\n', encoding='utf-8')\n"
                 "    while HOLD.exists():\n"
                 "        time.sleep(0.05)\n"
                 "    with lp.open('a', encoding='utf-8') as fh:\n"
@@ -2364,25 +2445,18 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Record ARCH-001 (merged) + ARCH-002A (completed) clean exit logs
+            # Both tickets must land before manual or automatic reviews.
             (ver / "ARCH-001-20261213-140000.log").write_text(
                 f"=== ORCHESTRATOR CHILD DISPATCH ===\n"
                 f"Ticket ID: ARCH-001\n"
-                f"Run ID: arch001-run1\n"
+                f"Run ID: arch001-run1\nDispatch UTC: 2026-12-13T14:00:00Z\n"
                 f"Branch: v0.10.0-impl-ARCH-001\n"
                 f"Base SHA: {base_sha}\n"
                 f"===================================\n"
                 f"=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T14:05:00Z ===\n",
                 encoding="utf-8",
             )
-            (ver / "ARCH-002A-20261213-141000.log").write_text(
-                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
-                "Ticket ID: ARCH-002A\n"
-                "Run ID: arch002a-run1\n"
-                "===================================\n"
-                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T14:15:00Z ===\n",
-                encoding="utf-8",
-            )
+            sha = _merge_ticket(repo, ver, "ARCH-002A", "20261213-141000", "arch002a-run1")
 
             auto_file = root / "auto-start.json"
             cfg = server.MonitorConfig([repo], [])
@@ -2428,7 +2502,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 self.assertEqual(code, 200)
                 by_id = {n["id"]: n for n in st["nodes"]}
                 self.assertEqual(by_id["ARCH-001"]["status"], "merged")
-                self.assertEqual(by_id["ARCH-002A"]["status"], "completed")
+                self.assertEqual(by_id["ARCH-002A"]["status"], "merged")
                 self.assertEqual(by_id["ARCH-002A"]["depends_on"], ["ARCH-001"])
                 self.assertEqual(by_id["STAGE1-GATES"]["status"], "ready")
                 self.assertEqual(by_id["REVIEW-DESIGN"]["status"], "ready")
@@ -2481,18 +2555,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
 
                 # 3. Complete Stage 1 (STAGE1-GATES + DESIGN-REVIEW + ART-REVIEW), enable CODE-REVIEW Auto-start,
                 #    verify handoff fires AND subsequent GET /api/state returns valid JSON with full projects list!
-                (ver / "QUALITY-GATES-v0.10.0-20261213-150100.log").write_text(
-                    "Ticket ID: QUALITY-GATES-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:01:30Z ===\n",
-                    encoding="utf-8",
-                )
-                (ver / "DESIGN-REVIEW-v0.10.0-20261213-150100.log").write_text(
-                    "Ticket ID: DESIGN-REVIEW-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:01:30Z ===\n",
-                    encoding="utf-8",
-                )
-                (ver / "ART-REVIEW-v0.10.0-20261213-150100.log").write_text(
-                    "Ticket ID: ART-REVIEW-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:01:30Z ===\n",
-                    encoding="utf-8",
-                )
+                for tid in ("QUALITY-GATES-v0.10.0", "DESIGN-REVIEW-v0.10.0", "ART-REVIEW-v0.10.0"):
+                    _write_run(ver, tid, "20261213-150100", sha, "Overall: PASS")
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
 
@@ -2510,14 +2574,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 self.assertGreaterEqual(len(st_after_handoff["projects"]), 1)
 
                 # 4. Complete CODE-REVIEW & create RELEASE-LOCK-v0.10.0 log + git tag -> maps to RELEASE-LOCK (no remediation node!)
-                (ver / "CODE-REVIEW-v0.10.0-20261213-150500.log").write_text(
-                    "Ticket ID: CODE-REVIEW-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:06:00Z ===\n",
-                    encoding="utf-8",
-                )
-                (ver / "RELEASE-LOCK-v0.10.0-20261213-151000.log").write_text(
-                    "Ticket ID: RELEASE-LOCK-v0.10.0\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T15:11:00Z ===\n",
-                    encoding="utf-8",
-                )
+                _write_run(ver, "CODE-REVIEW-v0.10.0", "20261213-150500", sha, "Verdict: APPROVED")
+                _write_run(ver, "RELEASE-LOCK-v0.10.0", "20261213-151000", sha, "Released")
                 git("tag", "v0.10.0")
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
@@ -2649,10 +2707,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
 
             # 5. Upstream ticket reset + re-run (new run_id) must re-trigger downstream STAGE1-GATES Auto-start!
             (active_dir / "ARCH-001.json").unlink(missing_ok=True)
-            (ver2 / "ARCH-001-20261213-160000.log").write_text(
-                "Ticket ID: ARCH-001\nRun ID: run-first\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T16:01:00Z ===\n",
-                encoding="utf-8",
-            )
+            _git(repo, "checkout", "-qb", "v0.2.0-impl")
+            _merge_ticket(repo, ver2, "ARCH-001", "20261213-160000", "run-first")
             auto_file = root / "auto-start-iso.json"
             cfg = server.MonitorConfig([repo], [])
             prev_env = server.os.environ.get("WORKFLOW_AUTO_START_FILE")
@@ -2674,10 +2730,7 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
 
                 # Now reset ARCH-001 and re-run it with a new Run ID -> STAGE1-GATES must auto-start again!
                 (ver2 / "ARCH-001-20261213-160000.log").unlink()
-                (ver2 / "ARCH-001-20261213-161000.log").write_text(
-                    "Ticket ID: ARCH-001\nRun ID: run-second\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-13T16:11:00Z ===\n",
-                    encoding="utf-8",
-                )
+                _merge_ticket(repo, ver2, "ARCH-001", "20261213-161000", "run-second")
                 with server._CACHE_LOCK:
                     server._CACHE.clear()
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_launch):
@@ -3625,6 +3678,22 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 with server._LAUNCH_LOCK:
                     server._ACTIVE_LAUNCHES.pop(launch_key, None)
 
+    def test_merge_without_dispatch_is_history_not_an_actionable_ticket(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            orch = repo / "Saved/Logs/orchestrator"
+            (orch / "v0.2.2").mkdir(parents=True)
+            (repo / ".git").mkdir()
+            merge = "e53cc7a9|abc def|1797292800|Merge v0.2.2-impl-QG-FIX-IMP-GATE into v0.2.2-impl"
+            with mock.patch.object(server, "_collect_git_refs", return_value=({"v0.2.2-impl": "abc"}, {}, set())), \
+                 mock.patch.object(server, "get_worktrees", return_value=[{"path": str(repo), "head": "abc", "branch": "v0.2.2-impl"}]), \
+                 mock.patch.object(server, "_command_output", side_effect=lambda cmd, *args, **kw: merge if "--merges" in cmd else ""):
+                state = server.collect_state(repo, orch, "v0.2.2")
+            self.assertEqual(state["historical_merges"], {"QG-FIX-IMP-GATE": "e53cc7a9"})
+            self.assertNotIn("QG-FIX-IMP-GATE", [n["id"] for n in state["nodes"]])
+            self.assertTrue(any(e["type"] == "merge" for e in state["timeline"]))
+            self.assertFalse(state["reset_history"])
+
     def test_merge_branch_subject_regex_matches_orchestrator_format(self) -> None:
         cases = [
             ("Merge branch 'v0.2.2-impl-ARCH-006' into v0.2.2-impl", "v0.2.2-impl-ARCH-006"),
@@ -3762,6 +3831,10 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 "Sync staging artifacts after merged REM0-LONG-PROMPT.\n",
                 encoding="utf-8",
             )
+            (ver / "REM0-TA-SYNC-1.log").write_text(
+                "Ticket ID: REM0-TA-SYNC\nRun ID: REM0-TA-SYNC-1\nExit Code: 0\n", encoding="utf-8")
+            (ver / "prompts/REM0-TA-SYNC-1.prompt.txt").write_text(
+                "Sync for downstream owner ARCH-007. Upstream: REM0-IMP-LAYOUT.\n", encoding="utf-8")
             # 4. Unmatched REM0-* remediation -> attaches to ORCHESTRATOR instead of orphan column
             (ver / "REM0-ORCH-CLEANUP-20261214-212000.log").write_text(
                 "=== ORCHESTRATOR CHILD DISPATCH ===\n"
@@ -3781,13 +3854,17 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(nodes["REM0-EXPLICIT"]["attached_to"], "ARCH-007")
             self.assertEqual(nodes["REM0-LONG-PROMPT"]["attached_to"], "ARCH-001")
             self.assertEqual(nodes["REM0-CHAINED"]["attached_to"], "ARCH-001")
+            self.assertEqual(nodes["REM0-CHAINED"]["parent_id"], "REM0-LONG-PROMPT")
+            self.assertEqual(nodes["REM0-TA-SYNC"]["attached_to"], "ORCHESTRATOR")
+            self.assertEqual(nodes["REM0-TA-SYNC"]["parent_id"], "REM0-IMP-LAYOUT")
+            self.assertEqual(nodes["REM0-TA-SYNC"]["downstream_owner"], "ARCH-007")
             self.assertEqual(nodes["REM0-ORCH-CLEANUP"]["attached_to"], "ORCHESTRATOR")
             self.assertEqual(nodes["REM0-ORCH-CLEANUP"]["group_index"], nodes["ORCHESTRATOR"]["group_index"])
             self.assertFalse(any(n["group_name"] == "Tasks / Remediation" for n in state["nodes"]))
 
             # 5. Multi-ticket owns overlap selects the unique strict winner (ARCH-004: 3 vs ARCH-007: 1)
             inferred = server._infer_remediation_parent(
-                "REM0-TA-SYNC",
+                "REM0-OWNS-SYNC",
                 {
                     "role": "technical-artist",
                     "owns": [
@@ -4105,10 +4182,122 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     )
                     self.assertEqual(st_get["overseer"]["status"], "awake")
                     self.assertEqual(st_get["overseer"]["model_cfg"]["model"], "deepseek-v4.1-flash")
+
+                    act_get = json.loads(
+                        urllib.request.urlopen(f"{base}/api/activity?project=demo-proj&version=v0.9.0").read().decode("utf-8")
+                    )
+                    self.assertIn("headline", act_get)
+                    self.assertIn("summary", act_get)
+                    self.assertEqual(act_get["overseer"]["badge"], "Watching (idle)")
                 finally:
                     httpd.shutdown()
                     httpd.server_close()
                     server.WorkflowHandler.config = prev_cfg
+
+    def test_activity_requires_current_process_ancestry_and_observed_overseer_commands(self) -> None:
+        node = {"id": "ORCHESTRATOR", "kind": "pipeline", "role_key": "orchestrator", "status": "running",
+                "live": {"pid": 50, "run_id": "this"}, "runs": [{"run_id": "this"}]}
+        ov = {"busy": True, "pid": 60, "intervention_count": 3, "delegation_count": 1}
+        state = {"project": {"name": "demo", "version": "v1"}, "nodes": [node], "overseer": ov}
+        rows = [
+            {"pid": 50, "ppid": 1, "args": "pi-profile orchestrator"},
+            {"pid": 51, "ppid": 50, "args": "pytest"},
+            {"pid": 55, "ppid": 1, "args": "pi-profile orchestrator demo v1 --stage ORCHESTRATOR"},
+            {"pid": 56, "ppid": 55, "args": "git merge FOREIGN"},
+            {"pid": 60, "ppid": 1, "args": "pi-profile overseer"},
+        ]
+        act = server.build_pipeline_activity_summary(state, ps_rows=rows)
+        self.assertNotIn("FOREIGN", str(act))
+        self.assertEqual([s["pid"] for s in act["active_work"][0]["current_steps"]], ["51"])
+        self.assertEqual(act["overseer"]["badge"], "Activity unknown")
+        node["live"]["run_id"] = "old"
+        rows.append({"pid": 61, "ppid": 60, "args": "git status"})
+        act = server.build_pipeline_activity_summary(state, ps_rows=rows)
+        self.assertEqual(act["active_work"][0]["current_steps"], [])
+        self.assertTrue(act["overseer"]["is_read_only_inspection"])
+        node.pop("live")
+        ov.update(intervention_count=0, delegation_count=0)
+        rows.append({"pid": 62, "ppid": 60, "args": "git merge ARCH-006"})
+        act = server.build_pipeline_activity_summary(state, ps_rows=rows)
+        self.assertIn("unknown", act["active_work"][0]["what_it_is_doing"])
+        self.assertFalse(act["overseer"]["is_read_only_inspection"])
+        self.assertEqual(act["overseer"]["badge"], "Intervening")
+        self.assertIn("Merging", act["overseer"]["summary"])
+        rows[-1]["args"] = "git merge-base HEAD main"
+        act = server.build_pipeline_activity_summary(state, ps_rows=rows)
+        self.assertEqual(act["overseer"]["badge"], "Activity unknown")
+
+    def test_activity_counts_only_tickets_and_lists_all_gates(self) -> None:
+        gates = ["STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW", "RELEASE-LOCK"]
+        nodes = [{"kind": "milestone", "id": g, "status": "blocked"} for g in gates]
+        nodes.extend([{"kind": "pipeline", "id": "ORCHESTRATOR", "status": "running"},
+                      {"kind": "ticket", "id": "ARCH-003", "status": "running"},
+                      {"kind": "ticket", "id": "ARCH-009", "status": "blocked"}])
+        act = server.build_pipeline_activity_summary({"nodes": nodes}, ps_rows=[])
+        self.assertEqual(act["progress"]["total"], 2)
+        self.assertEqual(act["progress"]["active_agents"], 2)
+        self.assertEqual(act["progress"]["running"], 1)
+        self.assertEqual(act["progress"]["blocked"], 1)
+        self.assertIn("Parallel: STAGE1-GATES + REVIEW-DESIGN + REVIEW-ART → CODE-REVIEW → RELEASE-LOCK", act["up_next"][-1])
+
+    def test_pipeline_activity_summary_translates_child_processes_and_overseer(self) -> None:
+        state = {
+            "project": {"id": "twom", "name": "the-winds-of-murim", "display_name": "zunsxl/the-winds-of-murim", "version": "v0.2.2"},
+            "summary": {"total": 13, "completed": 9, "running": 1, "ready": 1, "blocked": 3, "failed": 0},
+            "pipeline_state": {"runner_pid": 5000, "status": "running", "phase": "orchestrator"},
+            "watchdog_health": {"healthy": True, "state": "RUNNING"},
+            "alerts": ["2026-12-15T00:44:16Z WARN_PROBE_TIMEOUT probe=fs_walk ticket=ORCHESTRATOR"],
+            "overseer": {
+                "status": "intervening",
+                "busy": True,
+                "pid": 6000,
+                "elapsed_sec": 45,
+                "active_trigger": "anomaly:watchdog_alert",
+                "intervention_count": 0,
+                "delegation_count": 0,
+                "last_summary": "",
+                "log_rel_path": "v0.2.2/overseer/current-turn.log",
+            },
+            "nodes": [
+                {
+                    "id": "ORCHESTRATOR",
+                    "kind": "pipeline",
+                    "title": "Execution Pipeline Handoff (v0.2.2)",
+                    "owner": "Orchestrator",
+                    "role_key": "orchestrator",
+                    "branch": "v0.2.2-impl",
+                    "status": "running",
+                    "live": {"pid": 5000, "elapsed_sec": 125},
+                    "runs": [{"rel_path": "v0.2.2/ORCHESTRATOR-test.log"}],
+                },
+                {"id": "ARCH-003", "kind": "ticket", "status": "completed", "substeps": [
+                    {"id": "verify", "status": "completed"}, {"id": "gates", "status": "completed"},
+                ]},
+                {"id": "ARCH-009", "kind": "ticket", "status": "ready"},
+                {"id": "ARCH-010", "kind": "ticket", "status": "blocked"},
+                {"id": "RELEASE-LOCK", "kind": "milestone", "status": "blocked"},
+            ],
+        }
+        ps_rows = [
+            {"pid": 5000, "ppid": 1, "cpu": 0.1, "etime": "02:05", "args": "python3 tools/orchestrator/pipeline.py stage-start --stage ORCHESTRATOR"},
+            {"pid": 5001, "ppid": 5000, "cpu": 2.0, "etime": "02:04", "args": "pi"},
+            {"pid": 5002, "ppid": 5001, "cpu": 3.5, "etime": "00:30", "args": "/bin/bash -c rm -rf ../twom-ARCH-003 && git worktree add ../twom-ARCH-003 v0.2.2-impl-ARCH-003 && git -C ../twom-ARCH-003 lfs pull"},
+            {"pid": 6000, "ppid": 1, "cpu": 0.5, "etime": "00:45", "args": "node pi-profile overseer"},
+            {"pid": 6001, "ppid": 6000, "cpu": 1.0, "etime": "00:10", "args": "git status --porcelain=v1 -b"},
+        ]
+
+        act = server.build_pipeline_activity_summary(state, ps_rows=ps_rows)
+        self.assertEqual(act["tone"], "running")
+        self.assertIn("ORCHESTRATOR", act["headline"])
+        self.assertEqual(len(act["active_work"]), 1)
+        self.assertIn("Rebuilding git worktree for ARCH-003", act["active_work"][0]["what_it_is_doing"])
+        self.assertIn("v0.2.2-impl-ARCH-003", act["active_work"][0]["what_it_is_doing"])
+        self.assertIn("Git LFS", act["active_work"][0]["what_it_is_doing"])
+        self.assertEqual(act["overseer"]["badge"], "Inspecting (read-only)")
+        self.assertTrue(act["overseer"]["is_read_only_inspection"])
+        self.assertIn("read-only", act["overseer"]["current_steps"][0]["summary"].lower())
+        # Benign fs_walk timeout should not spam blockers
+        self.assertEqual(act["blockers"], [])
 
 
 if __name__ == "__main__":
