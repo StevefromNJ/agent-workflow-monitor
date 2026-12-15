@@ -9299,42 +9299,6 @@ def parse_pm_substeps(
     cold_log_text = _read_latest_run_log(orch_dir, cold_runs or [])
     combined_cold_log = f"{cold_log_text}\n{log_text}" if cold_log_text else log_text
 
-    skipped_tech_debt = bool(pm_state.get("skipped_tech_debt"))
-    if skipped_tech_debt:
-        pr_detail = f"PR #{matching_pr['number']} ({matching_pr['branch']})" if matching_pr else "Technical-debt spec PR"
-        handoff_note = str(
-            pm_state.get("handoff_note")
-            or "Technical-debt PR (technical-spec only) — auto-handed off to Software Architect."
-        )
-        return {
-            "title": "Product Manager Breakdown",
-            "substeps": [
-                {"id": "pr-detect", "label": "Detect & Grab PR", "status": "completed", "detail": pr_detail},
-                {"id": "cold-review", "label": "Cold Review", "status": "completed", "detail": "Skipped (tech-debt PR)"},
-                {"id": "gates", "label": "Quality Gates", "status": "completed", "detail": "Skipped (tech-debt PR)"},
-                {"id": "handoff", "label": "Architect Handoff", "status": "completed", "detail": "Auto-handed off to SA"},
-            ],
-            "gates": [],
-            "gate_runs": 0,
-            "cold_review": {
-                "status": "completed",
-                "passes": 0,
-                "verdict": "SKIPPED",
-                "findings": 0,
-                "summary": "Technical-debt PR (technical-spec only)",
-            },
-            "handoff": {
-                "status": "completed",
-                "pushed": False,
-                "handoff_note": handoff_note,
-            },
-            "metrics": [
-                {"label": "Cold Independent Review", "value": "SKIPPED (tech-debt PR)"},
-                {"label": "Quality Gate Runs", "value": "0 (skipped)"},
-                {"label": "Architect Handoff", "value": "Auto-handed off to SA"},
-            ],
-        }
-
     # 1. Detect & Grab Latest Spec PR
     if matching_pr:
         pr_det_status = "completed"

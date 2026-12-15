@@ -3562,31 +3562,6 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 )
             )
 
-    def test_parse_pm_substeps_for_tech_debt_auto_handoff(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            orch = Path(td) / "orch"
-            orch.mkdir(parents=True)
-            bd = server.parse_pm_substeps(
-                orch_dir=orch,
-                pm_runs=[],
-                pm_state={
-                    "status": "completed",
-                    "skipped_tech_debt": True,
-                    "handoff_note": "Technical-debt PR (v0.9.1-technical-spec.md only) — auto-handed off to Software Architect.",
-                },
-                pm_status="completed",
-                matching_pr={"number": 42, "branch": "v0.9.1-spec"},
-                has_prod_spec_file=False,
-            )
-            by_id = {s["id"]: s for s in bd["substeps"]}
-            self.assertEqual(by_id["pr-detect"]["status"], "completed")
-            self.assertEqual(by_id["cold-review"]["status"], "completed")
-            self.assertIn("Skipped", by_id["cold-review"]["detail"])
-            self.assertEqual(by_id["gates"]["status"], "completed")
-            self.assertIn("Skipped", by_id["gates"]["detail"])
-            self.assertEqual(by_id["handoff"]["status"], "completed")
-            self.assertIn("Auto-handed off to SA", by_id["handoff"]["detail"])
-
     def test_review_remediation_passes_api_persistence_validation_and_env(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "rem-passes-proj"

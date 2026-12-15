@@ -2057,12 +2057,12 @@ class TestAntiTruncationAndRecovery(unittest.TestCase):
             self.assertFalse(oob_info["committed"])
             self.assertIn("out_of_bounds:unowned.txt", oob_info["violations"])
 
-    def test_pm_auto_handoff_to_sa_when_pr_has_only_technical_spec(self) -> None:
+    def test_pm_does_not_auto_handoff_to_sa_when_pr_has_only_technical_spec(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            repo = Path(td) / "tech-debt-repo"
+            repo = Path(td) / "tech-spec-only-repo"
             specs_dir = repo / "docs" / "specs"
             specs_dir.mkdir(parents=True)
-            # Only technical-spec exists (no v0.9.1.md product spec) -> technical-debt PR
+            # Only technical-spec exists (no v0.9.1.md product spec) -> must NOT skip PM or auto-handoff to SA
             (specs_dir / "v0.9.1-technical-spec.md").write_text(
                 "# Technical Spec v0.9.1\n\n## Implementation Tickets\n",
                 encoding="utf-8",
@@ -2082,6 +2082,8 @@ class TestAntiTruncationAndRecovery(unittest.TestCase):
                 mock.patch.object(orch_pipeline, "_prepare_spec_worktree", return_value=(repo, "abc123")),
                 mock.patch.object(orch_pipeline, "_cleanup_spec_worktree"),
                 mock.patch.object(orch_pipeline, "_run_stage_agent", side_effect=fake_run_stage_agent),
+                mock.patch.object(orch_pipeline, "_snapshot_worktree_state", return_value={}),
+                mock.patch.object(orch_pipeline, "_enforce_read_only_worktree", return_value=(True, "")),
                 mock.patch.object(orch_pipeline, "verify_architect_handoff", return_value=(True, "ok")),
                 mock.patch.object(orch_pipeline, "_sync_spec_worktree_to_pr", return_value=(True, "pushed")),
                 mock.patch.object(
@@ -2104,17 +2106,17 @@ class TestAntiTruncationAndRecovery(unittest.TestCase):
                     ]
                 )
 
-            self.assertEqual(rc, 0)
-            # PM-COLD-REVIEW and PRODUCT-MANAGER must NOT run; SA runs immediately even with SA auto-start False
-            self.assertNotIn("PM-COLD-REVIEW", called_stages)
-            self.assertNotIn("PRODUCT-MANAGER", called_stages)
-            self.assertIn("SOFTWARE-ARCHITECT", called_stages)
+            self.assertEqual(rc, 1)
+            # PM-COLD-REVIEW and PRODUCT-MANAGER run normally; SA must NOT be auto-handed off to
+            self.assertIn("PM-COLD-REVIEW", called_stages)
+            self.assertIn("PRODUCT-MANAGER", called_stages)
+            self.assertNotIn("SOFTWARE-ARCHITECT", called_stages)
 
             state = json.loads(orch_pipeline.pipeline_state_path(repo, "v0.9.1").read_text(encoding="utf-8"))
-            self.assertEqual(state["stages"]["PRODUCT-MANAGER"]["status"], "completed")
-            self.assertTrue(state["stages"]["PRODUCT-MANAGER"].get("skipped_tech_debt"))
-            self.assertEqual(state["stages"]["PM-COLD-REVIEW"]["status"], "skipped")
-            self.assertEqual(state["stages"]["SOFTWARE-ARCHITECT"]["status"], "completed")
+            self.assertEqual(state["stages"]["PRODUCT-MANAGER"]["status"], "failed")
+            self.assertNotIn("skipped_tech_debt", state["stages"]["PRODUCT-MANAGER"])
+            self.assertIn("Missing product spec", state["stages"]["PRODUCT-MANAGER"]["handoff_note"])
+            self.assertEqual(state["stages"]["SOFTWARE-ARCHITECT"]["status"], "pending")
 
     def test_locate_tech_spec_from_git_refs_stage1_gates_and_dedicated_release_lock(self) -> None:
         with tempfile.TemporaryDirectory() as td:

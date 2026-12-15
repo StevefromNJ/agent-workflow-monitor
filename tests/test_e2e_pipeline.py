@@ -681,7 +681,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                 with mock.patch.object(server, "run_stage_action", side_effect=fake_launch):
                     self.assertEqual(server.check_and_auto_start_handoffs(cfg), [])
 
-                # F2: PM completes (tech-debt style skipped_tech_debt), SA fails with stopReason=length -> blocks ORCH
+                # F2: PM completes, SA fails with stopReason=length -> blocks ORCH
                 (ver / "SOFTWARE-ARCHITECT-20261214-010500.log").write_text(
                     "=== ORCHESTRATOR CHILD DISPATCH ===\nTicket ID: SOFTWARE-ARCHITECT\nRun ID: sa-fail\n===================================\n"
                     "error: stopReason=length\n"
@@ -694,7 +694,7 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
                         "branch": "v0.4.0-spec",
                         "status": "failed",
                         "stages": {
-                            "PRODUCT-MANAGER": {"status": "completed", "skipped_tech_debt": True},
+                            "PRODUCT-MANAGER": {"status": "completed"},
                             "SOFTWARE-ARCHITECT": {"status": "failed", "exit_code": 1},
                             "ORCHESTRATOR": {"status": "pending"},
                         },

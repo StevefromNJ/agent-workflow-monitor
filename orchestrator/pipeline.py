@@ -1164,7 +1164,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     _ensure_watchdog(repo_root)
 
     # Stage 0: Product Manager (Read-Only Cold Review -> PM implements findings -> Quality Gates -> Handoff to Architect)
-    pm_auto_handoff_tech_debt = False
     if not getattr(args, "skip_pm", False) and not args.skip_architect:
         pm_wt_path: Path | None = None
         pm_succeeded = False
@@ -1174,177 +1173,156 @@ def cmd_run(args: argparse.Namespace) -> int:
             pm_cfg = effective_roles["product-manager"]
             pm_cold_cfg = effective_roles["pm-cold-review"]
 
-            prod_spec_file = pm_wt_path / "docs" / "specs" / f"{version}.md"
-            tech_spec_file = pm_wt_path / "docs" / "specs" / f"{version}-technical-spec.md"
-            if not prod_spec_file.is_file() and tech_spec_file.is_file():
-                handoff_msg = (
-                    f"Technical-debt PR ({version}-technical-spec.md only, no {version}.md product spec) "
-                    "— auto-handed off to Software Architect."
-                )
-                state["phase"] = "product-manager"
-                state["stages"]["PM-COLD-REVIEW"].update({"status": "skipped", "exit_code": 0})
-                state["stages"]["PRODUCT-MANAGER"].update(
+            state["phase"] = "product-manager"
+            state["stages"]["PRODUCT-MANAGER"]["status"] = "running"
+            save_state()
+
+            # Step 0.1: Run read-only Independent Cold Review FIRST and capture findings for Product Manager.
+            prev_cold = (prev_state.get("stages") or {}).get("PM-COLD-REVIEW") or {}
+            prev_cold_log = Path(str(prev_cold.get("log_file") or "")) if prev_cold.get("log_file") else None
+            reuse_cold = bool(
+                resume_pm
+                and prev_cold.get("status") == "completed"
+                and prev_cold_log is not None
+                and prev_cold_log.is_file()
+            )
+            if reuse_cold and prev_cold_log is not None:
+                state["stages"]["PM-COLD-REVIEW"].update(
                     {
                         "status": "completed",
+                        "log_file": str(prev_cold_log),
                         "exit_code": 0,
-                        "skipped_tech_debt": True,
-                        "handoff_note": handoff_msg,
+                        "run_id": prev_cold.get("run_id", ""),
                     }
                 )
-                pm_succeeded = True
-                pm_auto_handoff_tech_debt = True
                 save_state()
+                cold_log_path = prev_cold_log
             else:
-                state["phase"] = "product-manager"
-                state["stages"]["PRODUCT-MANAGER"]["status"] = "running"
+                state["stages"]["PM-COLD-REVIEW"]["status"] = "running"
                 save_state()
 
-                # Step 0.1: Run read-only Independent Cold Review FIRST and capture findings for Product Manager.
-                prev_cold = (prev_state.get("stages") or {}).get("PM-COLD-REVIEW") or {}
-                prev_cold_log = Path(str(prev_cold.get("log_file") or "")) if prev_cold.get("log_file") else None
-                reuse_cold = bool(
-                    resume_pm
-                    and prev_cold.get("status") == "completed"
-                    and prev_cold_log is not None
-                    and prev_cold_log.is_file()
-                )
-                if reuse_cold and prev_cold_log is not None:
+                def _on_pm_cold_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
                     state["stages"]["PM-COLD-REVIEW"].update(
-                        {
-                            "status": "completed",
-                            "log_file": str(prev_cold_log),
-                            "exit_code": 0,
-                            "run_id": prev_cold.get("run_id", ""),
-                        }
-                    )
-                    save_state()
-                    cold_log_path = prev_cold_log
-                else:
-                    state["stages"]["PM-COLD-REVIEW"]["status"] = "running"
-                    save_state()
-
-                    def _on_pm_cold_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
-                        state["stages"]["PM-COLD-REVIEW"].update(
-                            {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
-                        )
-                        save_state()
-
-                    cold_prompt = build_pm_cold_review_prompt(version, branch, resume=False)
-                    pre_cold_snap = _snapshot_worktree_state(pm_wt_path)
-                    cold_rc, cold_log_path = _run_stage_agent(
-                        repo_root=repo_root,
-                        version=version,
-                        stage_id="PM-COLD-REVIEW",
-                        role_key="pm-cold-review",
-                        cwd=pm_wt_path,
-                        branch=branch,
-                        base_sha=pm_base_sha,
-                        provider=pm_cold_cfg["provider"],
-                        model=pm_cold_cfg["model"],
-                        thinking=pm_cold_cfg["thinking"],
-                        prompt_text=cold_prompt,
-                        allow_subagent=False,
-                        state_cb=_on_pm_cold_start,
-                    )
-                    ro_ok, ro_err = _enforce_read_only_worktree(pm_wt_path, pre_cold_snap, "PM-COLD-REVIEW")
-                    if not ro_ok:
-                        state["stages"]["PM-COLD-REVIEW"]["exit_code"] = cold_rc or 1
-                        state["stages"]["PM-COLD-REVIEW"]["status"] = "failed"
-                        state["stages"]["PM-COLD-REVIEW"]["error"] = ro_err
-                        state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
-                        state["status"] = "failed"
-                        state["error"] = ro_err
-                        state["completed_utc"] = utc_now_iso()
-                        save_state()
-                        return 1
-                    state["stages"]["PM-COLD-REVIEW"]["exit_code"] = cold_rc
-                    if cold_rc != 0:
-                        state["stages"]["PM-COLD-REVIEW"]["status"] = "failed"
-                        state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
-                        state["status"] = "failed"
-                        state["error"] = f"Independent Cold Review (PM) exited with code {cold_rc}."
-                        state["completed_utc"] = utc_now_iso()
-                        save_state()
-                        return cold_rc
-                    state["stages"]["PM-COLD-REVIEW"]["status"] = "completed"
-                    save_state()
-
-                cold_findings = _extract_agent_output_body(cold_log_path)
-
-                # Step 0.2: Parent Product Manager triages & reviews findings, implements valid fixes only, runs quality gates, commits/pushes, and hands off.
-                pm_prompt = build_pm_prompt(
-                    repo_root,
-                    version,
-                    branch,
-                    args.pr,
-                    cold_review_cfg=pm_cold_cfg,
-                    cold_review_findings=cold_findings,
-                    cold_review_log_path=str(cold_log_path),
-                )
-                if resume_pm:
-                    pm_prompt += (
-                        "\n\nRESUME INSTRUCTION:\n"
-                        f"This worktree preserves prior progress on `{branch}`. Inspect `git status` and `docs/specs/{version}.md`, "
-                        "complete any remaining cold-review triage/valid fixes or quality-gate resolution, commit, push, and hand off to Software Architect."
-                    )
-
-                def _on_pm_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
-                    state["stages"]["PRODUCT-MANAGER"].update(
                         {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
                     )
                     save_state()
 
-                rc, _ = _run_stage_agent(
+                cold_prompt = build_pm_cold_review_prompt(version, branch, resume=False)
+                pre_cold_snap = _snapshot_worktree_state(pm_wt_path)
+                cold_rc, cold_log_path = _run_stage_agent(
                     repo_root=repo_root,
                     version=version,
-                    stage_id="PRODUCT-MANAGER",
-                    role_key="product-manager",
+                    stage_id="PM-COLD-REVIEW",
+                    role_key="pm-cold-review",
                     cwd=pm_wt_path,
                     branch=branch,
                     base_sha=pm_base_sha,
-                    provider=pm_cfg["provider"],
-                    model=pm_cfg["model"],
-                    thinking=pm_cfg["thinking"],
-                    prompt_text=pm_prompt,
+                    provider=pm_cold_cfg["provider"],
+                    model=pm_cold_cfg["model"],
+                    thinking=pm_cold_cfg["thinking"],
+                    prompt_text=cold_prompt,
                     allow_subagent=False,
-                    state_cb=_on_pm_start,
+                    state_cb=_on_pm_cold_start,
                 )
-                state["stages"]["PRODUCT-MANAGER"]["exit_code"] = rc
-                if rc != 0:
+                ro_ok, ro_err = _enforce_read_only_worktree(pm_wt_path, pre_cold_snap, "PM-COLD-REVIEW")
+                if not ro_ok:
+                    state["stages"]["PM-COLD-REVIEW"]["exit_code"] = cold_rc or 1
+                    state["stages"]["PM-COLD-REVIEW"]["status"] = "failed"
+                    state["stages"]["PM-COLD-REVIEW"]["error"] = ro_err
                     state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
                     state["status"] = "failed"
-                    state["error"] = f"Product Manager stage exited with code {rc}."
-                    state["completed_utc"] = utc_now_iso()
-                    save_state()
-                    return rc
-
-                ok, note = verify_pm_handoff(pm_wt_path, version)
-                state["stages"]["PRODUCT-MANAGER"]["handoff_note"] = note
-                if not ok:
-                    state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
-                    state["status"] = "failed"
-                    state["error"] = note
+                    state["error"] = ro_err
                     state["completed_utc"] = utc_now_iso()
                     save_state()
                     return 1
-
-                sync_ok, sync_note = _sync_spec_worktree_to_pr(
-                    repo_root,
-                    pm_wt_path,
-                    branch,
-                    f"{version}: apply Product Manager cold-review and quality-gate updates",
-                )
-                if not sync_ok:
+                state["stages"]["PM-COLD-REVIEW"]["exit_code"] = cold_rc
+                if cold_rc != 0:
+                    state["stages"]["PM-COLD-REVIEW"]["status"] = "failed"
                     state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
                     state["status"] = "failed"
-                    state["error"] = sync_note
+                    state["error"] = f"Independent Cold Review (PM) exited with code {cold_rc}."
                     state["completed_utc"] = utc_now_iso()
                     save_state()
-                    return 1
-
-                state["stages"]["PRODUCT-MANAGER"]["status"] = "completed"
-                pm_succeeded = True
+                    return cold_rc
+                state["stages"]["PM-COLD-REVIEW"]["status"] = "completed"
                 save_state()
+
+            cold_findings = _extract_agent_output_body(cold_log_path)
+
+            # Step 0.2: Parent Product Manager triages & reviews findings, implements valid fixes only, runs quality gates, commits/pushes, and hands off.
+            pm_prompt = build_pm_prompt(
+                repo_root,
+                version,
+                branch,
+                args.pr,
+                cold_review_cfg=pm_cold_cfg,
+                cold_review_findings=cold_findings,
+                cold_review_log_path=str(cold_log_path),
+            )
+            if resume_pm:
+                pm_prompt += (
+                    "\n\nRESUME INSTRUCTION:\n"
+                    f"This worktree preserves prior progress on `{branch}`. Inspect `git status` and `docs/specs/{version}.md`, "
+                    "complete any remaining cold-review triage/valid fixes or quality-gate resolution, commit, push, and hand off to Software Architect."
+                )
+
+            def _on_pm_start(pid: int, pgid: int, log_f: str, run_id: str) -> None:
+                state["stages"]["PRODUCT-MANAGER"].update(
+                    {"pid": pid, "pgid": pgid, "log_file": log_f, "run_id": run_id}
+                )
+                save_state()
+
+            rc, _ = _run_stage_agent(
+                repo_root=repo_root,
+                version=version,
+                stage_id="PRODUCT-MANAGER",
+                role_key="product-manager",
+                cwd=pm_wt_path,
+                branch=branch,
+                base_sha=pm_base_sha,
+                provider=pm_cfg["provider"],
+                model=pm_cfg["model"],
+                thinking=pm_cfg["thinking"],
+                prompt_text=pm_prompt,
+                allow_subagent=False,
+                state_cb=_on_pm_start,
+            )
+            state["stages"]["PRODUCT-MANAGER"]["exit_code"] = rc
+            if rc != 0:
+                state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
+                state["status"] = "failed"
+                state["error"] = f"Product Manager stage exited with code {rc}."
+                state["completed_utc"] = utc_now_iso()
+                save_state()
+                return rc
+
+            ok, note = verify_pm_handoff(pm_wt_path, version)
+            state["stages"]["PRODUCT-MANAGER"]["handoff_note"] = note
+            if not ok:
+                state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
+                state["status"] = "failed"
+                state["error"] = note
+                state["completed_utc"] = utc_now_iso()
+                save_state()
+                return 1
+
+            sync_ok, sync_note = _sync_spec_worktree_to_pr(
+                repo_root,
+                pm_wt_path,
+                branch,
+                f"{version}: apply Product Manager cold-review and quality-gate updates",
+            )
+            if not sync_ok:
+                state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
+                state["status"] = "failed"
+                state["error"] = sync_note
+                state["completed_utc"] = utc_now_iso()
+                save_state()
+                return 1
+
+            state["stages"]["PRODUCT-MANAGER"]["status"] = "completed"
+            pm_succeeded = True
+            save_state()
         except Exception as exc:
             state["stages"]["PRODUCT-MANAGER"]["status"] = "failed"
             state["status"] = "failed"
@@ -1356,9 +1334,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             if pm_wt_path is not None and pm_succeeded:
                 _cleanup_spec_worktree(repo_root, pm_wt_path)
 
-        # Auto-chain into Software Architect when Software Architect Auto-Start is enabled
-        # OR when Product Manager auto-handed off a technical-debt PR (technical-spec only).
-        if not pm_auto_handoff_tech_debt and not load_stage_auto_start().get("SOFTWARE-ARCHITECT", False):
+        # Auto-chain into Software Architect only when Software Architect Auto-Start is enabled.
+        if not load_stage_auto_start().get("SOFTWARE-ARCHITECT", False):
             state["phase"] = "awaiting-architect"
             state["status"] = "completed"
             state["completed_utc"] = utc_now_iso()
