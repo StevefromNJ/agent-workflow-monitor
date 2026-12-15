@@ -60,6 +60,7 @@
     overseerBusy: false,
     overseerFeedback: "",
     overseerFeedbackType: "",
+    overseerFeedbackTimer: null,
     activityOpen: false,
     activityKey: null,
     activityData: null,
@@ -76,6 +77,7 @@
     launchModelsCollapsed: false,
     prFeedback: "",
     prFeedbackType: "",
+    prFeedbackTimer: null,
     pipelineBusy: false,
     stageBusy: new Set(),
     autoStartBusy: new Set(),
@@ -89,6 +91,47 @@
     briefFetchSeq: 0,
     lastAutoEventKey: "",
   };
+
+  function setOverseerFeedback(msg, type = "", ttlMs = 6000) {
+    if (state.overseerFeedbackTimer) {
+      clearTimeout(state.overseerFeedbackTimer);
+      state.overseerFeedbackTimer = null;
+    }
+    state.overseerFeedback = msg || "";
+    state.overseerFeedbackType = type || "";
+    if (msg && ttlMs > 0) {
+      state.overseerFeedbackTimer = setTimeout(() => {
+        state.overseerFeedbackTimer = null;
+        if (state.overseerFeedback === msg) {
+          state.overseerFeedback = "";
+          state.overseerFeedbackType = "";
+          if (state.data) {
+            renderOverseerStrip(state.data);
+            if (state.overseerOpen) renderOverseerDrawer(state.data);
+          }
+        }
+      }, ttlMs);
+    }
+  }
+
+  function setPrFeedback(msg, type = "", ttlMs = 8000) {
+    if (state.prFeedbackTimer) {
+      clearTimeout(state.prFeedbackTimer);
+      state.prFeedbackTimer = null;
+    }
+    state.prFeedback = msg || "";
+    state.prFeedbackType = type || "";
+    if (msg && ttlMs > 0) {
+      state.prFeedbackTimer = setTimeout(() => {
+        state.prFeedbackTimer = null;
+        if (state.prFeedback === msg) {
+          state.prFeedback = "";
+          state.prFeedbackType = "";
+          renderPrLaunchBar();
+        }
+      }, ttlMs);
+    }
+  }
 
   const els = {
     appShell: document.querySelector(".app-shell"),
@@ -550,6 +593,8 @@
     if (open) {
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
       if (state.filesOpen) setFilesDrawerOpen(false);
+      if (state.overseerOpen) setOverseerDrawerOpen(false);
+      if (state.activityOpen) setActivityDrawerOpen(false);
       fetchPmChat();
       if (!state.pmChatPollTimer) {
         state.pmChatPollTimer = setInterval(() => {
@@ -579,18 +624,16 @@
           thinking: sel.thinking,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
         state.pmChatData = data;
         renderPmChat();
       } else {
-        state.prFeedback = data.error || "Failed to send message to PM";
-        state.prFeedbackType = "err";
+        setPrFeedback(data.error || `Failed to send message to PM (HTTP ${res.status})`, "err", 12000);
         renderPrLaunchBar();
       }
     } catch (err) {
-      state.prFeedback = `PM Chat error: ${err.message}`;
-      state.prFeedbackType = "err";
+      setPrFeedback(`PM Chat error: ${err.message}`, "err", 12000);
       renderPrLaunchBar();
     }
   }
@@ -604,13 +647,12 @@
       const catalog = await res.json();
       if (seq !== state.modelsFetchSeq) return;
       state.modelCatalog = catalog;
-      if (!isUserEditingSelect()) {
-        renderPrLaunchBar();
-        if (state.data) {
-          renderDelegationView(state.data);
-          renderDAG(state.data);
-          renderInspector(state.data);
-        }
+      if (!isUserEditingSelect(els.prLaunchBar)) renderPrLaunchBar();
+      if (state.data) {
+        if (!isUserEditingSelect(els.delegationView)) renderDelegationView(state.data);
+        if (!isUserEditingSelect(els.dagCanvas)) renderDAG(state.data);
+        if (!isUserEditingSelect(els.inspector)) renderInspector(state.data);
+        if (state.overseerOpen && !isUserEditingSelect(els.overseerDrawerBody)) renderOverseerDrawer(state.data);
       }
       syncPmModelSelectors();
       if (state.defaultsOpen && !state.defaultsDirty) {
@@ -1058,7 +1100,11 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       if (seq !== state.activityFetchSeq) return;
-      if (!data?.headline || (projectId && data.project_id !== projectId) || (version && data.version !== version)) {
+      const currentSlug = state.data && state.data.project ? state.data.project.github_slug : "";
+      const projectMatches =
+        !projectId || data.project_id === projectId || (currentSlug && projectId === currentSlug);
+      const versionMatches = !version || !data.version || data.version === version;
+      if (!data?.headline || !projectMatches || !versionMatches) {
         throw new Error("Missing or mismatched project/version in briefing");
       }
       if (data.error) throw new Error(String(data.error));
@@ -1208,7 +1254,7 @@
         const nid = btn.dataset.activitySelectNode;
         if (nid) {
           setActivityDrawerOpen(false);
-          selectNode(nid);
+          selectStageNode(nid);
         }
       });
     });
@@ -1223,15 +1269,13 @@
     const proj = state.data.project || {};
     const version = extra.version || proj.version || state.version || "";
     if (!version || version === "default") {
-      state.overseerFeedback = "No active PR version selected for Overseer.";
-      state.overseerFeedbackType = "err";
+      setOverseerFeedback("No active PR version selected for Overseer.", "err", 10000);
       renderOverseerStrip(state.data);
       if (state.overseerOpen) renderOverseerDrawer(state.data);
       return;
     }
     state.overseerBusy = true;
-    state.overseerFeedback = `Running Overseer action (${action})...`;
-    state.overseerFeedbackType = "";
+    setOverseerFeedback(`Running Overseer action (${action})...`, "", 0);
     renderOverseerStrip(state.data);
     if (state.overseerOpen) renderOverseerDrawer(state.data);
     try {
@@ -1249,10 +1293,16 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        state.overseerFeedback = data.error || `Overseer ${action} failed (HTTP ${res.status})`;
-        state.overseerFeedbackType = "err";
+        const retryNote =
+          res.status === 429 && data.retry_after_ts
+            ? ` (retry after ${new Date(Number(data.retry_after_ts) * 1000).toISOString().slice(11, 19)} UTC)`
+            : "";
+        setOverseerFeedback((data.error || `Overseer ${action} failed (HTTP ${res.status})`) + retryNote, "err", 12000);
       } else {
-        state.overseerFeedback =
+        if (data.overseer && state.data) {
+          state.data.overseer = data.overseer;
+        }
+        const msg =
           action === "wake"
             ? `Overseer awoken for ${version}.`
             : action === "sleep"
@@ -1260,14 +1310,15 @@
               : action === "check"
                 ? `Overseer inspection turn started for ${version}.`
                 : action === "stop"
-                  ? `Stopped active Overseer turn for ${version}.`
+                  ? (data.stopped === false
+                      ? `No active Overseer turn was running for ${version}.`
+                      : `Stopped active Overseer turn for ${version}.`)
                   : `Overseer state reset for ${version}.`;
-        state.overseerFeedbackType = "ok";
+        setOverseerFeedback(msg, data.stopped === false ? "" : "ok", 6000);
       }
-      await fetchState({ background: true });
+      await fetchState({ background: false });
     } catch (err) {
-      state.overseerFeedback = `Overseer ${action} error: ${err && err.message ? err.message : String(err)}`;
-      state.overseerFeedbackType = "err";
+      setOverseerFeedback(`Overseer ${action} error: ${err && err.message ? err.message : String(err)}`, "err", 12000);
     } finally {
       state.overseerBusy = false;
       if (state.data) {
@@ -1280,6 +1331,9 @@
   function _overseerVisualState(ov) {
     const raw = String((ov && ov.status) || "sleeping").toLowerCase();
     const verdict = String((ov && ov.last_verdict) || "").toUpperCase();
+    if (raw === "sleeping" && ov && ov.busy) {
+      return { cls: "sleeping", label: "SLEEPING · STOPPING" };
+    }
     if (raw === "intervening" || (ov && ov.busy)) {
       return { cls: "intervening", label: "CHECK IN PROGRESS" };
     }
@@ -1312,23 +1366,27 @@
     const vis = _overseerVisualState(ov);
     els.overseerStrip.className = `overseer-strip state-${vis.cls}`;
 
-    const isAwake = ov.status === "awake" || ov.status === "intervening" || ov.busy;
+    const isAwake = ov.status === "awake" || ov.status === "intervening";
     const isBusy = Boolean(ov.busy || ov.status === "intervening");
     const mcfg = ov.model_cfg || { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "high" };
     const modelLabel = formatModelLabel(mcfg.model, mcfg.thinking, mcfg.provider);
     const prTag = ov.pr_number ? `PR #${ov.pr_number} · ${ver}` : ver;
     const relDone = Boolean(ov.release_lock_completed);
     const merged = Boolean(ov.pr_merged_confirmed);
+    const liveSummary = isBusy
+      ? `Running turn (${ov.active_trigger || "check"}, ${fmtDuration(ov.elapsed_sec || 0)})...`
+      : ov.last_summary ||
+        (isAwake
+          ? "Watching pipeline outside the DAG (zero tokens while healthy); stays awake until RELEASE-LOCK finishes and PR merges."
+          : ov.slept_reason === "release_lock_completed_and_pr_merged"
+            ? "Asleep — RELEASE-LOCK completed & PR merged."
+            : ov.slept_reason === "manual_sleep"
+              ? "Asleep (manual) — click Wake to resume watching."
+              : "Sleeping — wakes automatically when Product Manager grabs a PR.");
     const summaryText =
-      state.overseerFeedback ||
-      (isBusy
-        ? `Running turn (${ov.active_trigger || "check"}, ${fmtDuration(ov.elapsed_sec || 0)})...`
-        : ov.last_summary ||
-          (isAwake
-            ? "Watching pipeline outside the DAG (zero tokens while healthy); stays awake until RELEASE-LOCK finishes and PR merges."
-            : ov.slept_reason === "release_lock_completed_and_pr_merged"
-              ? "Asleep — RELEASE-LOCK completed & PR merged."
-              : "Sleeping — wakes automatically when Product Manager grabs a PR."));
+      (state.overseerFeedback && (!isBusy || state.overseerFeedbackType === "err"))
+        ? state.overseerFeedback
+        : liveSummary;
 
     const disabledAttr = state.overseerBusy ? "disabled" : "";
     const actionBtns = [
@@ -1382,8 +1440,9 @@
     const ver = proj.version || "";
     const ov = d.overseer || {};
     const vis = _overseerVisualState(ov);
-    const isAwake = ov.status === "awake" || ov.status === "intervening" || ov.busy;
+    const isAwake = ov.status === "awake" || ov.status === "intervening";
     const isBusy = Boolean(ov.busy || ov.status === "intervening");
+    const retryWaitSec = ov.retry_after_ts ? Math.max(0, Math.ceil(Number(ov.retry_after_ts) - Date.now() / 1000)) : 0;
     const disabledAttr = state.overseerBusy ? "disabled" : "";
     const matchPr = (state.githubPrs || []).find((p) => p.version === ver) || null;
 
@@ -1433,6 +1492,7 @@
           <div><strong>Last Verdict:</strong> ${esc(ov.last_verdict || "--")}</div>
           ${ov.last_success_utc ? `<div><strong>Last successful check:</strong> ${esc(ov.last_success_verdict)} · ${esc(ov.last_success_utc)}</div>` : ""}
           ${ov.last_error ? `<div><strong>Check error:</strong> ${esc(ov.last_error)}</div>` : ""}
+          ${retryWaitSec > 0 ? `<div><strong>Rate-Limit Backoff:</strong> retrying in ${esc(fmtDuration(retryWaitSec))} (${esc(ov.rate_limit_count || 1)}× 429)</div>` : ""}
           <div><strong>Awoken:</strong> ${esc(ov.woken_utc || "--")}</div>
           <div><strong>Last Heartbeat:</strong> ${esc(ov.last_heartbeat_utc || "--")}</div>
           <div><strong>Turns / Interventions:</strong> ${esc(ov.turn_count || 0)} / ${esc(ov.intervention_count || 0)}</div>
@@ -1449,7 +1509,7 @@
               ? `<button class="btn-secondary btn-xs" type="button" data-overseer-drawer-act="sleep" ${disabledAttr}>Sleep</button>`
               : `<button class="btn-secondary btn-xs" type="button" data-overseer-drawer-act="wake" ${disabledAttr}>Wake</button>`
           }
-          <button class="btn-secondary btn-xs" type="button" data-overseer-drawer-act="reset" ${disabledAttr}>Reset Journal</button>
+          <button class="btn-secondary btn-xs" type="button" data-overseer-drawer-act="reset" ${isBusy || state.overseerBusy ? "disabled" : ""} title="${isBusy ? "Stop active turn before resetting journal" : "Reset Overseer state and journal for this version"}">Reset Journal</button>
         </div>
         ${state.overseerFeedback ? `<div class="defaults-status ${esc(state.overseerFeedbackType || "")}">${esc(state.overseerFeedback)}</div>` : ""}
       </div>
@@ -1535,9 +1595,15 @@
     }
   }
 
-  function isUserEditingSelect() {
+  function isUserEditingSelect(containerEl = null) {
     const active = document.activeElement;
-    return Boolean(active && active.tagName === "SELECT" && active.classList.contains("stage-model-select"));
+    if (!active || active.tagName !== "SELECT" || !active.classList.contains("stage-model-select")) {
+      return false;
+    }
+    if (containerEl) {
+      return typeof containerEl.contains === "function" ? containerEl.contains(active) : false;
+    }
+    return true;
   }
 
   function getActiveVersionForOverrides(pr) {
@@ -1604,6 +1670,8 @@
       // Re-render all model pickers immediately (even if a select still held focus)
       renderPrLaunchBar(true);
       if (state.data) {
+        renderOverseerStrip(state.data);
+        if (state.overseerOpen) renderOverseerDrawer(state.data);
         renderDelegationView(state.data);
         renderDAG(state.data);
         renderInspector(state.data);
@@ -1613,7 +1681,7 @@
     // Optimistically update all sibling dropdowns (Provider -> Model list, badges, HUD pill) right away
     syncAllViews();
 
-    if (version && targetProjectId) {
+    if (version && version !== "default" && targetProjectId) {
       try {
         const res = await fetch("/api/pipeline/overrides", {
           method: "POST",
@@ -1642,7 +1710,7 @@
           if (!savedRoles[roleKey]) {
             delete state.uiModelEdits[editKey];
           }
-          if (state.data) {
+          if (state.data && (!state.data.project || state.data.project.version === version)) {
             state.data.run_overrides = Object.keys(savedRoles).length
               ? {
                   version,
@@ -1651,10 +1719,13 @@
                 }
               : {};
           }
-          state.prFeedback = savedRoles[roleKey]
-            ? `Saved ${roleKey} model: ${cfg.provider}/${cfg.model} (${cfg.thinking})`
-            : `Reset ${roleKey} model to Default (${cfg.provider}/${cfg.model} · ${cfg.thinking})`;
-          state.prFeedbackType = "ok";
+          setPrFeedback(
+            savedRoles[roleKey]
+              ? `Saved ${roleKey} model: ${cfg.provider}/${cfg.model} (${cfg.thinking})`
+              : `Reset ${roleKey} model to Default (${cfg.provider}/${cfg.model} · ${cfg.thinking})`,
+            "ok",
+            6000
+          );
         } else {
           if (matchesDef && prevSavedRole && state.data && state.data.run_overrides) {
             state.data.run_overrides.roles = state.data.run_overrides.roles || {};
@@ -1662,11 +1733,16 @@
             state.data.run_overrides.roles[roleKey] = prevSavedRole;
             if (prevSavedSrc) state.data.run_overrides.sources[roleKey] = prevSavedSrc;
           }
-          state.prFeedback = saved.error || `Failed to save ${roleKey} override (HTTP ${res.status})`;
-          state.prFeedbackType = "err";
+          setPrFeedback(saved.error || `Failed to save ${roleKey} override (HTTP ${res.status})`, "err", 12000);
         }
-      } catch {
-        // local uiModelEdits still preserves selection for Start
+      } catch (err) {
+        if (matchesDef && prevSavedRole && state.data && state.data.run_overrides) {
+          state.data.run_overrides.roles = state.data.run_overrides.roles || {};
+          state.data.run_overrides.sources = state.data.run_overrides.sources || {};
+          state.data.run_overrides.roles[roleKey] = prevSavedRole;
+          if (prevSavedSrc) state.data.run_overrides.sources[roleKey] = prevSavedSrc;
+        }
+        setPrFeedback(`Error saving ${roleKey} override: ${err && err.message ? err.message : err}`, "err", 12000);
       }
     }
 
@@ -1793,6 +1869,18 @@
     if (state.stageBusy.has(busyKey)) return;
     const activePr = (state.githubPrs || []).find((p) => p.version === version) || null;
     const nodeObj = ((d && d.nodes) || []).find((n) => n.id === stageId) || null;
+    if (
+      action === "reset" &&
+      nodeObj &&
+      (nodeObj.status === "running" || nodeObj.status === "merged") &&
+      typeof window !== "undefined" &&
+      typeof window.confirm === "function"
+    ) {
+      const ok = window.confirm(
+        `Reset ${stageId} (currently ${nodeObj.status})? This stops active work and removes its logs, worktree, and per-stage overrides.`
+      );
+      if (!ok) return;
+    }
     const isSpecBranchStage =
       stageId === "PRODUCT-MANAGER" ||
       stageId === "PM-COLD-REVIEW" ||
@@ -1800,18 +1888,23 @@
       stageId === "ARCHITECT-COLD-REVIEW" ||
       stageId === "ORCHESTRATOR" ||
       stageId === "RELEASE-LOCK";
-    const stageBranch = isSpecBranchStage
-      ? activePr
-        ? activePr.branch
-        : (nodeObj && nodeObj.branch && nodeObj.branch !== "main" ? nodeObj.branch : `${version}-spec`)
-      : (nodeObj && nodeObj.branch) || `${version}-impl`;
+    const stageBranch =
+      (nodeObj && nodeObj.launch_branch) ||
+      (isSpecBranchStage
+        ? activePr
+          ? activePr.branch
+          : (nodeObj && nodeObj.branch && nodeObj.branch !== "main" ? nodeObj.branch : `${version}-spec`)
+        : (nodeObj && nodeObj.branch) || `${version}-impl`);
     const sel = roleKey ? resolveRoleSelection(activePr, roleKey) : { provider: "", model: "", thinking: "" };
     const actionVerb =
       action === "stop" ? "Stopping" : action === "reset" ? "Resetting" : action === "resume" ? "Resuming" : "Starting";
 
     state.stageBusy.add(busyKey);
-    state.prFeedback = `${actionVerb} ${stageId}${action !== "stop" && action !== "reset" && sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : ""}...`;
-    state.prFeedbackType = "";
+    setPrFeedback(
+      `${actionVerb} ${stageId}${action !== "stop" && action !== "reset" && sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : ""}...`,
+      "",
+      0
+    );
     renderPrLaunchBar();
     if (state.data) {
       renderDelegationView(state.data);
@@ -1846,8 +1939,7 @@
         data = {};
       }
       if (!res.ok) {
-        state.prFeedback = data.error || `Stage ${action} failed for ${stageId} (HTTP ${res.status})`;
-        state.prFeedbackType = "err";
+        setPrFeedback(data.error || `Stage ${action} failed for ${stageId} (HTTP ${res.status})`, "err", 12000);
       } else {
         if (action === "reset") {
           const rolesToClear = new Set();
@@ -1867,26 +1959,27 @@
           }
         }
         const modelSuffix = sel.model ? ` with ${sel.provider}/${sel.model} (${sel.thinking})` : "";
-        state.prFeedback =
+        setPrFeedback(
           action === "stop"
             ? `Stopped ${stageId} — you can now change its model and click Resume.`
             : action === "reset"
               ? `Reset ${stageId} back to its pre-run state and default model.`
-              : `${action === "resume" ? "Resumed" : "Started"} ${stageId} (PID ${data.pid || "?"})${modelSuffix}.`;
-        state.prFeedbackType = "ok";
+              : `${action === "resume" ? "Resumed" : "Started"} ${stageId} (PID ${data.pid || "?"})${modelSuffix}.`,
+          "ok",
+          8000
+        );
       }
       await fetchGithubPrs(false);
       await fetchState();
     } catch (err) {
-      state.prFeedback = `Error on ${stageId} ${action}: ${err.message}`;
-      state.prFeedbackType = "err";
+      setPrFeedback(`Error on ${stageId} ${action}: ${err.message}`, "err", 12000);
     } finally {
       state.stageBusy.delete(busyKey);
       renderPrLaunchBar(true);
-      if (state.data && !isUserEditingSelect()) {
-        renderDelegationView(state.data);
-        renderDAG(state.data);
-        renderInspector(state.data);
+      if (state.data) {
+        if (!isUserEditingSelect(els.delegationView)) renderDelegationView(state.data);
+        if (!isUserEditingSelect(els.dagCanvas)) renderDAG(state.data);
+        if (!isUserEditingSelect(els.inspector)) renderInspector(state.data);
       }
     }
   }
@@ -2000,23 +2093,24 @@
       } catch {
         snap = {};
       }
+      let ok = false;
       if (!res.ok) {
         if (state.data && prevAutomation) state.data.automation = prevAutomation;
-        state.prFeedback = snap.error || `Failed to toggle ${stageId} Auto-start`;
-        state.prFeedbackType = "err";
+        setPrFeedback(snap.error || `Failed to toggle ${stageId} Auto-start`, "err", 12000);
       } else {
+        ok = true;
         if (state.data) {
           state.data.automation = snap;
         }
         const info = STAGE_AUTO_START_INFO[stageId];
         const label = (info && info.displayName) || stageId;
-        state.prFeedback = `${label} Auto-start ${wantEnabled ? "enabled" : "disabled"}.`;
-        state.prFeedbackType = "ok";
+        setPrFeedback(`${label} Auto-start ${wantEnabled ? "enabled" : "disabled"}.`, "ok", 6000);
       }
+      state._lastAutoToggleOk = ok;
     } catch (err) {
+      state._lastAutoToggleOk = false;
       if (state.data && prevAutomation) state.data.automation = prevAutomation;
-      state.prFeedback = `Auto-start toggle failed: ${err}`;
-      state.prFeedbackType = "err";
+      setPrFeedback(`Auto-start toggle failed: ${err}`, "err", 12000);
     } finally {
       state.autoStartBusy.delete(stageId);
       renderPrLaunchBar(true);
@@ -2026,7 +2120,7 @@
         renderInspector(state.data);
       }
     }
-    if (state.prFeedbackType === "ok") {
+    if (state._lastAutoToggleOk) {
       await fetchState();
     }
   }
@@ -2121,13 +2215,14 @@
       } catch {
         snap = {};
       }
+      let ok = false;
       if (!res.ok) {
         if (state.data && prevAutomation) state.data.automation = prevAutomation;
         const rbNode = state.data && (state.data.nodes || []).find((item) => item && item.id === stageId);
         if (rbNode && prevNodePasses !== undefined) rbNode.remediation_passes = prevNodePasses;
-        state.prFeedback = snap.error || `Failed to update ${stageId} remediation passes`;
-        state.prFeedbackType = "err";
+        setPrFeedback(snap.error || `Failed to update ${stageId} remediation passes`, "err", 12000);
       } else {
+        ok = true;
         if (state.data) {
           state.data.automation = snap;
           const node = (state.data.nodes || []).find((item) => item && item.id === stageId);
@@ -2137,15 +2232,15 @@
         }
         const info = REMEDIATION_PASS_STAGES[stageId];
         const label = (info && info.displayName) || stageId;
-        state.prFeedback = `${label} remediation passes set to ${nextPasses}.`;
-        state.prFeedbackType = "ok";
+        setPrFeedback(`${label} remediation passes set to ${nextPasses}.`, "ok", 6000);
       }
+      state._lastRemPassOk = ok;
     } catch (err) {
+      state._lastRemPassOk = false;
       if (state.data && prevAutomation) state.data.automation = prevAutomation;
       const rbNode = state.data && (state.data.nodes || []).find((item) => item && item.id === stageId);
       if (rbNode && prevNodePasses !== undefined) rbNode.remediation_passes = prevNodePasses;
-      state.prFeedback = `Remediation passes update failed: ${err}`;
-      state.prFeedbackType = "err";
+      setPrFeedback(`Remediation passes update failed: ${err}`, "err", 12000);
     } finally {
       state.remediationPassesBusy.delete(stageId);
       renderPrLaunchBar(true);
@@ -2155,7 +2250,7 @@
         renderInspector(state.data);
       }
     }
-    if (state.prFeedbackType === "ok") {
+    if (state._lastRemPassOk) {
       await fetchState();
     }
   }
@@ -2238,7 +2333,7 @@
   }
 
   function renderPrLaunchBar(force = false) {
-    if (!els.prLaunchBar || (!force && isUserEditingSelect())) return;
+    if (!els.prLaunchBar || (!force && isUserEditingSelect(els.prLaunchBar))) return;
     const prs = state.githubPrs || [];
     const hasRunner = Boolean(state.data && state.data.pipeline && state.data.pipeline.has_pipeline_runner);
     const isGithubTracked = Boolean(state.data && state.data.project && state.data.project.version_source === "github");
@@ -2282,7 +2377,7 @@
         ? "pr-running"
         : pStatus === "completed"
           ? "pr-completed"
-          : pStatus === "failed"
+          : pStatus === "failed" || pStatus === "blocked" || pStatus === "stopped"
             ? "pr-failed"
             : "";
     const pillText =
@@ -2292,9 +2387,13 @@
           ? "Pipeline Completed"
           : pStatus === "failed"
             ? "Pipeline Failed"
-            : pr.is_new
-              ? "New Spec PR Detected"
-              : "Spec PR Ready";
+            : pStatus === "blocked"
+              ? "Pipeline Blocked"
+              : pStatus === "stopped"
+                ? "Pipeline Stopped"
+                : pr.is_new
+                  ? "New Spec PR Detected"
+                  : "Spec PR Ready";
 
     const specCount = Object.keys(pr.spec_overrides || {}).length;
     const specHint = specCount
@@ -2308,11 +2407,19 @@
           </select>`
         : "";
 
-    const feedbackHtml = state.prFeedback
-      ? `<div class="pr-feedback ${esc(state.prFeedbackType)}">${esc(state.prFeedback)}</div>`
-      : pr.pipeline_error
-        ? `<div class="pr-feedback err">${esc(pr.pipeline_error)}</div>`
+    const ownerAction =
+      pStatus === "blocked" && state.data && state.data.pipeline_state && state.data.pipeline_state.owner_action
+        ? String(state.data.pipeline_state.owner_action)
         : "";
+    const persistentErr = ownerAction || pr.pipeline_error || "";
+    const feedbackParts = [];
+    if (state.prFeedback) {
+      feedbackParts.push(`<div class="pr-feedback ${esc(state.prFeedbackType)}">${esc(state.prFeedback)}</div>`);
+    }
+    if (persistentErr && persistentErr !== state.prFeedback) {
+      feedbackParts.push(`<div class="pr-feedback err">${esc(persistentErr)}</div>`);
+    }
+    const feedbackHtml = feedbackParts.join("");
 
     els.prLaunchBar.style.display = "flex";
     els.prLaunchBar.innerHTML = `
@@ -2338,7 +2445,14 @@
     if (prSel) {
       prSel.addEventListener("change", () => {
         state.selectedPrNumber = Number(prSel.value);
-        state.prFeedback = "";
+        state.selectedId = null;
+        state.selectedLogFile = null;
+        state.selectedBriefFile = null;
+        ++state.logFetchSeq;
+        ++state.briefFetchSeq;
+        if (els.inspector) els.inspector.classList.add("collapsed");
+        setPrFeedback("");
+        setOverseerFeedback("");
         const picked = state.githubPrs.find((p) => p.number === state.selectedPrNumber);
         if (picked && picked.version) {
           state.version = picked.version;
@@ -2389,14 +2503,12 @@
           overrides,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        state.prFeedback = data.error || `Failed to start pipeline (HTTP ${res.status})`;
-        state.prFeedbackType = "err";
+        setPrFeedback(data.error || `Failed to start pipeline (HTTP ${res.status})`, "err", 12000);
       } else {
         state.version = pr.version;
-        state.prFeedback = `Pipeline launched (PID ${data.pid}) for ${pr.version}.`;
-        state.prFeedbackType = "ok";
+        setPrFeedback(`Pipeline launched (PID ${data.pid}) for ${pr.version}.`, "ok", 8000);
         await fetchGithubPrs(false);
         await fetchState();
         const pmNode = ((state.data && state.data.nodes) || []).find((n) => n.id === "PRODUCT-MANAGER");
@@ -2411,8 +2523,7 @@
         }
       }
     } catch (err) {
-      state.prFeedback = `Error starting pipeline: ${err.message}`;
-      state.prFeedbackType = "err";
+      setPrFeedback(`Error starting pipeline: ${err.message}`, "err", 12000);
     } finally {
       state.pipelineBusy = false;
       renderPrLaunchBar();
@@ -2422,8 +2533,7 @@
   async function stopPipelineForPr(pr) {
     if (state.pipelineBusy) return;
     state.pipelineBusy = true;
-    state.prFeedback = `Stopping pipeline for ${pr.version}...`;
-    state.prFeedbackType = "";
+    setPrFeedback(`Stopping pipeline for ${pr.version}...`, "", 0);
     renderPrLaunchBar();
 
     try {
@@ -2438,19 +2548,16 @@
           version: pr.version,
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        state.prFeedback = data.error || `Failed to stop pipeline (HTTP ${res.status})`;
-        state.prFeedbackType = "err";
+        setPrFeedback(data.error || `Failed to stop pipeline (HTTP ${res.status})`, "err", 12000);
       } else {
-        state.prFeedback = `Pipeline stopped for ${pr.version}.`;
-        state.prFeedbackType = "ok";
+        setPrFeedback(`Pipeline stopped for ${pr.version}.`, "ok", 8000);
         await fetchGithubPrs(false);
         await fetchState();
       }
     } catch (err) {
-      state.prFeedback = `Error stopping pipeline: ${err.message}`;
-      state.prFeedbackType = "err";
+      setPrFeedback(`Error stopping pipeline: ${err.message}`, "err", 12000);
     } finally {
       state.pipelineBusy = false;
       renderPrLaunchBar();
@@ -2463,10 +2570,16 @@
     const seq = ++state.stateFetchSeq;
     state.stateFetchInFlight = true;
     const url = `/api/state${buildQuery({ project: state.projectId, version: state.version })}`;
+    let pendingDocFetch = null;
     try {
       const res = await fetch(url, { cache: "no-store" });
       if (seq !== state.stateFetchSeq) return;
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        if (res.status === 404 && state.projectId) {
+          state.projectId = null;
+        }
+        throw new Error(`HTTP ${res.status}`);
+      }
       const data = await res.json();
       if (seq !== state.stateFetchSeq) return;
       if (state.autoStartBusy.size && state.data && state.data.automation && data && data.automation) {
@@ -2481,6 +2594,15 @@
           stages: mergedStages,
           enabled: state.autoStartBusy.has("PRODUCT-MANAGER") ? state.data.automation.enabled : data.automation.enabled,
         };
+      }
+      if (state.remediationPassesBusy.size && state.data && state.data.automation && data && data.automation) {
+        const mergedPasses = { ...(data.automation.remediation_passes || {}) };
+        for (const busySid of state.remediationPassesBusy) {
+          if (state.data.automation.remediation_passes && busySid in state.data.automation.remediation_passes) {
+            mergedPasses[busySid] = state.data.automation.remediation_passes[busySid];
+          }
+        }
+        data.automation = { ...data.automation, remediation_passes: mergedPasses };
       }
       state.data = data;
       state.projectId = data.project.id;
@@ -2501,10 +2623,10 @@
         const node = data.nodes.find((n) => n.id === state.selectedId);
         if (node) {
           if (state.inspDocMode === "brief" && node.brief_rel_path) {
-            await fetchBrief(node.brief_rel_path);
+            pendingDocFetch = () => fetchBrief(node.brief_rel_path);
           } else if (node.runs && node.runs.length) {
             const targetLog = state.selectedLogFile || node.runs[node.runs.length - 1].rel_path;
-            await fetchLog(targetLog);
+            pendingDocFetch = () => fetchLog(targetLog);
           }
         }
       }
@@ -2516,6 +2638,9 @@
       if (seq === state.stateFetchSeq) {
         state.stateFetchInFlight = false;
       }
+    }
+    if (pendingDocFetch) {
+      await pendingDocFetch();
     }
   }
 
@@ -2750,7 +2875,7 @@
     const live = n.live;
     const alertHtml =
       live && live.pattern_alerts && live.pattern_alerts.length
-        ? `<span class="badge-alert">${live.pattern_alerts.length} ALERT</span>`
+        ? `<span class="badge-alert" title="${esc(live.pattern_alerts.join("; "))}">${live.pattern_alerts.length} ALERT</span>`
         : "";
     const lastExit = n.runs?.[n.runs.length - 1]?.exit_code;
     const truncHtml =
@@ -2759,12 +2884,17 @@
         : n.merged_with_warning
           ? `<span class="badge-warn">⚠ EXIT ${esc(lastExit ?? "?")}</span>`
           : "";
+    const blockHintHtml =
+      n.block_reason && (n.status === "blocked" || n.status === "failed")
+        ? `<span class="gh-id" style="color:var(--amber,#f59e0b);" title="${esc(n.block_reason)}">⚠ ${esc(n.block_reason.slice(0, 96))}</span>`
+        : "";
     return `
       <div class="glass-hud-row status-${esc(n.status)} ${selCls}" data-id="${esc(n.id)}">
         <span class="gh-num">${numStr}</span>
         <div class="gh-main">
           <span class="gh-title">${esc(n.title)}</span>
           <span class="gh-id">${esc(n.id)} ${alertHtml} ${truncHtml}</span>
+          ${blockHintHtml}
         </div>
         <span class="gh-agent" title="${esc(n.owner)}">
           <span class="gh-status-dot status-${esc(n.status)}"></span>
@@ -3042,15 +3172,22 @@
     const wdAlive = Boolean(wdh.healthy);
     els.watchdogDot.classList.toggle("alive", wdAlive);
 
-    // Keep PR Launch Bar synced with fresh pipeline_status from 3s /api/state ticks
-    if (d.github_prs && Array.isArray(d.github_prs.prs) && d.github_prs.prs.length) {
+    // Keep PR Launch Bar synced with fresh pipeline_status from 3s /api/state ticks (including empty PR lists)
+    if (d.github_prs && Array.isArray(d.github_prs.prs) && !d.github_prs.error) {
       state.githubPrs = d.github_prs.prs;
-      if (d.github_prs.repo) state.githubRepo = d.github_prs.repo;
+      state.githubRepo = d.github_prs.repo || null;
+      if (!state.githubPrs.length) {
+        state.selectedPrNumber = null;
+      }
     }
 
     if (d.automation) {
       const ev = d.automation.last_event;
-      if (ev && (!ev.project || ev.project === d.project.id)) {
+      if (
+        ev &&
+        (!ev.project || ev.project === d.project.id) &&
+        (!ev.version || !d.project.version || ev.version === d.project.version)
+      ) {
         const evKey = `${ev.time_utc || ""}:${ev.project || ""}:${ev.version || ""}:${ev.stage || ev.pr_number || ""}:${ev.pid || ""}:${ev.started ? 1 : 0}`;
         if (evKey !== state.lastAutoEventKey) {
           state.lastAutoEventKey = evKey;
@@ -3060,11 +3197,9 @@
               ? `PR #${ev.pr_number}`
               : ev.version || "pipeline";
           if (ev.started) {
-            state.prFeedback = `Auto-started ${targetLabel} (${ev.version}, PID ${ev.pid || "?"}) at ${ev.time_utc}`;
-            state.prFeedbackType = "ok";
+            setPrFeedback(`Auto-started ${targetLabel} (${ev.version}, PID ${ev.pid || "?"}) at ${ev.time_utc}`, "ok", 8000);
           } else if (ev.error) {
-            state.prFeedback = `Auto-start failed for ${targetLabel} (${ev.version}): ${ev.error}`;
-            state.prFeedbackType = "err";
+            setPrFeedback(`Auto-start failed for ${targetLabel} (${ev.version}): ${ev.error}`, "err", 12000);
           }
         }
       }
@@ -3210,15 +3345,13 @@
     const buildGb = buildKey ? `${disk[buildKey]} GB build` : "";
     els.hubDisk.textContent = [repoGb, buildGb].filter(Boolean).join("  •  ") || "--";
 
-    if (!isUserEditingSelect()) {
-      renderPrLaunchBar();
-      renderOverseerStrip(d);
-      if (state.overseerOpen) renderOverseerDrawer(d);
-      if (state.activityOpen) fetchActivitySummary({ background: true });
-      renderDelegationView(d);
-      renderDAG(d);
-      renderInspector(d);
-    }
+    if (!isUserEditingSelect(els.prLaunchBar)) renderPrLaunchBar();
+    renderOverseerStrip(d);
+    if (state.overseerOpen && !isUserEditingSelect(els.overseerDrawerBody)) renderOverseerDrawer(d);
+    if (state.activityOpen) fetchActivitySummary({ background: true });
+    if (!isUserEditingSelect(els.delegationView)) renderDelegationView(d);
+    if (!isUserEditingSelect(els.dagCanvas)) renderDAG(d);
+    if (!isUserEditingSelect(els.inspector)) renderInspector(d);
     renderBottomTabs(d);
     updateClock();
   }
@@ -3995,7 +4128,13 @@
   function renderInspector(d) {
     if (!state.selectedId) return;
     const n = (d.nodes || []).find((x) => x.id === state.selectedId);
-    if (!n) return;
+    if (!n) {
+      state.selectedId = null;
+      state.selectedLogFile = null;
+      state.selectedBriefFile = null;
+      if (els.inspector) els.inspector.classList.add("collapsed");
+      return;
+    }
 
     els.inspId.innerHTML = `
       <span class="status-dot ${esc(n.status)}"></span>
@@ -4529,14 +4668,21 @@
   els.projectSelect.addEventListener("change", () => {
     state.projectId = els.projectSelect.value;
     state.version = null;
+    state.requestedPr = null;
     state.selectedId = null;
     state.selectedLogFile = null;
     state.selectedBriefFile = null;
     state.selectedPrNumber = null;
+    state.githubPrs = [];
+    state.githubRepo = null;
     state.uiModelEdits = {};
     state.pmChatData = null;
     state.pmChatModel = null;
-    state.prFeedback = "";
+    ++state.logFetchSeq;
+    ++state.briefFetchSeq;
+    if (els.inspector) els.inspector.classList.add("collapsed");
+    setPrFeedback("");
+    setOverseerFeedback("");
     fetchState();
     fetchModels();
     fetchGithubPrs(true);
@@ -4556,20 +4702,17 @@
           headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
           body: JSON.stringify({ project: state.projectId }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          state.prFeedback = data.error || `Clone failed (HTTP ${res.status})`;
-          state.prFeedbackType = "err";
+          setPrFeedback(data.error || `Clone failed (HTTP ${res.status})`, "err", 12000);
         } else {
-          state.prFeedback = `Cloned ${slug} to ${data.path}`;
-          state.prFeedbackType = "ok";
+          setPrFeedback(`Cloned ${slug} to ${data.path}`, "ok", 8000);
           await fetchState();
           await fetchModels();
           await fetchGithubPrs(true);
         }
       } catch (err) {
-        state.prFeedback = `Clone error: ${err.message}`;
-        state.prFeedbackType = "err";
+        setPrFeedback(`Clone error: ${err.message}`, "err", 12000);
       } finally {
         els.btnCloneProject.disabled = false;
         els.btnCloneProject.textContent = "Clone Locally";
@@ -4582,6 +4725,11 @@
     state.selectedId = null;
     state.selectedLogFile = null;
     state.selectedBriefFile = null;
+    ++state.logFetchSeq;
+    ++state.briefFetchSeq;
+    if (els.inspector) els.inspector.classList.add("collapsed");
+    setPrFeedback("");
+    setOverseerFeedback("");
     const matchPr = (state.githubPrs || []).find((p) => p.version === state.version);
     if (matchPr) state.selectedPrNumber = matchPr.number;
     fetchState();
@@ -4669,12 +4817,25 @@
   }
   if (els.btnPmStop) {
     els.btnPmStop.addEventListener("click", async () => {
-      await fetch("/api/pm-chat/stop", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-        body: JSON.stringify({ project: state.projectId }),
-      });
-      fetchPmChat();
+      els.btnPmStop.disabled = true;
+      try {
+        const res = await fetch("/api/pm-chat/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+          body: JSON.stringify({ project: state.projectId }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setPrFeedback(data.error || `PM stop failed (HTTP ${res.status})`, "err", 10000);
+          renderPrLaunchBar();
+        }
+        await fetchPmChat();
+      } catch (err) {
+        setPrFeedback(`PM stop error: ${err.message}`, "err", 10000);
+        renderPrLaunchBar();
+      } finally {
+        els.btnPmStop.disabled = false;
+      }
     });
   }
   if (els.btnSharedFiles) {
@@ -4719,22 +4880,35 @@
     els.btnDefaultsReset.addEventListener("click", () => saveDefaultModelsFromDrawer(true));
   }
   window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && state.defaultsOpen) {
-      setDefaultsDrawerOpen(false);
-    }
-    if (ev.key === "Escape" && state.filesOpen) {
-      setFilesDrawerOpen(false);
-    }
+    if (ev.key !== "Escape") return;
+    if (state.defaultsOpen) setDefaultsDrawerOpen(false);
+    if (state.filesOpen) setFilesDrawerOpen(false);
+    if (state.overseerOpen) setOverseerDrawerOpen(false);
+    if (state.activityOpen) setActivityDrawerOpen(false);
+    if (state.pmChatOpen) setPmChatOpen(false);
   });
 
   if (els.btnPmReset) {
     els.btnPmReset.addEventListener("click", async () => {
-      await fetch("/api/pm-chat/reset", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
-        body: JSON.stringify({ project: state.projectId }),
-      });
-      fetchPmChat();
+      els.btnPmReset.disabled = true;
+      try {
+        const res = await fetch("/api/pm-chat/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+          body: JSON.stringify({ project: state.projectId }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setPrFeedback(data.error || `PM reset failed (HTTP ${res.status})`, "err", 10000);
+          renderPrLaunchBar();
+        }
+        await fetchPmChat();
+      } catch (err) {
+        setPrFeedback(`PM reset error: ${err.message}`, "err", 10000);
+        renderPrLaunchBar();
+      } finally {
+        els.btnPmReset.disabled = false;
+      }
     });
   }
   if (els.pmSelProvider && els.pmSelModel && els.pmSelThinking) {

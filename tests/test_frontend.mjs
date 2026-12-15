@@ -2753,4 +2753,127 @@ test("What's Happening button opens plain-English activity drawer and fetches /a
   assert.ok(drawer.classList.contains("collapsed"), "Activity drawer should close on × click");
 });
 
+test("Activity drawer Inspect button selects stage without ReferenceError and project switch clears stale PRs", async () => {
+  const stateByProject = {
+    projA: {
+      server_time_utc: "2026-12-15T10:00:00Z",
+      project: { id: "projA", name: "projA", display_name: "org/projA", path: "/tmp/projA", orch_dir: "/tmp/projA/.orchestrator", version: "v0.2.0", versions: ["v0.2.0"], version_source: "github", local_cloned: true },
+      projects: [
+        { id: "projA", name: "projA", display_name: "org/projA", active_count: 1, watchdog_healthy: true, local_cloned: true },
+        { id: "projB", name: "projB", display_name: "org/projB", active_count: 0, watchdog_healthy: false, local_cloned: true },
+      ],
+      summary: { total: 1, running: 1, completed: 0, ready: 0, blocked: 0, failed: 0, next_wave: 0 },
+      watchdog: {},
+      watchdog_health: { healthy: true, state: "RUNNING" },
+      pipeline: { has_pipeline_runner: true },
+      pipeline_state: {},
+      role_defaults: { orchestrator: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" } },
+      run_overrides: {},
+      automation: { enabled: false, stages: {} },
+      overseer: {
+        status: "sleeping", busy: true, version: "v0.2.0", retry_after_ts: Math.floor(Date.now() / 1000) + 120,
+        rate_limit_count: 2, release_lock_completed: false, pr_merged_confirmed: false, journal: [],
+      },
+      github_prs: { repo: "org/projA", prs: [{ number: 42, version: "v0.2.0", branch: "v0.2.0-spec", title: "Spec", url: "https://github.com/org/projA/pull/42", pipeline_status: "blocked", pipeline_error: "" }] },
+      dag_plan: {}, ticks: [], alerts: [], processes: [], worktrees: [], groups: [],
+      nodes: [
+        { id: "ORCHESTRATOR", kind: "pipeline", title: "Orchestrator", owner: "Orchestrator", role_key: "orchestrator", status: "running", depends_on: [], runs: [], group_index: 0, group_name: "Orchestrator" },
+        { id: "RELEASE-LOCK", kind: "milestone", title: "Release", owner: "Orchestrator", role_key: "orchestrator", status: "ready", launch_branch: "v0.2.0-impl", branch: "v0.2.0-impl", depends_on: ["ORCHESTRATOR"], runs: [], group_index: 1, group_name: "Release" },
+      ],
+      edges: [], timeline: [], previews: [],
+    },
+    projB: {
+      server_time_utc: "2026-12-15T10:00:05Z",
+      project: { id: "projB", name: "projB", display_name: "org/projB", path: "/tmp/projB", orch_dir: "/tmp/projB/.orchestrator", version: "", versions: [], version_source: "github", local_cloned: true },
+      projects: [
+        { id: "projA", name: "projA", display_name: "org/projA", active_count: 1, watchdog_healthy: true, local_cloned: true },
+        { id: "projB", name: "projB", display_name: "org/projB", active_count: 0, watchdog_healthy: false, local_cloned: true },
+      ],
+      summary: { total: 0, running: 0, completed: 0, ready: 0, blocked: 0, failed: 0, next_wave: 0 },
+      watchdog: {},
+      watchdog_health: { healthy: false, state: "OFFLINE" },
+      pipeline: { has_pipeline_runner: true },
+      pipeline_state: {},
+      role_defaults: {},
+      run_overrides: {},
+      automation: { enabled: false, stages: {} },
+      overseer: { status: "sleeping", busy: false, version: "" },
+      github_prs: { repo: "org/projB", prs: [] },
+      dag_plan: {}, ticks: [], alerts: [], processes: [], worktrees: [], groups: [],
+      nodes: [], edges: [], timeline: [], previews: [],
+    },
+  };
+  let activeProj = "projA";
+  const { doc, apiCalls, flush } = createMockRuntime(stateByProject.projA, async ({ url }) => {
+    if (url.startsWith("/api/state")) {
+      const m = url.match(/project=([^&]+)/);
+      if (m) activeProj = decodeURIComponent(m[1]);
+      return { ok: true, status: 200, json: async () => (stateByProject[activeProj] || stateByProject.projA) };
+    }
+    if (url.startsWith("/api/github/prs")) {
+      return { ok: true, status: 200, json: async () => (stateByProject[activeProj] || stateByProject.projA).github_prs };
+    }
+    if (url.startsWith("/api/activity")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          generated_utc: "2026-12-15T10:00:01Z",
+          project_id: "projA",
+          project_name: "projA",
+          version: "v0.2.0",
+          tone: "running",
+          headline: "ORCHESTRATOR is actively running v0.2.0",
+          summary: "Running.",
+          progress: { completed: 0, total: 1, running: 1, active_agents: 1, ready: 0, blocked: 0, failed: 0, pct: 0 },
+          active_work: [{ id: "ORCHESTRATOR", kind: "pipeline", title: "Orchestrator", role: "Orchestrator", elapsed: "1m", what_it_is_doing: "Running", current_steps: [] }],
+          overseer: { status: "sleeping", busy: false, badge: "Sleeping", summary: "Sleeping." },
+          blockers: [], up_next: [], recent_milestones: [],
+        }),
+      };
+    }
+    if (url === "/api/stage/action") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, pid: 777 }) };
+    }
+    return undefined;
+  });
+  await flush();
+
+  // 1. Blocked pipeline status renders "Pipeline Blocked" (not "Spec PR Ready")
+  assert.match(doc.getElementById("pr-launch-bar").innerHTML, /Pipeline Blocked/);
+
+  // 2. Overseer strip shows SLEEPING · STOPPING when status=sleeping && busy=true, and drawer disables Reset Journal + shows backoff
+  assert.match(doc.getElementById("overseer-strip").innerHTML, /SLEEPING · STOPPING/);
+  doc.getElementById("overseer-strip").querySelector('[data-overseer-action="inspect"]').click();
+  await flush();
+  const ovBody = doc.getElementById("overseer-drawer-body");
+  assert.match(ovBody.innerHTML, /Rate-Limit Backoff/);
+  const resetBtn = ovBody.querySelector('[data-overseer-drawer-act="reset"]');
+  assert.ok(resetBtn && resetBtn.disabled, "Reset Journal must be disabled while Overseer turn is busy");
+
+  // 3. Activity drawer Inspect button selects ORCHESTRATOR via selectStageNode without throwing ReferenceError
+  doc.getElementById("btn-activity-summary").click();
+  await flush();
+  const inspectBtn = doc.getElementById("activity-drawer-body").querySelector('[data-activity-select-node="ORCHESTRATOR"]');
+  assert.ok(inspectBtn);
+  inspectBtn.click();
+  await flush();
+  assert.match(doc.getElementById("insp-id").innerHTML, /ORCHESTRATOR/);
+
+  // 4. RELEASE-LOCK Start uses node.launch_branch ("v0.2.0-impl"), not activePr.branch ("v0.2.0-spec")
+  doc.querySelector('.view-mode-btn[data-mode="dag"]').click();
+  doc.getElementById("dag-columns").querySelector('.btn-stage-start[data-stage-id="RELEASE-LOCK"]').click();
+  await flush();
+  const stageCall = apiCalls.find((c) => c.url === "/api/stage/action");
+  assert.ok(stageCall);
+  assert.equal(stageCall.body.branch, "v0.2.0-impl");
+
+  // 5. Switching to projB (0 open PRs) clears projA's PR #42 from PR launch bar
+  const projSel = doc.getElementById("project-select");
+  projSel.value = "projB";
+  projSel.dispatchEvent({ type: "change" });
+  await flush();
+  assert.doesNotMatch(doc.getElementById("pr-launch-bar").innerHTML, /PR #42/);
+});
+
 

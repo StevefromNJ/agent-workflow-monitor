@@ -234,3 +234,138 @@ class OverseerTests(unittest.TestCase):
         with mock.patch.object(server, "trigger_overseer_turn", return_value=(409, {})):
             self.assertFalse(self.tick(spawn=True))
         self.assertFalse(self.snapshot()["seen_anomalies"])
+
+    def test_warning_cooldown_supervisor_fs_walk_and_cleared_crash_suppression(self):
+        # 1. fs_walk timeouts on ORCHESTRATOR or transient authoring blips (<3 consecutive failures) are suppressed
+        self.payload["nodes"] = [
+            {"id": "ORCHESTRATOR", "kind": "pipeline", "status": "running", "live": {"run_id": "orch-1", "fs_probe_ok": False, "fs_probe_failures": 5}},
+            {"id": "ARCH-001", "kind": "ticket", "status": "running", "live": {"run_id": "arch-1", "fs_probe_ok": False, "fs_probe_failures": 2}},
+            {"id": "ARCH-002", "kind": "ticket", "status": "running", "live": {"run_id": "arch-2", "fs_probe_ok": False, "fs_probe_failures": 3}},
+        ]
+        self.payload["watchdog"] = {"updated_utc": "2026-12-15T10:05:00Z", "crash_dialogs": []}
+        self.payload["alerts"] = [
+            "2026-12-15T10:04:00Z WARN_PROBE_TIMEOUT probe=fs_walk ticket=ORCHESTRATOR run_id=orch-1",
+            "2026-12-15T10:04:00Z WARN_PROBE_TIMEOUT probe=fs_walk ticket=ARCH-001 run_id=arch-1",
+            "2026-12-15T10:04:00Z WARN_PROBE_TIMEOUT probe=fs_walk ticket=ARCH-002 run_id=arch-2",
+            "2026-12-15T10:04:00Z CRASH_DIALOG_DETECTED image=CrashReportClientEditor streak=2 pids=[123]",
+        ]
+        evs = self.tick(1000.0)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual([a["stage_id"] for a in evs[0]["anomalies"]], ["ARCH-002"])
+
+        # 2. When ARCH-002 briefly recovers (evicted from seen_anomalies) and blips again 2 minutes later,
+        # warning cooldown prevents re-firing another turn for OVERSEER_WARNING_COOLDOWN_SEC.
+        self.payload["alerts"] = []
+        self.assertEqual(self.tick(1030.0), [])
+        self.assertFalse(self.snapshot()["seen_anomalies"])
+        self.payload["alerts"] = ["2026-12-15T10:06:00Z WARN_PROBE_TIMEOUT probe=fs_walk ticket=ARCH-002 run_id=arch-2"]
+        self.assertEqual(self.tick(1120.0), [])
+        # Once cooldown expires, it can fire again
+        self.assertEqual(len(self.tick(1000.0 + server.OVERSEER_WARNING_COOLDOWN_SEC + 10.0)), 1)
+
+    def test_restart_recovers_valid_report_timeout_and_session_rotation(self):
+        # 1. Monitor restart with a completed report in current-turn.log recovers HEALTHY instead of FAILED
+        odir = server._overseer_dir(self.orch, self.version)
+        odir.mkdir(parents=True, exist_ok=True)
+        log_p = odir / "current-turn.log"
+        log_p.write_text("### Overseer Report\n- **Verdict:** `HEALTHY`\n- **Observation:** Pipeline healthy.\n", encoding="utf-8")
+        self.save(status="intervening", busy=True, pid=99999999, active_trigger="manual_check", log_file=str(log_p))
+        with mock.patch.object(server, "pid_alive", return_value=False):
+            snap = self.snapshot()
+        self.assertFalse(snap["busy"])
+        self.assertEqual(snap["last_verdict"], "HEALTHY")
+        self.assertEqual(snap["last_error"], "")
+
+        # 2. Turn execution timeout terminates process group and records timeout FAILED cleanly
+        def hanging_launch(*args, stdout, **kwargs):
+            def wait_timeout(timeout=None):
+                raise subprocess.TimeoutExpired(cmd="pi", timeout=timeout or 30)
+            return mock.Mock(pid=444444, wait=wait_timeout)
+        self.launch.side_effect = hanging_launch
+        with mock.patch.dict(os.environ, {"WORKFLOW_OVERSEER_TURN_TIMEOUT_SEC": "30"}):
+            self.assertEqual(server.trigger_overseer_turn(*self.args)[0], 200)
+            snap = self.finished()
+        self.assertEqual(snap["last_verdict"], "FAILED")
+        self.assertIn("timed out", snap["last_error"].lower())
+        self.signal.assert_called_with(444444, 444444)
+
+        # 3. Session rotation triggers when session_turn_count hits OVERSEER_SESSION_MAX_TURNS
+        old_sess = odir / "session-old.jsonl"
+        old_sess.write_text('{"turn":1}\n', encoding="utf-8")
+        self.save(session_file=str(old_sess), session_turn_count=server.OVERSEER_SESSION_MAX_TURNS)
+        captured_cmds = []
+        def ok_launch(cmd, *args, stdout, **kwargs):
+            captured_cmds.append(cmd)
+            stdout.write("**Verdict:** `HEALTHY`\n**Observation:** Rotated ok.\n")
+            return mock.Mock(pid=123456789, wait=mock.Mock(return_value=0))
+        self.launch.side_effect = ok_launch
+        self.assertEqual(server.trigger_overseer_turn(*self.args)[0], 200)
+        snap = self.finished()
+        self.assertNotEqual(snap["session_file"], str(old_sess))
+        self.assertEqual(snap["session_turn_count"], 1)
+        self.assertIn("recent_journal_recap", captured_cmds[-1][-1])
+
+        # 4. Oversized prompt offloads full context to current-context.json instead of exceeding argv bounds
+        huge_nodes = [{"id": f"ARCH-{i:03d}", "kind": "ticket", "status": "merged", "exit_reason": "x" * 200} for i in range(250)]
+        prompt = server._build_overseer_turn_prompt(
+            "demo", self.project, self.orch, self.version, "manual_check", [],
+            {"nodes": huge_nodes, "alerts": ["A" * 50000]}, {}, snap,
+            {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
+        )
+        self.assertLess(len(prompt.encode("utf-8")), 10000)
+        self.assertIn("current-context.json", prompt)
+        self.assertTrue((odir / "current-context.json").is_file())
+
+    def test_dead_pid_clean_exit_pre_exec_watchdog_and_impl_pr_merge_gate(self):
+        active_dir = self.orch / "active"
+        active_dir.mkdir(parents=True, exist_ok=True)
+        (active_dir / "ARCH-009.exit.json").write_text('{"run_id": "r9", "exit_code": 0}', encoding="utf-8")
+        payload = {
+            "nodes": [
+                {"id": "PRODUCT-MANAGER", "kind": "pipeline", "status": "running", "runs": []},
+                {"id": "ORCHESTRATOR", "kind": "pipeline", "status": "running", "runs": []},
+                {"id": "ARCH-009", "kind": "ticket", "status": "running", "live": {"pid": 99999998, "run_id": "r9"}, "runs": []},
+                {"id": "REM1-IMP-FAIL", "kind": "ticket", "status": "failed", "runs": [{"run_id": "rf1", "exit_code": -15}]},
+            ],
+            "watchdog_health": {"healthy": False, "state": "OFFLINE", "reason": "offline"},
+            "alerts": [],
+        }
+        with mock.patch.object(server, "pid_alive", return_value=False):
+            # Immediately: dead_pid suppressed by clean .exit.json; stage_failed in grace window while ORCHESTRATOR runs;
+            # watchdog_unhealthy fires because ORCHESTRATOR/ARCH-009 are running (and uses state="OFFLINE").
+            anoms_t0 = server.detect_overseer_anomalies(self.project, self.orch, self.version, payload, {}, now_ts=100.0)
+            kinds_t0 = {a["kind"] for a in anoms_t0}
+            self.assertNotIn("dead_pid", kinds_t0)
+            self.assertNotIn("stage_failed", kinds_t0)
+            self.assertIn("watchdog_unhealthy", kinds_t0)
+            wd_anom = next(a for a in anoms_t0 if a["kind"] == "watchdog_unhealthy")
+            self.assertEqual(wd_anom["key"], "watchdog_unhealthy:OFFLINE")
+
+            # After grace window expires while REM1-IMP-FAIL stays failed, stage_failed fires
+            anoms_t1 = server.detect_overseer_anomalies(
+                self.project, self.orch, self.version, payload, {}, now_ts=100.0 + server.OVERSEER_ORCH_RETRY_GRACE_SEC + 1.0
+            )
+            self.assertIn("stage_failed", {a["kind"] for a in anoms_t1})
+
+        # Pre-exec PM alone must NOT trigger watchdog_unhealthy
+        pm_only = {
+            "nodes": [{"id": "PRODUCT-MANAGER", "kind": "pipeline", "status": "running", "runs": []}],
+            "watchdog_health": {"healthy": False, "state": "OFFLINE", "reason": "offline"},
+            "alerts": [],
+        }
+        self.assertEqual(server.detect_overseer_anomalies(self.project, self.orch, self.version, pm_only, {}, now_ts=200.0), [])
+
+        # _check_pr_merged_status must NOT treat a merged -spec PR as merged while -impl PR is still OPEN
+        def fake_gh(cmd, **kwargs):
+            if "view" in cmd:
+                return '{"state": "MERGED", "mergedAt": "2026-12-14T12:00:00Z", "number": 10, "headRefName": "v0.4.0-spec"}'
+            if "--state" in cmd and "open" in cmd:
+                return '[{"number": 11, "headRefName": "v0.4.0-impl"}]'
+            return '[{"number": 10, "headRefName": "v0.4.0-spec", "mergedAt": "2026-12-14T12:00:00Z"}]'
+
+        with mock.patch.object(server.shutil, "which", return_value="gh"), \
+             mock.patch.object(server, "run_cmd", side_effect=fake_gh):
+            res = server._check_pr_merged_status(self.project, self.version, pr_number=10, github_slug="test/demo", force_refresh=True)
+        self.assertTrue(res["checked"])
+        self.assertFalse(res["merged"])
+        self.assertEqual(res["state"], "OPEN")

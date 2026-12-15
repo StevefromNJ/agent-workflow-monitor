@@ -984,6 +984,8 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
 
             subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
             prev_cfg = server.WorkflowHandler.config
+            prev_def_env = os.environ.get("WORKFLOW_DEFAULT_MODELS_FILE")
+            os.environ["WORKFLOW_DEFAULT_MODELS_FILE"] = str(root / "default-models.json")
             server.WorkflowHandler.config = server.MonitorConfig([repo], [])
             httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
             port = httpd.server_address[1]
@@ -1104,6 +1106,10 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 server.WorkflowHandler.config = prev_cfg
+                if prev_def_env is None:
+                    os.environ.pop("WORKFLOW_DEFAULT_MODELS_FILE", None)
+                else:
+                    os.environ["WORKFLOW_DEFAULT_MODELS_FILE"] = prev_def_env
 
     def test_static_assets_head_and_get_and_no_pm_chat_button(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -4590,6 +4596,88 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         self.assertEqual(kept_edges, [{"from": "REVIEW-DESIGN", "to": "REM1-IMP-LAYOUT"}])
         self.assertNotIn("REM1-IMP-CORE-LAYOUT", status_map)
         self.assertNotIn("REM1-IMP-EXPLICIT-OLD", status_map)
+
+    def test_discover_projects_skips_linked_git_worktrees(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            main_repo = root / "my-game"
+            main_repo.mkdir()
+            subprocess.run(["git", "-C", str(main_repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(main_repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(main_repo), "config", "user.email", "test@example.com"], check=True)
+            (main_repo / "tools" / "orchestrator").mkdir(parents=True)
+            (main_repo / "tools" / "orchestrator" / "watchdog.py").write_text("# wd\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(main_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(main_repo), "commit", "-q", "-m", "init"], check=True)
+            wt_dir = root / "my-game-ARCH-001"
+            subprocess.run(["git", "-C", str(main_repo), "worktree", "add", "-q", "-b", "v0.1.0-impl-ARCH-001", str(wt_dir)], check=True)
+
+            self.assertTrue(server._is_linked_git_worktree(wt_dir))
+            self.assertFalse(server._is_linked_git_worktree(main_repo))
+            projects = server.discover_projects([], [root])
+            self.assertEqual([p["id"] for p in projects], ["my-game"])
+
+    def test_alerts_continuation_stripping_executor_error_and_api_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "hardened-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            ver = orch / "v0.8.0"
+            ver.mkdir(parents=True)
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v0.8.0-technical-spec.md").write_text(
+                "## Implementation Tickets\n"
+                "| ID | Title | Owner | Scope | Depends On |\n"
+                "| --- | --- | --- | --- | --- |\n"
+                "| ARCH-001 | Core | Implementer | a | None |\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            # Write alerts.log containing a huge 200KB indented GIT_STATUS continuation line
+            (orch / "alerts.log").write_text(
+                "2026-12-15T10:00:00Z PRE_KILL_DIAGNOSTICS ticket=ARCH-001 reason=STALL\n"
+                + "  GIT_STATUS: " + ("M file.uasset | " * 15000) + "\n"
+                + "  PROC pid=123 ppid=1 cmd=python\n"
+                + "2026-12-15T10:01:00Z WARN_PROBE_TIMEOUT probe=fs_walk ticket=ORCHESTRATOR\n",
+                encoding="utf-8",
+            )
+            # Silent exit_code=0 executor error log must be detected as failed (not completed)
+            (ver / "ARCH-001-20261215-100000.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID: ARCH-001\nRun ID: ARCH-001-r1\nDispatch UTC: 2026-12-15T10:00:00Z\n"
+                "===================================\n"
+                "⚠ agent executor error: mediaresolve: request inline media budget exceeded\n"
+                "=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-15T10:00:10Z ===\n",
+                encoding="utf-8",
+            )
+            # Prose mentioning MAX_TOKENS constant in code must NOT false-trigger OUTPUT_TRUNCATED_RE
+            self.assertIsNone(server.OUTPUT_TRUNCATED_RE.search("const MAX_TOKENS = 8192; // max_output_tokens config"))
+            self.assertIsNotNone(server.OUTPUT_TRUNCATED_RE.search("finish_reason: MAX_TOKENS"))
+
+            st = server.collect_state(repo, "hardened-repo", [], requested_version="v0.8.0", fresh=True)
+            self.assertTrue(all(len(a) <= 280 for a in st["alerts"]))
+            self.assertFalse(any("GIT_STATUS:" in a for a in st["alerts"]))
+            arch1 = next(n for n in st["nodes"] if n["id"] == "ARCH-001")
+            self.assertEqual(arch1["status"], "failed")
+            self.assertEqual(arch1["exit_reason"], "executor_error")
+
+            # Remote/uncloned project must NEVER resolve files relative to server CWD
+            handler = object.__new__(server.WorkflowHandler)
+            handler.config = mock.Mock()
+            handler.config.resolve_project.return_value = (
+                {"id": "remote-repo", "local_cloned": False, "orch_dir": ""},
+                [{"id": "remote-repo", "local_cloned": False, "orch_dir": ""}],
+            )
+            self.assertIsNone(handler._resolve_orch_file("remote-repo", "server.py"))
+
+            # stop_pipeline_run handles TimeoutExpired without crashing
+            pipe = repo / "tools" / "orchestrator" / "pipeline.py"
+            pipe.parent.mkdir(parents=True)
+            pipe.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            with mock.patch.object(server.subprocess, "run", side_effect=subprocess.TimeoutExpired("pipeline.py", 20)):
+                code, resp = server.stop_pipeline_run(repo, "v0.8.0", orch_dir=orch)
+            self.assertEqual(code, server.HTTPStatus.INTERNAL_SERVER_ERROR)
+            self.assertIn("timed out", resp["error"].lower())
 
 
 if __name__ == "__main__":
