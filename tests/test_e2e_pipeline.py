@@ -965,6 +965,121 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             self.assertFalse(list(ver.glob("CODE-REVIEW-FIX-*.log")))
             self.assertEqual(nodes()["RELEASE-LOCK"], "blocked", "reset does not clear an unresolved fix")
 
+    def test_live_supervisor_orchestrator_does_not_block_or_invalidate_stage1_reviews(self) -> None:
+        """A live end-to-end supervisor ORCHESTRATOR must not force Stage 1 to blocked or invalidate reviews after exit."""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "supervisor"
+            ver = repo / "Saved/Logs/orchestrator/v0.4.1"
+            self._setup_repo_scaffold(repo, ver.name)
+            _init_git_repo(repo)
+            _git(repo, "checkout", "-qb", ver.name + "-impl")
+
+            # Supervisor ORCHESTRATOR starts BEFORE tickets & Stage 1 and stays alive.
+            orch_log = ver / "ORCHESTRATOR-20261214-005000.log"
+            orch_log.parent.mkdir(parents=True, exist_ok=True)
+            orch_log.write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    ORCHESTRATOR\n"
+                "Run ID:       ORCHESTRATOR-20261214-005000-aaaa\n"
+                "Attempt:      1\n"
+                f"Branch:       {ver.name}-impl\n"
+                "Dispatch UTC: 2026-12-14T00:50:00Z\n"
+                "===================================\n",
+                encoding="utf-8",
+            )
+            active_dir = ver.parent / "active"
+            active_dir.mkdir(parents=True, exist_ok=True)
+            orch_active = active_dir / "ORCHESTRATOR.json"
+            orch_active.write_text(
+                json.dumps({
+                    "ticket_id": "ORCHESTRATOR",
+                    "run_id": "ORCHESTRATOR-20261214-005000-aaaa",
+                    "version": ver.name,
+                    "branch": f"{ver.name}-impl",
+                    "pid": os.getpid(),
+                }),
+                encoding="utf-8",
+            )
+            (ver / "pipeline-state.json").write_text(
+                json.dumps({
+                    "version": ver.name,
+                    "branch": f"{ver.name}-impl",
+                    "status": "running",
+                    "phase": "orchestrator",
+                    "runner_pid": os.getpid(),
+                    "stages": {
+                        "PRODUCT-MANAGER": {"status": "completed", "exit_code": 0},
+                        "SOFTWARE-ARCHITECT": {"status": "completed", "exit_code": 0},
+                        "ORCHESTRATOR": {"status": "running", "pid": os.getpid(), "run_id": "ORCHESTRATOR-20261214-005000-aaaa"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            _merge_ticket(repo, ver, "ARCH-001", "20261214-010000", "one")
+            sha = _merge_ticket(repo, ver, "ARCH-002", "20261214-010200", "two")
+
+            def by_id():
+                state = server.collect_state(repo, repo.name, [], requested_version=ver.name, fresh=True)
+                return {n["id"]: n for n in state["nodes"]}
+
+            # 1. With all tickets merged and ORCHESTRATOR still running, Stage 1 is ready (not blocked).
+            snap = by_id()
+            self.assertEqual(snap["ORCHESTRATOR"]["status"], "running")
+            for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+                self.assertTrue(snap[sid]["prereqs_met"], f"{sid} prereqs should be met while ORCHESTRATOR is running")
+                self.assertEqual(snap[sid]["status"], "ready")
+
+            # 2. Post-exec auto-start must NOT double-dispatch while ORCHESTRATOR is running.
+            for stage in server.POST_EXEC_AUTO_START_STAGES:
+                server._AUTO_START_STATE["stages"][stage] = True
+            with mock.patch.object(server, "run_stage_action") as launch:
+                server.check_and_auto_start_handoffs(server.MonitorConfig([repo], []))
+                launch.assert_not_called()
+
+            # 3. Stage 1 reviews pass while ORCHESTRATOR is still running -> completed, CODE-REVIEW ready.
+            for tid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+                _write_run(ver, tid, "20261214-011000", sha, "Overall: PASS")
+            snap = by_id()
+            for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+                self.assertEqual(snap[sid]["status"], "completed")
+            self.assertEqual(snap["CODE-REVIEW"]["status"], "ready")
+            self.assertTrue(snap["CODE-REVIEW"]["prereqs_met"])
+
+            # 4. CODE-REVIEW passes, then ORCHESTRATOR exits AFTER all reviews -> reviews stay completed.
+            _write_run(ver, "CODE-REVIEW", "20261214-012000", sha, "Verdict: APPROVED")
+            orch_active.unlink()
+            orch_log.write_text(
+                orch_log.read_text(encoding="utf-8")
+                + "\n=== ORCHESTRATOR CHILD EXIT code=0 utc=2026-12-14T01:30:00Z ===\n",
+                encoding="utf-8",
+            )
+            (ver / "pipeline-state.json").write_text(
+                json.dumps({
+                    "version": ver.name,
+                    "branch": f"{ver.name}-impl",
+                    "status": "completed",
+                    "phase": "completed",
+                    "stages": {
+                        "PRODUCT-MANAGER": {"status": "completed", "exit_code": 0},
+                        "SOFTWARE-ARCHITECT": {"status": "completed", "exit_code": 0},
+                        "ORCHESTRATOR": {"status": "completed", "exit_code": 0, "run_id": "ORCHESTRATOR-20261214-005000-aaaa"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            snap = by_id()
+            for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART", "CODE-REVIEW"):
+                self.assertEqual(snap[sid]["status"], "completed", f"{sid} must stay completed after ORCHESTRATOR exits")
+            self.assertEqual(snap["RELEASE-LOCK"]["status"], "ready")
+
+            # 5. A restarted ORCHESTRATOR run started later supersedes earlier reviews even at the same SHA.
+            _write_run(ver, "ORCHESTRATOR", "20261214-020000", sha, "restarted", branch=f"{ver.name}-impl")
+            snap = by_id()
+            for sid in ("STAGE1-GATES", "REVIEW-DESIGN", "REVIEW-ART"):
+                self.assertEqual(snap[sid]["status"], "ready", f"{sid} should be superseded by restarted ORCHESTRATOR")
+            self.assertEqual(snap["CODE-REVIEW"]["status"], "blocked")
+
     def test_e2e_stall_watchdog_health_cross_version_isolation_and_dead_runner(self) -> None:
         """Verify watchdog healthy/stale/dead-PID states, stall teardown exit markers, dead runner_pid reconciliation, and cross-version isolation."""
         with tempfile.TemporaryDirectory() as td:

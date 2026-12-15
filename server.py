@@ -4915,7 +4915,12 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                     st = None
                 if isinstance(st, dict):
                     by_id = {n["id"]: n for n in (st.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
-                    for sid in post_auto:
+                    orch_node = by_id.get("ORCHESTRATOR")
+                    if orch_node and orch_node.get("status") == "running":
+                        post_auto_targets: list[str] = []
+                    else:
+                        post_auto_targets = post_auto
+                    for sid in post_auto_targets:
                         node = by_id.get(sid)
                         if not node or not node.get("prereqs_met") or node.get("status") != "ready" or node.get("runs"):
                             continue
@@ -8850,11 +8855,18 @@ def _reverified_merge(directory: Path, receipts: Any, tid: str, run: dict[str, A
     return f"{directory.name}/rechecks/{tid}.log"
 
 
-def _current_review(run: dict[str, Any], sha: str, upstream: list[dict[str, Any]]) -> bool:
+def _current_review(
+    run: dict[str, Any],
+    sha: str,
+    upstream: list[dict[str, Any]],
+    min_start: datetime.datetime | None = None,
+) -> bool:
     start = parse_iso_utc(run.get("dispatch_utc"))
     end = parse_iso_utc(run.get("completed_utc"))
     if (not sha or run.get("base_sha") != sha or not start or not end or start > end
             or run.get("output_truncated") or run.get("stopped_by_user")):
+        return False
+    if min_start and start < min_start:
         return False
     for prior in upstream:
         finished = parse_iso_utc(prior.get("completed_utc"))
@@ -9953,19 +9965,32 @@ def _collect_state_snapshot(
         reset_tickets = set(resets) - pre_exec_ids - set(POST_EXEC_AUTO_START_STAGES)
         all_impl_done = bool(impl_base_sha and (spec_ids | seen_extra | reset_tickets) <= integrated_ids)
         ticket_runs = [runs_by_ticket[tid][-1] for tid in integrated_ids]
+        orch_running = node_status_map.get("ORCHESTRATOR") == "running"
         for sid in pre_exec_ids:
             prior = runs_by_ticket.get(sid, [])
-            if sid in resets and (not prior or prior[-1]["mtime"] <= resets[sid] or prior[-1]["exit_code"] != 0):
-                all_impl_done = False
-        # A restarted execution run supersedes earlier reviews, even when it
-        # leaves the same implementation SHA behind.
+            if sid in resets:
+                if sid == "ORCHESTRATOR" and orch_running and prior and prior[-1]["mtime"] > resets[sid]:
+                    continue
+                if not prior or prior[-1]["mtime"] <= resets[sid] or prior[-1]["exit_code"] != 0:
+                    all_impl_done = False
+        # ORCHESTRATOR is an end-to-end supervisor that stays running while
+        # driving Stage 1, remediation, CODE-REVIEW, and Stage 3. Allow it to
+        # remain running once all implementation tickets are integrated, while
+        # still requiring a non-running orchestrator to have exited 0 and
+        # superseding reviews started before a restarted orchestrator run.
         execution = runs_by_ticket.get("ORCHESTRATOR", [])
-        if execution:
-            ticket_runs.append(execution[-1])
+        orch_min_start = parse_iso_utc(execution[-1].get("dispatch_utc")) if execution else None
+        if execution and not orch_running:
             all_impl_done &= execution[-1]["exit_code"] == 0
         if has_pre_exec:
-            all_impl_done &= not any(node_status_map.get(sid) in ("running", "failed") for sid in pre_exec_ids)
-            all_impl_done &= node_status_map.get("ORCHESTRATOR") != "blocked" and pipeline_state.get("status") != "blocked"
+            all_impl_done &= not any(
+                node_status_map.get(sid) in ("running", "failed")
+                for sid in (pre_exec_ids - {"ORCHESTRATOR"})
+            )
+            all_impl_done &= (
+                node_status_map.get("ORCHESTRATOR") not in ("failed", "blocked")
+                and pipeline_state.get("status") != "blocked"
+            )
         review_runs: dict[str, dict[str, Any]] = {}
 
         def build_stage_node(
@@ -10012,7 +10037,7 @@ def _collect_state_snapshot(
 
             upstream = ticket_runs + [review_runs[d] for d in deps if d in review_runs]
             current = bool(latest and prereqs_done and latest["mtime"] > resets.get(stage_id, 0)
-                           and _current_review(latest, impl_base_sha, upstream))
+                           and _current_review(latest, impl_base_sha, upstream, min_start=orch_min_start))
             if stage_running:
                 st = "running"
             elif not prereqs_done:
