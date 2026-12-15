@@ -78,8 +78,14 @@ Then run `/reload` in an active Pi session and use:
    ```
 3. Open the printed `https://<pc>.<tailnet>.ts.net` URL on your phone (you can also tap **Add to Home Screen**). `server.py` stays safely bound to `127.0.0.1` and accepts same-host / `X-Forwarded-Host` origins with valid CSRF tokens while rejecting cross-site origins.
 
+## Handoffs and verification
+
+- `Completed` records worker exit, not integration. Automatic and manual review launches require integration evidence, and subsequent reviews must match the current implementation commit and postdate their prerequisites. Reset or failed work invalidates older evidence. A stopped or blocked orchestrator is not proof of a finished release.
+- A nonzero exit can coexist with a genuine Git merge. Check the inspector's warning and original dispatch. Missing verification is shown as unknown, not inferred from the merge. For independently rechecked art tickets, the runtime can retain a SHA-256-bound report under `<version>/rechecks/<ticket>.log` and an entry in `reverified-merges.json` keyed by ticket (`run_id`, full merged side `tip`, `result`, `sha256`). The report must identify that exact attempt and commit and contain the focused checks, render checkpoint, and four passing gate results. This does not waive a required review or certify a release.
+- Watchdog **degraded** indicates incomplete telemetry or slow polling separately from process liveness. An unknown worktree state is not a clean tree. On WSL the first status poll on a large repository may take several refreshes.
+
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+npm test  # Python unittest discovery plus Node frontend tests
 ```

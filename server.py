@@ -5611,7 +5611,15 @@ def _overseer_watchdog_incidents(
         current = (node.get("live") or {}).get("run_id") or node.get("run_id") or latest.get("run_id")
         run = fields.get("run_id") or fields.get("run") or Path(fields.get("log", "")).stem
         if run and current and run != current:
-            continue
+            # A dispatch log filename omits the random suffix of its run ID.
+            if not fields.get("log") or not re.fullmatch(re.escape(run) + r"-[a-f0-9]{4}", current):
+                continue
+            run = current
+        if code == "WARN_PROBE_TIMEOUT" and fields.get("probe") == "fs_walk" and stamp:
+            live = node.get("live") or {}
+            observed = parse_iso_utc(stamp)
+            if observed and live.get("fs_probe_ok") is True and (live.get("last_fs_probe_success_epoch") or 0) > observed:
+                continue
         if stamp and (parse_iso_utc(stamp) or float("inf")) < (parse_iso_utc(latest.get("dispatch_utc")) or 0):
             continue
         kind = re.sub(r"_(RESOLVED|CLEARED|RECOVERED)$", "", code).removesuffix("_DETECTED")
@@ -6808,7 +6816,10 @@ def parse_log_metadata(
 
 
 def _read_git_status(root: str) -> tuple[int, list[dict[str, str]]] | None:
-    out = _command_output(["git", "--no-optional-locks", "-C", root, "status", "--short"], timeout=3.0)
+    # Large DrvFS + LFS indexes can take several seconds even when clean.
+    # Background reads have their own bounded pool; snapshots only wait STATUS_WAIT_SEC.
+    timeout = 30.0 if re.match(r"^/mnt/[a-z]/", root) else 3.0
+    out = _command_output(["git", "--no-optional-locks", "-C", root, "status", "--short"], timeout=timeout)
     if out is None:
         return None
     lines = out.splitlines()
