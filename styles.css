@@ -1530,6 +1530,7 @@ html, body {
 .substep-dot.completed { background: var(--completed); }
 .substep-dot.running { background: var(--running); animation: pulse-cyan 1.6s infinite; }
 .substep-dot.failed { background: var(--failed); }
+.substep-dot.unknown { background: var(--ready); }
 .substep-dot.pending { background: var(--blocked); }
 
 .gate-mini-table {

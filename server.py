@@ -7106,10 +7106,105 @@ def _read_latest_run_log(orch_dir: Path, runs: list[dict[str, Any]], max_bytes: 
         return ""
 
 
+_KNOWN_GATE_NAMES_RE = (
+    r"Requirements\s*(?:&|and)\s*Architecture|requirements-architecture|"
+    r"Code\s+Quality(?:\s*(?:&|and)\s*Design)?|code-quality|"
+    r"(?:Code\s+)?Correctness\s*(?:&|and)\s*Maintainability|correctness-maintainability|"
+    r"Security\s*(?:&|and)\s*Privacy|security-privacy|"
+    r"(?:Scoped\s+)?Art[- ]Quality|art-quality|"
+    r"Art\s+Inventory|art-inventory|"
+    r"Product\s+Spec|product-spec"
+)
+_GATE_SUMMARY_LINE_RE = re.compile(
+    rf"^\s*(?:[-*•]\s*|\|\s*)?(?P<name>{_KNOWN_GATE_NAMES_RE})\s*(?::|\|)\s*(?P<decision>PASS|FAIL|BLOCKED)\b(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_GATE_INLINE_SLUG_RE = re.compile(
+    r"\b(?P<name>requirements-architecture|code-quality|correctness-maintainability|security-privacy|"
+    r"art-quality|art-inventory|product-spec)\s+(?P<decision>PASS|FAIL|BLOCKED)\b(?:\s*\((?P<meta>[^)]*)\))?",
+    re.IGNORECASE,
+)
+_GATE_ART_TALLY_RE = re.compile(
+    r"(?:^|[\s|*-])(?:scoped\s+)?art[- ]quality\s*[:|—–-]\s*(\d+)\s+PASS\b[, /·|]+(\d+)\s+FAIL\b",
+    re.IGNORECASE,
+)
+_GATE_FINDINGS_SHORT_RE = re.compile(
+    r"(?:Critical|C)\s*=\s*(\d+)\s*,\s*(?:High|H)\s*=\s*(\d+)\s*,\s*(?:Medium|M)\s*=\s*(\d+)(?:\s*,\s*(?:Low|L)\s*=\s*(\d+))?",
+    re.IGNORECASE,
+)
+_GATE_FINDINGS_SLASH_RE = re.compile(r"\|\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+)\s*/\s*(\d+)\s*(?:\||$)")
+_GATE_CMD_SINGLE_RE = re.compile(
+    r"run_gates\.py\s+(requirements-architecture|code-quality|correctness-maintainability|security-privacy|"
+    r"art-quality|art-inventory|product-spec)(?:\s+--|\s*$)",
+    re.IGNORECASE,
+)
+_GATE_PLAIN_DECISION_RE = re.compile(r"^\s*(?:[-*•]\s*)?Decision\s*:\s*(PASS|FAIL|BLOCKED)\b", re.IGNORECASE)
+
+
+def _classify_gate_key(gname: str) -> str:
+    low = gname.lower()
+    if "requirement" in low or "architecture" in low:
+        return "RA"
+    if "security" in low or "privacy" in low:
+        return "SP"
+    if "art" in low and "quality" in low:
+        return "AQ"
+    if "art" in low and "inventory" in low:
+        return "AI"
+    if "product" in low and "spec" in low:
+        return "PS"
+    if "quality" in low and "art" not in low:
+        return "CQ"
+    if "correctness" in low or "maintainability" in low:
+        return "RC"
+    return gname[:12]
+
+
+def _parse_gate_findings(text: str) -> dict[str, int] | None:
+    m = _GATE_FINDINGS_SHORT_RE.search(text)
+    if m:
+        return {
+            "critical": int(m.group(1)),
+            "high": int(m.group(2)),
+            "medium": int(m.group(3)),
+            "low": int(m.group(4) or 0),
+        }
+    m = _GATE_FINDINGS_SLASH_RE.search(text)
+    if m:
+        return {
+            "critical": int(m.group(1)),
+            "high": int(m.group(2)),
+            "medium": int(m.group(3)),
+            "low": int(m.group(4)),
+        }
+    return None
+
+
+def _record_gate_entry(
+    gates_map: dict[str, dict[str, Any]],
+    gname: str,
+    decision: str,
+    findings: dict[str, int] | None,
+) -> None:
+    key = _classify_gate_key(gname)
+    dec = decision.upper()
+    has_warnings = bool(dec == "PASS" and findings and findings.get("medium", 0) > 0)
+    gates_map[key] = {
+        "key": key,
+        "name": gname,
+        "decision": dec,
+        "findings": findings,
+        "has_warnings": has_warnings,
+    }
+
+
 def _extract_gate_results(log_text: str) -> tuple[dict[str, dict[str, Any]], int]:
-    """Parse all `## Gate: ...` blocks from `quality-gates/run_gates.py` log output."""
+    """Parse `## Gate: ...` blocks and structured gate summaries from `quality-gates/run_gates.py` output."""
     gates_map: dict[str, dict[str, Any]] = {}
     gate_runs = 0
+    raw_keys: set[str] = set()
+
+    # 1. Exact raw markdown `## Gate: ...` blocks (authoritative when present).
     for m in GATE_SECTION_RE.finditer(log_text):
         gname = m.group("name").strip()
         body = m.group("body")
@@ -7126,43 +7221,126 @@ def _extract_gate_results(log_text: str) -> tuple[dict[str, dict[str, Any]], int
                 "low": int(f_m.group(4)),
             }
             if f_m
-            else None
+            else _parse_gate_findings(body)
         )
-        low = gname.lower()
-        if "requirement" in low or "architecture" in low:
-            key = "RA"
-        elif "security" in low or "privacy" in low:
-            key = "SP"
-        elif "quality" in low and "art" not in low:
-            key = "CQ"
-        elif "correctness" in low or "maintainability" in low:
-            key = "RC"
-        elif "art" in low and "quality" in low:
-            key = "AQ"
-        elif "art" in low and "inventory" in low:
-            key = "AI"
-        elif "product" in low and "spec" in low:
-            key = "PS"
-        else:
-            key = gname[:12]
-        has_warnings = bool(decision == "PASS" and findings and findings.get("medium", 0) > 0)
-        gates_map[key] = {
-            "key": key,
-            "name": gname,
-            "decision": decision,
-            "findings": findings,
-            "has_warnings": has_warnings,
-        }
+        key = _classify_gate_key(gname)
+        _record_gate_entry(gates_map, gname, decision, findings)
+        raw_keys.add(key)
         gate_runs += 1
+
+    # 2. Structured completion-report summaries (tables, bullets, inline slug verdicts, single-gate command blocks).
+    lines = log_text.splitlines()
+    pending_cmd_gate: tuple[str, int] | None = None
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.replace("**", "").replace("`", "")
+        stripped = line.strip()
+
+        cmd_m = _GATE_CMD_SINGLE_RE.search(line)
+        if cmd_m:
+            pending_cmd_gate = (cmd_m.group(1).strip(), idx)
+            continue
+        if pending_cmd_gate is not None:
+            cmd_name, cmd_idx = pending_cmd_gate
+            if idx - cmd_idx > 14 or stripped.startswith("## ") or "run_gates.py" in line:
+                pending_cmd_gate = None
+            else:
+                dec_m = _GATE_PLAIN_DECISION_RE.match(line)
+                if dec_m:
+                    key = _classify_gate_key(cmd_name)
+                    if key not in raw_keys:
+                        lookahead = "\n".join(
+                            l.replace("**", "").replace("`", "") for l in lines[idx : min(len(lines), idx + 4)]
+                        )
+                        _record_gate_entry(gates_map, cmd_name, dec_m.group(1), _parse_gate_findings(lookahead))
+                        gate_runs += 1
+                    pending_cmd_gate = None
+                    continue
+
+        art_m = _GATE_ART_TALLY_RE.search(line)
+        if art_m and "AQ" not in raw_keys:
+            pass_n, fail_n = int(art_m.group(1)), int(art_m.group(2))
+            if pass_n > 0 or fail_n > 0:
+                _record_gate_entry(gates_map, "Art Quality", "FAIL" if fail_n else "PASS", None)
+                gate_runs += 1
+
+        sum_m = _GATE_SUMMARY_LINE_RE.match(line)
+        if sum_m:
+            gname = sum_m.group("name").strip()
+            key = _classify_gate_key(gname)
+            if key not in raw_keys:
+                rest = sum_m.group("rest") or ""
+                findings = _parse_gate_findings(rest)
+                if findings is None and idx + 1 < len(lines):
+                    nxt = lines[idx + 1].replace("**", "").replace("`", "")
+                    if not _GATE_SUMMARY_LINE_RE.match(nxt):
+                        findings = _parse_gate_findings(nxt)
+                _record_gate_entry(gates_map, gname, sum_m.group("decision"), findings)
+                gate_runs += 1
+            continue
+
+        for slug_m in _GATE_INLINE_SLUG_RE.finditer(line):
+            gname = slug_m.group("name").strip()
+            key = _classify_gate_key(gname)
+            if key not in raw_keys:
+                meta = slug_m.group("meta") or ""
+                _record_gate_entry(gates_map, gname, slug_m.group("decision"), _parse_gate_findings(meta))
+                gate_runs += 1
+
     return gates_map, gate_runs
 
 
 _TICKET_CHECK_ID = r"(?:T-CORE|T-ENG|T-TOOL|LINT-ART|PT|TEST|QA|CHK)-\d+"
-_TICKET_RESULT = re.compile(
-    rf"\b(?P<name>{_TICKET_CHECK_ID}|(?:full|scoped)[ -]+(?:art[- ]?)?lint(?:_art\.py)?|"
-    r"render checkpoint|verify-all\.sh|pytest|unittest)\b[ :|=–—-]+(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED|SKIP(?:PED)?)\b",
+_TICKET_CHECK_RANGE = re.compile(
+    r"\b(?P<prefix>T-CORE|T-ENG|T-TOOL|LINT-ART|PT|TEST|QA|CHK)-(?P<start>\d+)\s*[–—-]\s*"
+    r"(?:(?P=prefix)-)?(?P<end>\d+)\b(?:\))?[ :|=–—-]+(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED)\b",
     re.I,
 )
+_TICKET_RESULT = re.compile(
+    rf"\b(?P<name>{_TICKET_CHECK_ID}|(?:full|scoped)[ -]+(?:art[- ]?)?lint(?:_art\.py)?|"
+    r"(?:render|blender\s+cpu|intermediate(?:\s+render)?|cycles|rhi|ue5)\s+checkpoints?|"
+    r"verify-all\.sh|pytest|unittest)\b(?:\))?[ :|=–—-]+(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED|SKIP(?:PED)?)\b",
+    re.I,
+)
+_TICKET_SUBTEST_RESULT = re.compile(
+    rf"^\s*\|\s*(?P<name>{_TICKET_CHECK_ID})\s+(?P<sub>[A-Za-z][A-Za-z0-9_.-]*(?:\s+[A-Za-z][A-Za-z0-9_.-]*)?)\s*\|\s*"
+    r"(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED|SKIP(?:PED)?)\b",
+    re.I,
+)
+_TICKET_PREFIX_RESULT = re.compile(
+    rf"(?:\[(?P<bv>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED|SKIP(?:PED)?)\]|"
+    rf"(?:^|\|\s*)(?P<pv>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED|SKIP(?:PED)?))\s+(?P<name>{_TICKET_CHECK_ID})\b",
+    re.I,
+)
+_TICKET_VERIFY_ALL_TABLE = re.compile(
+    r"verify-all\.sh\b(?P<args>[^|\n]*)\|\s*(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED)\b",
+    re.I,
+)
+_TICKET_RENDER_INSPECTED = re.compile(
+    r"\binspected\b[^\n]*(?:contact\s+sheets?|cycles(?:\s+oidn)?\s+(?:sheets?|renders?)|"
+    r"oidn\s+(?:sheets?|views?|street\s+contact\s+sheets?)|movierenderpipeline\s+frames?|"
+    r"rhi\s+tiles?|ART-\d+[^\n]*\.png)[^\n]*\blocked\b[^\n]*\bboards?\b",
+    re.I,
+)
+_TICKET_UNITTEST_SINGLE = re.compile(
+    r"\bRan\s+[1-9]\d*\s+tests?\s+in\s+[\d.]+s\s*[—–-]+\s*(OK|FAILED)\b",
+    re.I,
+)
+_TICKET_TEST_FUNC_ID = re.compile(
+    r"\btest_(t_core|t_eng|t_tool|lint_art|pt|test|qa|chk)_(\d+)(?:_|\b)",
+    re.I,
+)
+_LINT_ART_ALL_PASS_RE = re.compile(
+    r"\b(?:post-import|full)\s+lint\s*:\s*12\s+PASS\b[, /·|]+0\s+FAIL\b",
+    re.I,
+)
+_LINT_ART_SKIP_LIST_RE = re.compile(
+    r"\bLINT-ART\s*:\s*(\d+)\s+PASS\b[, /·|]+0\s+FAIL\b[, /·|]+(\d+)\s+SKIP\s*\(([0-9,\s]+)\)",
+    re.I,
+)
+
+
+def _norm_verdict(verdict: str) -> str:
+    return {"PASSED": "PASS", "FAILED": "FAIL", "SKIPPED": "SKIP"}.get(verdict.upper(), verdict.upper())
 
 
 def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, str, str]:
@@ -7171,10 +7349,31 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
     required = {str(c).upper() for c in checks if re.fullmatch(_TICKET_CHECK_ID, str(c), re.I)}
     if art:
         required.add("Render checkpoint")
-    log = re.sub(r"^Ran [1-9]\d* tests?[^\n]*\n\s*(OK|FAILED)\b",
-                 lambda m: "unittest PASS" if m[1] == "OK" else "unittest FAIL", log, flags=re.M)
+    log = re.sub(
+        r"^Ran [1-9]\d* tests?[^\n]*\n\s*(OK|FAILED)\b",
+        lambda m: "unittest PASS" if m[1] == "OK" else "unittest FAIL",
+        log,
+        flags=re.M,
+    )
+    has_sources_ok = False
+    has_layout_check_ok = False
     for line in log.splitlines():
         line = line.replace("**", "").replace("`", "")
+        if re.search(r"\bSOURCES_OK\b", line):
+            has_sources_ok = True
+        if re.search(r"\bLAYOUT_CHECK_OK\b", line):
+            has_layout_check_ok = True
+
+        # Single-line unittest summary (e.g. "Ran 4 tests in 2.175s — OK (test_t_tool_04_..., test_t_tool_08_...)")
+        ut_single = _TICKET_UNITTEST_SINGLE.search(line)
+        if ut_single:
+            ut_verdict = "PASS" if ut_single.group(1).upper() == "OK" else "FAIL"
+            results["unittest"] = ut_verdict
+            for fm in _TICKET_TEST_FUNC_ID.finditer(line):
+                cid = f"{fm.group(1).upper().replace('_', '-')}-{fm.group(2)}"
+                if results.get(cid) != "FAIL":
+                    results[cid] = ut_verdict
+
         # A tally is one outcome, not a PASS followed by an unrelated FAIL.
         tally = re.search(r"\b(\d+)\s+PASS\b[, /·|]+(\d+)\s+FAIL\b(?:[, /·|]+(\d+)\s+SKIP\b)?", line, re.I)
         if tally:
@@ -7185,11 +7384,76 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
             if int(tally[2]) and name == "Check tally":
                 # A later, unlabeled success cannot establish the same scope.
                 results["Unresolved failures"] = "FAIL"
+
+        # Full 12/12 post-import lint PASS or explicit LINT-ART pass/skip breakdown
+        if _LINT_ART_ALL_PASS_RE.search(line):
+            for cid in sorted(required):
+                if cid.startswith("LINT-ART-") and results.get(cid) != "FAIL":
+                    results[cid] = "PASS"
+        skip_m = _LINT_ART_SKIP_LIST_RE.search(line)
+        if skip_m:
+            pass_n, skip_n = int(skip_m.group(1)), int(skip_m.group(2))
+            skipped_nums = {int(n) for n in re.findall(r"\d+", skip_m.group(3))}
+            if pass_n + skip_n == 12 and len(skipped_nums) == skip_n:
+                for cid in sorted(required):
+                    if cid.startswith("LINT-ART-"):
+                        num = int(cid.rsplit("-", 1)[1])
+                        if num not in skipped_nums and results.get(cid) != "FAIL":
+                            results[cid] = "PASS"
+
+        # Explicit check-ID ranges (e.g. "T-CORE-01–T-CORE-19 PASS", "| LINT-ART-01–12 | PASS")
+        for rm in _TICKET_CHECK_RANGE.finditer(line):
+            prefix = rm.group("prefix").upper()
+            s_str, e_str = rm.group("start"), rm.group("end")
+            s_num, e_num = int(s_str), int(e_str)
+            verdict = _norm_verdict(rm.group("result"))
+            if 0 <= e_num - s_num <= 30:
+                width = max(len(s_str), len(e_str))
+                matched_req = False
+                for n in range(s_num, e_num + 1):
+                    cid = f"{prefix}-{n:0{width}d}"
+                    if cid in required:
+                        matched_req = True
+                        if results.get(cid) != "FAIL":
+                            results[cid] = verdict
+                if not matched_req:
+                    results[f"{prefix}-{s_str}–{e_str}"] = verdict
+
+        # Prefix verdict format ("[PASS] LINT-ART-05:", "[FAIL] LINT-ART-12:", "PASS LINT-ART-01 ...")
+        for pm in _TICKET_PREFIX_RESULT.finditer(line):
+            verdict = _norm_verdict(pm.group("bv") or pm.group("pv") or "")
+            name = pm.group("name").upper()
+            if name.startswith("LINT-ART-"):
+                qualifier = line[:pm.start()].rsplit(";", 1)[-1]
+                if re.search(r"\bscoped\b", qualifier, re.I) or re.match(r"\s*\(scoped\b", line[pm.end():], re.I):
+                    name = "Scoped " + name
+            if verdict == "FAIL" or results.get(name) != "FAIL":
+                results[name] = verdict
+
+        # Table rows with subtest suffix (e.g. "| T-ENG-16 NativeBuilder | PASS |")
+        sub_m = _TICKET_SUBTEST_RESULT.match(line)
+        if sub_m:
+            name = sub_m.group("name").upper()
+            sub_label = sub_m.group("sub").strip()
+            verdict = _norm_verdict(sub_m.group("result"))
+            if name.startswith("LINT-ART-") and re.search(r"\bscoped\b", sub_label, re.I):
+                name = "Scoped " + name
+            if verdict == "FAIL" or results.get(name) != "FAIL":
+                results[name] = verdict
+
+        # verify-all.sh command rows in markdown tables
+        va_m = _TICKET_VERIFY_ALL_TABLE.search(line)
+        if va_m:
+            suite_m = re.search(r"--suite\s+(\w+)", va_m.group("args") or "", re.I)
+            vname = f"verify-all.sh ({suite_m.group(1).lower()})" if suite_m else "verify-all.sh"
+            results[vname] = _norm_verdict(va_m.group("result"))
+
+        # Suffix verdict format (existing)
         for m in _TICKET_RESULT.finditer(line):
-            name, verdict = m["name"].lower(), m["result"].upper()
+            name, verdict = m["name"].lower(), _norm_verdict(m["result"])
             if name.startswith(("full", "scoped")):
                 name = "Full lint" if name.startswith("full") else "Scoped lint"
-            elif name == "render checkpoint":
+            elif "checkpoint" in name:
                 name = "Render checkpoint"
             elif re.fullmatch(_TICKET_CHECK_ID, name, re.I):
                 name = name.upper()
@@ -7197,17 +7461,34 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
                     qualifier = line[:m.start()].rsplit(";", 1)[-1]
                     if re.search(r"\bscoped\b", qualifier, re.I) or re.match(r"\s*\(scoped\b", line[m.end():], re.I):
                         name = "Scoped " + name
-            results[name] = {"PASSED": "PASS", "FAILED": "FAIL", "SKIPPED": "SKIP"}.get(verdict, verdict)
+            results[name] = verdict
+
+        # Art intermediate render checkpoint inspection against locked boards
+        if art and _TICKET_RENDER_INSPECTED.search(line):
+            if results.get("Render checkpoint") not in ("FAIL", "BLOCKED"):
+                results["Render checkpoint"] = "PASS"
+
         tests = re.fullmatch(r"[= ]*((?:\d+ (?:passed|failed|errors?|skipped)[, ]*)+)in [\d.]+s[= ]*", line)
         if tests:
             results["pytest"] = "FAIL" if re.search(r"[1-9]\d* (?:failed|error)", tests[1]) else (
                 "PASS" if re.search(r"[1-9]\d* passed", tests[1]) else "SKIP"
             )
+
+    if has_sources_ok and has_layout_check_ok and "T-TOOL-08" in required and results.get("T-TOOL-08") != "FAIL":
+        results["T-TOOL-08"] = "PASS"
+
     if any(k.startswith("Scoped ") for k in results):
         required.add("Full lint")
     missing = required - results.keys()
     failed = any(v in ("FAIL", "BLOCKED") for v in results.values())
-    partial = missing or "SKIP" in results.values() or not (results.keys() - {"Render checkpoint", "Check tally"})
+    has_concrete_pass = any(
+        v == "PASS" for k, v in results.items() if k not in {"Render checkpoint", "Check tally"}
+    )
+    blocking_skip = any(
+        v == "SKIP" and (k in required or not (required and not missing and has_concrete_pass))
+        for k, v in results.items()
+    )
+    partial = bool(missing) or blocking_skip or not has_concrete_pass
     status = "failed" if failed else ("unknown" if partial else "completed")
     parts = [f"{k}: {v}" for k, v in results.items()]
     if missing:

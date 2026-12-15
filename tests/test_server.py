@@ -614,6 +614,103 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(server._ticket_verification("LINT-ART-12 FAIL\nLINT-ART-12 PASS (scoped)", [], False)[0], "failed")
             self.assertEqual(server._ticket_verification("10 PASS, 1 FAIL, 1 SKIP\n10 PASS, 0 FAIL", [], False)[0], "failed")
 
+    def test_ticket_evidence_parses_structured_report_formats_honestly(self) -> None:
+        # 1. Single-line unittest summary with test_<check_id>_* methods + bullet gate summary
+        log_arch1 = (
+            "`Ran 4 tests in 2.175s — OK` (`test_t_tool_04_contract`, `test_t_tool_08_invariants`)\n"
+            "- `Code Quality & Design`: **PASS** (exit `0`, `Critical=0, High=0, Medium=0, Low=0`)\n"
+            "- `Code Correctness & Maintainability`: **PASS** (exit `0`, `Critical=0, High=0, Medium=1, Low=0`)\n"
+            "- `Security & Privacy`: **PASS** (exit `0`, `Critical=0, High=0, Medium=0, Low=0`)\n"
+        )
+        ver_st, ver_det, _ = server._ticket_verification(log_arch1, ["T-TOOL-04", "T-TOOL-08"], False)
+        self.assertEqual(ver_st, "completed")
+        self.assertIn("T-TOOL-04: PASS", ver_det)
+        self.assertIn("T-TOOL-08: PASS", ver_det)
+        gates, _ = server._extract_gate_results(log_arch1)
+        self.assertEqual(gates["CQ"]["decision"], "PASS")
+        self.assertEqual(gates["RC"]["findings"]["medium"], 1)
+        self.assertEqual(gates["SP"]["decision"], "PASS")
+
+        # 2. Prefix [PASS] lint_art output + non-blocking out-of-scope SKIP tally + locked-board inspection
+        log_arch8 = (
+            "**7 PASS / 0 FAIL / 5 SKIP**\n"
+            "[PASS] LINT-ART-05: FBX invariants\n"
+            "[PASS] LINT-ART-06: Triangle budgets\n"
+            "[PASS] LINT-ART-11: Clearances\n"
+            "[PASS] LINT-ART-12: Closed inventory\n"
+            "**Intermediate checkpoints:** Inspected 39 grouped 1024² CPU Cycles OIDN sheets against the locked boards.\n"
+        )
+        ver_st, ver_det, render_res = server._ticket_verification(
+            log_arch8, ["LINT-ART-05", "LINT-ART-06", "LINT-ART-11", "LINT-ART-12"], True
+        )
+        self.assertEqual(ver_st, "completed")
+        self.assertEqual(render_res, "PASS")
+        self.assertNotIn("Unknown:", ver_det)
+
+        # 3. Single-gate command failure (art-quality FAIL) stays failed even when CQ/RC/SP table passes
+        log_arch4 = (
+            "python3 quality-gates/run_gates.py art-quality --spec docs/specs/v0.2.2-technical-spec.md\n"
+            "Decision: FAIL (exit code 1)\n"
+            "Findings: Critical=0, High=13, Medium=0, Low=0\n"
+            "| Code Quality & Design | PASS | 0 / 0 / 0 / 0 |\n"
+            "| Correctness & Maintainability | PASS | 0 / 0 / 1 / 0 |\n"
+            "| Security & Privacy | PASS | 0 / 0 / 0 / 0 |\n"
+        )
+        gates4, _ = server._extract_gate_results(log_arch4)
+        self.assertEqual(gates4["AQ"]["decision"], "FAIL")
+        self.assertEqual(gates4["AQ"]["findings"]["high"], 13)
+        self.assertEqual(gates4["CQ"]["decision"], "PASS")
+        self.assertEqual(gates4["RC"]["findings"]["medium"], 1)
+        self.assertEqual(gates4["SP"]["decision"], "PASS")
+
+        # 4. Subtest table rows & plural render checkpoints: real failure stays failed with zero false Unknowns
+        log_arch9 = (
+            "- Post-import lint: **12 PASS, 0 FAIL**.\n"
+            "- Art-quality: **8 PASS, 0 FAIL**.\n"
+            "**Real-RHI D3D12 — import and render checkpoints PASS**\n"
+            "**Engine automation — 5 PASS, 1 FAIL**\n"
+            "| T-ENG-13 | FAIL — four particle-count assertions |\n"
+            "| T-ENG-16 NativeBuilder | PASS |\n"
+            "| T-ENG-16 PhaseA | PASS |\n"
+            "| T-ENG-28 | PASS |\n"
+            "| T-ENG-30 Runtime | PASS |\n"
+            "| T-ENG-30 SavedGpuVfxAudit | PASS |\n"
+            "Code Quality: PASS\nCritical=0, High=0, Medium=0, Low=0\n"
+            "Correctness & Maintainability: PASS\nCritical=0, High=0, Medium=1, Low=0\n"
+            "Security & Privacy: PASS\nCritical=0, High=0, Medium=0, Low=0\n"
+        )
+        ver_st, ver_det, render_res = server._ticket_verification(
+            log_arch9, ["LINT-ART-01", "LINT-ART-12", "T-ENG-13", "T-ENG-16", "T-ENG-28", "T-ENG-30"], True
+        )
+        self.assertEqual(ver_st, "failed")
+        self.assertEqual(render_res, "PASS")
+        self.assertIn("T-ENG-13: FAIL", ver_det)
+        self.assertIn("T-ENG-16: PASS", ver_det)
+        self.assertIn("T-ENG-30: PASS", ver_det)
+        self.assertNotIn("Unknown:", ver_det)
+        gates9, _ = server._extract_gate_results(log_arch9)
+        self.assertEqual(gates9["AQ"]["decision"], "PASS")
+        self.assertEqual(gates9["CQ"]["decision"], "PASS")
+        self.assertEqual(gates9["RC"]["decision"], "PASS")
+        self.assertEqual(gates9["SP"]["decision"], "PASS")
+
+        # 5. Inline slug gate summary + check range expansion
+        log_arch3 = (
+            "| `tools/verify-all.sh --suite core` | **PASS** (exit `0`) | `19/19` `T-CORE-01`–`T-CORE-19` PASS |\n"
+            "| `quality-gates/run_gates.py ...` | **PASS** | `code-quality` PASS (C=0,H=0,M=44); `correctness-maintainability` PASS (C=0,H=0,M=1); `security-privacy` PASS (C=0,H=0,M=0) |\n"
+        )
+        ver_st, ver_det, _ = server._ticket_verification(log_arch3, ["T-CORE-01", "T-CORE-19"], False)
+        self.assertEqual(ver_st, "completed")
+        self.assertIn("T-CORE-01: PASS", ver_det)
+        self.assertIn("T-CORE-19: PASS", ver_det)
+        gates3, _ = server._extract_gate_results(log_arch3)
+        self.assertEqual(gates3["CQ"]["findings"]["medium"], 44)
+        self.assertEqual(gates3["RC"]["findings"]["medium"], 1)
+        self.assertEqual(gates3["SP"]["decision"], "PASS")
+
+        # 6. Required check explicitly skipped still stays unknown
+        self.assertEqual(server._ticket_verification("[SKIP] LINT-ART-05: skipped", ["LINT-ART-05"], False)[0], "unknown")
+
     def test_github_owner_project_discovery_merges_local_and_remote_only_repos(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
