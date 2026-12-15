@@ -90,6 +90,15 @@
     logFetchSeq: 0,
     briefFetchSeq: 0,
     lastAutoEventKey: "",
+    planUploadOpen: false,
+    planUploadData: null,
+    planUploadModel: null,
+    planFileName: "",
+    planFileContent: "",
+    planSubmitting: false,
+    planStatusText: "",
+    planStatusKind: "",
+    planPollTimer: null,
   };
 
   function setOverseerFeedback(msg, type = "", ttlMs = 6000) {
@@ -161,6 +170,24 @@
     btnDefaultsClose: document.getElementById("btn-defaults-close"),
     btnDefaultsReset: document.getElementById("btn-defaults-reset"),
     btnDefaultsSave: document.getElementById("btn-defaults-save"),
+    btnUploadPlan: document.getElementById("btn-upload-plan"),
+    planUploadDrawer: document.getElementById("plan-upload-drawer"),
+    planDrawerSub: document.getElementById("plan-drawer-sub"),
+    btnPlanClose: document.getElementById("btn-plan-close"),
+    planDropzone: document.getElementById("plan-dropzone"),
+    planDropzoneTitle: document.getElementById("plan-dropzone-title"),
+    planFileInput: document.getElementById("plan-file-input"),
+    planFileMeta: document.getElementById("plan-file-meta"),
+    planVersionInput: document.getElementById("plan-version-input"),
+    planVersionHint: document.getElementById("plan-version-hint"),
+    planSelProvider: document.getElementById("plan-sel-provider"),
+    planSelModel: document.getElementById("plan-sel-model"),
+    planSelThinking: document.getElementById("plan-sel-thinking"),
+    planRunSection: document.getElementById("plan-run-section"),
+    planRunStatus: document.getElementById("plan-run-status"),
+    planUploadStatus: document.getElementById("plan-upload-status"),
+    btnPlanSubmit: document.getElementById("btn-plan-submit"),
+    btnPlanStop: document.getElementById("btn-plan-stop"),
     btnSharedFiles: document.getElementById("btn-shared-files"),
     filesDrawer: document.getElementById("files-drawer"),
     filesDrawerSub: document.getElementById("files-drawer-sub"),
@@ -643,6 +670,7 @@
       if (state.filesOpen) setFilesDrawerOpen(false);
       if (state.overseerOpen) setOverseerDrawerOpen(false);
       if (state.activityOpen) setActivityDrawerOpen(false);
+      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
       fetchPmChat();
       if (!state.pmChatPollTimer) {
         state.pmChatPollTimer = setInterval(() => {
@@ -703,6 +731,7 @@
         if (state.overseerOpen && !isUserEditingSelect(els.overseerDrawerBody)) renderOverseerDrawer(state.data);
       }
       syncPmModelSelectors();
+      syncPlanModelSelectors();
       if (state.defaultsOpen && !state.defaultsDirty) {
         renderDefaultModelsDrawer();
       }
@@ -859,6 +888,7 @@
       if (state.filesOpen) setFilesDrawerOpen(false);
       if (state.overseerOpen) setOverseerDrawerOpen(false);
       if (state.activityOpen) setActivityDrawerOpen(false);
+      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
       state.defaultsDirty = false;
       state.defaultsStatusText = "";
       state.defaultsStatusKind = "";
@@ -906,6 +936,7 @@
       renderDefaultModelsDrawer();
       renderPrLaunchBar(true);
       syncPmModelSelectors();
+      syncPlanModelSelectors();
       if (state.data) {
         renderDelegationView(state.data);
         renderDAG(state.data);
@@ -1086,6 +1117,7 @@
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
       if (state.overseerOpen) setOverseerDrawerOpen(false);
       if (state.activityOpen) setActivityDrawerOpen(false);
+      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
       state.filesStatusText = "";
       state.filesStatusKind = "";
       renderSharedFilesDrawer();
@@ -1102,6 +1134,7 @@
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
       if (state.filesOpen) setFilesDrawerOpen(false);
       if (state.activityOpen) setActivityDrawerOpen(false);
+      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
       if (state.data) renderOverseerDrawer(state.data);
     }
   }
@@ -1118,7 +1151,264 @@
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
       if (state.filesOpen) setFilesDrawerOpen(false);
       if (state.overseerOpen) setOverseerDrawerOpen(false);
+      if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
       fetchActivitySummary();
+    }
+  }
+
+  function syncPlanModelSelectors() {
+    if (!els.planSelProvider || !els.planSelModel || !els.planSelThinking) return;
+    const catDef =
+      (state.modelCatalog && state.modelCatalog.defaults && state.modelCatalog.defaults["software-architect"]) ||
+      null;
+    const apiDef = (state.planUploadData && state.planUploadData.defaults) || null;
+    const def = catDef || apiDef || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+    const sel = state.planUploadModel || { provider: def.provider, model: def.model, thinking: def.thinking };
+    const { providerNames, modelsForProv, thinkingLevels, selected } = buildSelectOptionsHtml(sel);
+    state.planUploadModel = { ...selected };
+    els.planSelProvider.innerHTML = providerNames
+      .map((p) => `<option value="${esc(p)}" ${p === selected.provider ? "selected" : ""}>${esc(p)}</option>`)
+      .join("");
+    els.planSelModel.innerHTML = modelsForProv
+      .map((m) => `<option value="${esc(m)}" ${m === selected.model ? "selected" : ""}>${esc(m)}</option>`)
+      .join("");
+    els.planSelThinking.innerHTML = thinkingLevels
+      .map((t) => `<option value="${esc(t)}" ${t === selected.thinking ? "selected" : ""}>${esc(t)}</option>`)
+      .join("");
+  }
+
+  function renderPlanUploadDrawer() {
+    if (!els.planUploadDrawer) return;
+    const data = state.planUploadData || {};
+    const busy = Boolean(data.busy || state.planSubmitting);
+    const run = data.run || null;
+
+    if (els.btnUploadPlan) {
+      els.btnUploadPlan.classList.toggle("btn-plan-busy", Boolean(data.busy));
+      els.btnUploadPlan.textContent = data.busy ? "⏳ Generating Spec..." : "📤 Upload Plan";
+    }
+
+    if (els.planVersionInput && data.suggested_version) {
+      els.planVersionInput.placeholder = `Auto-detect (e.g. ${data.suggested_version})`;
+    }
+
+    if (els.planDropzone) {
+      els.planDropzone.classList.toggle("has-file", Boolean(state.planFileName && state.planFileContent));
+    }
+    if (els.planDropzoneTitle) {
+      els.planDropzoneTitle.innerHTML = state.planFileName
+        ? `Selected: <code>${esc(state.planFileName)}</code> (click or drop to replace)`
+        : "Click to choose <code>plan.md</code> or drag &amp; drop here";
+    }
+    if (els.planFileMeta) {
+      if (state.planFileContent) {
+        const lines = state.planFileContent.split(/\r?\n/).length;
+        const kb = (state.planFileContent.length / 1024).toFixed(1);
+        els.planFileMeta.textContent = `${lines} lines · ${kb} KB ready to send to Software Architect`;
+      } else {
+        els.planFileMeta.textContent = "Supports Markdown (.md, .markdown, .txt) up to 1 MB";
+      }
+    }
+
+    if (els.btnPlanSubmit) {
+      els.btnPlanSubmit.disabled = busy || !state.planFileContent.trim();
+      els.btnPlanSubmit.textContent = busy ? "⏳ Running Software Architect..." : "🚀 Generate Spec & Open PR";
+    }
+    if (els.btnPlanStop) {
+      els.btnPlanStop.style.display = data.busy ? "" : "none";
+    }
+    if (els.planUploadStatus) {
+      els.planUploadStatus.textContent = state.planStatusText || "";
+      els.planUploadStatus.className = `defaults-status${state.planStatusKind ? " " + state.planStatusKind : ""}`;
+    }
+
+    if (els.planRunSection && els.planRunStatus) {
+      if (!run) {
+        els.planRunSection.style.display = "none";
+        els.planRunStatus.innerHTML = "";
+      } else {
+        els.planRunSection.style.display = "";
+        const st = String(run.status || "running");
+        const prLinkHtml = run.pr_url
+          ? `<a href="${esc(run.pr_url)}" target="_blank" rel="noopener noreferrer">PR ${run.pr_number ? "#" + esc(String(run.pr_number)) : "Link"} ↗</a>`
+          : "";
+        const errHtml = run.error ? `<div class="plan-run-error">${esc(run.error)}</div>` : "";
+        const logHtml = run.log_tail
+          ? `<pre class="plan-log-pre">${esc(run.log_tail)}</pre>`
+          : "";
+        els.planRunStatus.innerHTML = `
+          <div class="plan-run-card">
+            <div class="plan-run-header">
+              <span class="plan-run-badge ${esc(st)}">${esc(st)}</span>
+              <span><code>${esc(run.version || "")}</code> · <code>${esc(run.branch || "")}</code></span>
+              ${prLinkHtml}
+            </div>
+            <div class="plan-run-meta">
+              <span>File: <code>${esc(run.filename || "plan.md")}</code></span>
+              <span>Model: <code>${esc(run.provider || "")}/${esc(run.model || "")}</code> (${esc(run.thinking || "")})</span>
+            </div>
+            ${errHtml}
+            ${logHtml}
+          </div>
+        `;
+      }
+    }
+  }
+
+  async function fetchPlanUploadStatus() {
+    try {
+      const url = `/api/plan/status${buildQuery({ project: state.projectId })}`;
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const prevBusy = Boolean(state.planUploadData && state.planUploadData.busy);
+      state.planUploadData = await res.json();
+      if (!state.planUploadModel && state.planUploadData.defaults) {
+        state.planUploadModel = { ...state.planUploadData.defaults };
+      }
+      syncPlanModelSelectors();
+      renderPlanUploadDrawer();
+      if (prevBusy && !state.planUploadData.busy) {
+        const run = state.planUploadData.run;
+        if (run && run.status === "completed") {
+          state.planStatusText = run.pr_url
+            ? `PR opened (${run.version})! Checking PRs for Product Manager handoff...`
+            : `Technical spec generated (${run.version})! Refreshing PRs...`;
+          state.planStatusKind = "ok";
+          renderPlanUploadDrawer();
+        }
+        fetchGithubPrs(true);
+        fetchState();
+      }
+    } catch {
+      // ignore transient status poll errors
+    }
+  }
+
+  function setPlanUploadDrawerOpen(open) {
+    state.planUploadOpen = Boolean(open);
+    if (!els.planUploadDrawer) return;
+    els.planUploadDrawer.classList.toggle("collapsed", !state.planUploadOpen);
+    if (els.btnUploadPlan) els.btnUploadPlan.classList.toggle("active", state.planUploadOpen);
+    if (state.planUploadOpen) {
+      if (state.pmChatOpen) setPmChatOpen(false);
+      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
+      if (state.filesOpen) setFilesDrawerOpen(false);
+      if (state.overseerOpen) setOverseerDrawerOpen(false);
+      if (state.activityOpen) setActivityDrawerOpen(false);
+      syncPlanModelSelectors();
+      renderPlanUploadDrawer();
+      fetchPlanUploadStatus();
+      if (!state.planPollTimer) {
+        state.planPollTimer = setInterval(() => {
+          if (state.planUploadOpen || (state.planUploadData && state.planUploadData.busy)) {
+            fetchPlanUploadStatus();
+          }
+        }, 3000);
+      }
+    }
+  }
+
+  function handlePlanFileSelected(file) {
+    if (!file) return;
+    if (file.size > 1024 * 1024) {
+      state.planStatusText = "File exceeds 1 MB limit.";
+      state.planStatusKind = "err";
+      renderPlanUploadDrawer();
+      return;
+    }
+    const finishRead = (text) => {
+      state.planFileName = file.name || "plan.md";
+      state.planFileContent = String(text || "");
+      state.planStatusText = "";
+      state.planStatusKind = "";
+      renderPlanUploadDrawer();
+    };
+    if (typeof file.text === "function") {
+      file.text().then(finishRead).catch((err) => {
+        state.planStatusText = `Failed to read file: ${err.message}`;
+        state.planStatusKind = "err";
+        renderPlanUploadDrawer();
+      });
+    } else if (typeof FileReader !== "undefined") {
+      const reader = new FileReader();
+      reader.onload = () => finishRead(reader.result || "");
+      reader.onerror = () => {
+        state.planStatusText = "Failed to read file.";
+        state.planStatusKind = "err";
+        renderPlanUploadDrawer();
+      };
+      reader.readAsText(file);
+    }
+  }
+
+  async function submitPlanUpload() {
+    if (state.planSubmitting || !state.planFileContent.trim()) return;
+    state.planSubmitting = true;
+    state.planStatusText = "Launching Software Architect...";
+    state.planStatusKind = "";
+    renderPlanUploadDrawer();
+    const sel = state.planUploadModel || { provider: "antigravity", model: "gemini-4-neon", thinking: "high" };
+    const versionVal = els.planVersionInput ? els.planVersionInput.value.trim() : "";
+    try {
+      const res = await fetch("/api/plan/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({
+          project: state.projectId,
+          filename: state.planFileName || "plan.md",
+          content: state.planFileContent,
+          version: versionVal,
+          provider: sel.provider,
+          model: sel.model,
+          thinking: sel.thinking,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        state.planStatusText = data.error || `Upload failed (HTTP ${res.status})`;
+        state.planStatusKind = "err";
+      } else {
+        state.planUploadData = data;
+        state.planStatusText = `Software Architect started for ${(data.run && data.run.version) || "plan"}!`;
+        state.planStatusKind = "ok";
+        if (!state.planPollTimer) {
+          state.planPollTimer = setInterval(() => {
+            if (state.planUploadOpen || (state.planUploadData && state.planUploadData.busy)) {
+              fetchPlanUploadStatus();
+            }
+          }, 3000);
+        }
+      }
+    } catch (err) {
+      state.planStatusText = `Upload error: ${err.message}`;
+      state.planStatusKind = "err";
+    } finally {
+      state.planSubmitting = false;
+      renderPlanUploadDrawer();
+    }
+  }
+
+  async function stopPlanUploadRun() {
+    try {
+      const res = await fetch("/api/plan/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({ project: state.projectId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        state.planUploadData = data;
+        state.planStatusText = "Stop signal sent.";
+        state.planStatusKind = "";
+      } else {
+        state.planStatusText = data.error || `Stop failed (HTTP ${res.status})`;
+        state.planStatusKind = "err";
+      }
+      renderPlanUploadDrawer();
+    } catch (err) {
+      state.planStatusText = `Stop error: ${err.message}`;
+      state.planStatusKind = "err";
+      renderPlanUploadDrawer();
     }
   }
 
@@ -4744,6 +5034,10 @@
     state.uiModelEdits = {};
     state.pmChatData = null;
     state.pmChatModel = null;
+    state.planUploadData = null;
+    state.planUploadModel = null;
+    state.planStatusText = "";
+    state.planStatusKind = "";
     ++state.logFetchSeq;
     ++state.briefFetchSeq;
     if (els.inspector) els.inspector.classList.add("collapsed");
@@ -4754,6 +5048,7 @@
     fetchGithubPrs(true);
     fetchUsage(false);
     if (state.pmChatOpen) fetchPmChat();
+    if (state.planUploadOpen) fetchPlanUploadStatus();
   });
 
   if (els.btnCloneProject) {
@@ -4945,6 +5240,65 @@
   if (els.btnDefaultsReset) {
     els.btnDefaultsReset.addEventListener("click", () => saveDefaultModelsFromDrawer(true));
   }
+  if (els.btnUploadPlan) {
+    els.btnUploadPlan.addEventListener("click", () => setPlanUploadDrawerOpen(!state.planUploadOpen));
+  }
+  if (els.btnPlanClose) {
+    els.btnPlanClose.addEventListener("click", () => setPlanUploadDrawerOpen(false));
+  }
+  if (els.planDropzone && els.planFileInput) {
+    els.planDropzone.addEventListener("click", () => els.planFileInput.click());
+    els.planDropzone.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        els.planFileInput.click();
+      }
+    });
+    els.planDropzone.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      els.planDropzone.classList.add("dragover");
+    });
+    els.planDropzone.addEventListener("dragleave", () => {
+      els.planDropzone.classList.remove("dragover");
+    });
+    els.planDropzone.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      els.planDropzone.classList.remove("dragover");
+      const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+      if (file) handlePlanFileSelected(file);
+    });
+    els.planFileInput.addEventListener("change", () => {
+      const file = els.planFileInput.files && els.planFileInput.files[0];
+      if (file) handlePlanFileSelected(file);
+      try {
+        els.planFileInput.value = "";
+      } catch {
+        // ignore in mock DOM
+      }
+    });
+  }
+  if (els.planSelProvider && els.planSelModel && els.planSelThinking) {
+    [els.planSelProvider, els.planSelModel, els.planSelThinking].forEach((el) => {
+      el.addEventListener("change", () => {
+        const prov = els.planSelProvider.value;
+        let mod = els.planSelModel.value;
+        let think = els.planSelThinking.value;
+        if (el === els.planSelProvider) {
+          const provModels = (state.modelCatalog && state.modelCatalog.providers && state.modelCatalog.providers[prov]) || [];
+          if (provModels.length && !provModels.includes(mod)) mod = provModels[0];
+        }
+        think = clampThinkingLevel(getThinkingLevelsForModel(prov, mod), think);
+        state.planUploadModel = { provider: prov, model: mod, thinking: think };
+        syncPlanModelSelectors();
+      });
+    });
+  }
+  if (els.btnPlanSubmit) {
+    els.btnPlanSubmit.addEventListener("click", () => submitPlanUpload());
+  }
+  if (els.btnPlanStop) {
+    els.btnPlanStop.addEventListener("click", () => stopPlanUploadRun());
+  }
   window.addEventListener("keydown", (ev) => {
     if (ev.key !== "Escape") return;
     if (state.defaultsOpen) setDefaultsDrawerOpen(false);
@@ -4952,6 +5306,7 @@
     if (state.overseerOpen) setOverseerDrawerOpen(false);
     if (state.activityOpen) setActivityDrawerOpen(false);
     if (state.pmChatOpen) setPmChatOpen(false);
+    if (state.planUploadOpen) setPlanUploadDrawerOpen(false);
   });
 
   if (els.btnPmReset) {

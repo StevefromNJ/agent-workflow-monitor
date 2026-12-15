@@ -4835,6 +4835,145 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                     release.set()
                     time.sleep(0.05)
 
+    def test_infer_next_plan_version_from_tags_specs_and_plan_header(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "plan-ver-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            (repo / "docs" / "specs").mkdir(parents=True)
+            (repo / "docs" / "specs" / "v0.2.2-technical-spec.md").write_text("# Spec\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            subprocess.run(["git", "-C", str(repo), "tag", "v0.2.3"], check=True)
+
+            # No version in plan -> increments highest existing tag v0.2.3 -> v0.2.4
+            self.assertEqual(server._infer_next_plan_version(repo, "# Refactor combat input\n"), "v0.2.4")
+            # Unused explicit version in plan header -> uses it
+            self.assertEqual(server._infer_next_plan_version(repo, "# Plan for v0.3.0\n"), "v0.3.0")
+            # Already-taken version in plan header -> falls back to next unused semver v0.2.4
+            self.assertEqual(server._infer_next_plan_version(repo, "# Follow-up from v0.2.2\n"), "v0.2.4")
+
+    def test_plan_upload_triggers_software_architect_finalizes_pr_and_notifies_pm_watcher(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "origin.git"
+            repo = root / "demo-repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            orch.mkdir(parents=True)
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)], check=True)
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "main"], check=True)
+
+            prof_dir = repo / ".pi" / "profiles"
+            prof_dir.mkdir(parents=True)
+            (prof_dir / "software-architect.json").write_text(
+                json.dumps({"instructions": "Act as Software Architect."}),
+                encoding="utf-8",
+            )
+
+            captured_cmd: list[str] = []
+            captured_cwd: list[str] = []
+            pr_refresh_calls: list[bool] = []
+            auto_start_calls: list[bool] = []
+
+            real_popen = subprocess.Popen
+
+            def fake_popen(cmd, cwd=None, stdout=None, **kwargs):
+                if not cmd or cmd[0] not in ("pi-profile", "pi"):
+                    return real_popen(cmd, cwd=cwd, stdout=stdout, **kwargs)
+                captured_cmd.extend(cmd)
+                captured_cwd.append(str(cwd or ""))
+                # Simulate Software Architect writing docs/specs/v0.1.0-technical-spec.md in the worktree
+                wt = Path(str(cwd))
+                spec_f = wt / "docs" / "specs" / "v0.1.0-technical-spec.md"
+                spec_f.parent.mkdir(parents=True, exist_ok=True)
+                spec_f.write_text("# Technical Spec v0.1.0\n\n## Implementation Tickets\n", encoding="utf-8")
+                if stdout is not None and hasattr(stdout, "write"):
+                    stdout.write("Generated docs/specs/v0.1.0-technical-spec.md\n")
+                return mock.Mock(pid=os.getpid(), wait=lambda timeout=None: 0)
+
+            def fake_finalize(project_dir, wt_path, version, branch, base_branch, filename):
+                # Verify real file was written in isolated worktree and NOT product spec
+                self.assertTrue((wt_path / "docs" / "specs" / f"{version}-technical-spec.md").is_file())
+                self.assertFalse((wt_path / "docs" / "specs" / f"{version}.md").is_file())
+                return True, 77, "https://github.com/org/demo-repo/pull/77", ""
+
+            fake_cfg = mock.Mock()
+            with (
+                mock.patch.object(server.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"),
+                mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(server, "_finalize_plan_pr", side_effect=fake_finalize),
+                mock.patch.object(
+                    server,
+                    "fetch_github_spec_prs",
+                    side_effect=lambda *a, **kw: pr_refresh_calls.append(bool(kw.get("force_refresh"))) or {"prs": []},
+                ),
+                mock.patch.object(
+                    server,
+                    "check_and_auto_start_new_prs",
+                    side_effect=lambda *a, **kw: auto_start_calls.append(bool(kw.get("force_refresh"))) or [],
+                ),
+            ):
+                # Validation checks first
+                c_empty, _ = server.start_plan_to_tech_spec(fake_cfg, "demo-repo", repo, orch, "plan.md", "   ")
+                self.assertEqual(c_empty, server.HTTPStatus.BAD_REQUEST)
+                c_badv, _ = server.start_plan_to_tech_spec(fake_cfg, "demo-repo", repo, orch, "plan.md", "# Plan", version="bad")
+                self.assertEqual(c_badv, server.HTTPStatus.BAD_REQUEST)
+
+                # Launch valid plan upload
+                code, resp = server.start_plan_to_tech_spec(
+                    config=fake_cfg,
+                    project_id="demo-repo",
+                    project_dir=repo,
+                    orch_dir=orch,
+                    filename="plan.md",
+                    content="# My Plan\nBuild modular inventory.\n",
+                    version="",
+                    provider="openai-codex",
+                    model="gpt-6.3-astra",
+                    thinking="medium",
+                )
+                self.assertEqual(code, server.HTTPStatus.OK)
+                self.assertEqual(resp["run"]["version"], "v0.1.0")
+                self.assertEqual(resp["run"]["branch"], "v0.1.0-spec")
+
+                # Wait for background worker to finish
+                deadline = time.time() + 10.0
+                final_status = resp
+                while time.time() < deadline:
+                    final_status = server.get_plan_upload_status("demo-repo", repo, orch)
+                    if not final_status["busy"]:
+                        break
+                    time.sleep(0.05)
+
+                self.assertFalse(final_status["busy"])
+                self.assertEqual(final_status["run"]["status"], "completed")
+                self.assertEqual(final_status["run"]["pr_number"], 77)
+                self.assertEqual(final_status["run"]["pr_url"], "https://github.com/org/demo-repo/pull/77")
+
+                # Verify pi-profile software-architect invoked with selected provider/model/thinking
+                self.assertEqual(captured_cmd[:2], ["pi-profile", "software-architect"])
+                self.assertEqual(captured_cmd[captured_cmd.index("--provider") + 1], "openai-codex")
+                self.assertEqual(captured_cmd[captured_cmd.index("--model") + 1], "gpt-6.3-astra")
+                self.assertEqual(captured_cmd[captured_cmd.index("--thinking") + 1], "medium")
+                # Verify isolated worktree was used and cleaned up afterwards
+                self.assertTrue(captured_cwd and captured_cwd[0] != str(repo))
+                self.assertFalse(Path(captured_cwd[0]).exists())
+                # Verify PR cache refresh & PM auto-start watcher were triggered
+                self.assertTrue(pr_refresh_calls and pr_refresh_calls[0])
+                self.assertTrue(auto_start_calls and auto_start_calls[0])
+
+            with server._PLAN_UPLOAD_LOCK:
+                server._PLAN_UPLOAD_ACTIVE.pop("demo-repo", None)
+
 
 if __name__ == "__main__":
     unittest.main()

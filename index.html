@@ -45,6 +45,7 @@
           <span>Live (3s)</span>
         </label>
         <button id="btn-activity-summary" class="btn-secondary btn-activity" type="button" title="Plain-English live summary of what the pipeline, orchestrator, and overseer are doing right now">💬 What's Happening</button>
+        <button id="btn-upload-plan" class="btn-secondary" type="button" title="Upload a plan.md to generate a technical spec and open a vX.Y.Z-spec PR via Software Architect">📤 Upload Plan</button>
         <button id="btn-shared-files" class="btn-secondary" type="button" title="Browse and share AI-generated files (images, PDFs, docs, etc.) saved in ~/agent-files">📁 Files</button>
         <button id="btn-default-models" class="btn-secondary" type="button" title="Configure and persist default models for all roles (individual pipeline cards act as per-run overrides)">⚙ Default Models</button>
         <button id="btn-check-prs" class="btn-secondary" title="Check GitHub for open vX.Y.Z-spec pull requests">Check PRs</button>
@@ -290,6 +291,69 @@
       </div>
       <div class="activity-drawer-body" id="activity-drawer-body">
         <div class="empty-state">Click Refresh or wait a moment to load the live pipeline briefing.</div>
+      </div>
+    </aside>
+
+    <!-- Upload Plan -> Software Architect Technical Spec PR Drawer -->
+    <aside class="defaults-drawer collapsed" id="plan-upload-drawer" aria-label="Upload Plan">
+      <div class="defaults-header">
+        <div>
+          <div class="defaults-title">📤 Upload Plan → Technical Spec PR</div>
+          <div class="defaults-sub" id="plan-drawer-sub">Software Architect creates <code>docs/specs/vX.Y.Z-technical-spec.md</code>, pushes &amp; opens PR</div>
+        </div>
+        <button id="btn-plan-close" class="btn-icon" type="button" title="Close Upload Plan">&times;</button>
+      </div>
+      <div class="defaults-body" id="plan-drawer-body">
+        <div class="defaults-banner">
+          Upload a <code>plan.md</code>, choose the Software Architect model, and trigger generation. Once the <code>vX.Y.Z-spec</code> PR opens, Product Manager automatically detects it and hands it off to the pipeline.
+        </div>
+
+        <div class="plan-section">
+          <div class="defaults-group-title">1. Plan Markdown File</div>
+          <div class="plan-dropzone" id="plan-dropzone" tabindex="0" role="button" aria-label="Choose or drop plan.md file">
+            <input type="file" id="plan-file-input" accept=".md,.markdown,.txt,text/markdown,text/plain" style="display:none;" />
+            <div class="plan-dropzone-title" id="plan-dropzone-title">Click to choose <code>plan.md</code> or drag &amp; drop here</div>
+            <div class="plan-dropzone-meta" id="plan-file-meta">Supports Markdown (.md, .markdown, .txt) up to 1 MB</div>
+          </div>
+        </div>
+
+        <div class="plan-section">
+          <div class="defaults-group-title">2. Target Version (Optional)</div>
+          <div class="plan-version-row">
+            <input type="text" id="plan-version-input" class="images-search-input" placeholder="Auto-detect (e.g. v0.1.0)" autocomplete="off" />
+          </div>
+          <div class="plan-field-hint" id="plan-version-hint">Leave blank to infer from plan header or auto-increment the next semver.</div>
+        </div>
+
+        <div class="plan-section">
+          <div class="defaults-group-title">3. Software Architect Model</div>
+          <div class="plan-model-grid">
+            <label class="plan-model-field">
+              <span>Provider</span>
+              <select id="plan-sel-provider" class="pr-select" title="Software Architect Provider"></select>
+            </label>
+            <label class="plan-model-field">
+              <span>Model</span>
+              <select id="plan-sel-model" class="pr-select" title="Software Architect Model"></select>
+            </label>
+            <label class="plan-model-field">
+              <span>Thinking</span>
+              <select id="plan-sel-thinking" class="pr-select" title="Software Architect Thinking"></select>
+            </label>
+          </div>
+        </div>
+
+        <div class="plan-section" id="plan-run-section" style="display:none;">
+          <div class="defaults-group-title">Run Status</div>
+          <div id="plan-run-status"></div>
+        </div>
+      </div>
+      <div class="defaults-footer">
+        <div class="defaults-status" id="plan-upload-status"></div>
+        <div class="defaults-footer-actions">
+          <button id="btn-plan-stop" class="btn-danger" type="button" style="display:none;">Stop</button>
+          <button id="btn-plan-submit" class="btn-primary" type="button" disabled>🚀 Generate Spec &amp; Open PR</button>
+        </div>
       </div>
     </aside>
 

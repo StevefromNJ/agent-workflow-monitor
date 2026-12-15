@@ -2929,5 +2929,101 @@ test("Token & Cost Telemetry renders in usage strip and Overseer strip/drawer", 
   assert.match(doc.getElementById("overseer-drawer-body").innerHTML, /2 \/ 6 turns/);
 });
 
+test("Upload Plan drawer lets user pick plan.md + provider/model/thinking and posts to /api/plan/upload", async () => {
+  const uploadedPayloads = [];
+  const { doc, flush } = createMockRuntime({}, async ({ url, method, body }) => {
+    if (url.startsWith("/api/plan/status")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          project: "twom",
+          available: true,
+          suggested_version: "v0.2.4",
+          defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+          busy: false,
+          run: null,
+        }),
+      };
+    }
+    if (url === "/api/plan/upload" && method === "POST") {
+      uploadedPayloads.push(body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          project: "twom",
+          available: true,
+          suggested_version: "v0.2.4",
+          defaults: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+          busy: true,
+          run: {
+            id: "plan-v0.2.4-1",
+            status: "running",
+            filename: body.filename,
+            version: body.version || "v0.2.4",
+            branch: `${body.version || "v0.2.4"}-spec`,
+            provider: body.provider,
+            model: body.model,
+            thinking: body.thinking,
+            log_tail: "Starting Software Architect...",
+          },
+        }),
+      };
+    }
+    return undefined;
+  });
+  await flush();
+
+  const btnOpen = doc.getElementById("btn-upload-plan");
+  const drawer = doc.getElementById("plan-upload-drawer");
+  assert.ok(btnOpen, "Upload Plan button exists in topbar");
+  assert.ok(drawer.classList.contains("collapsed"), "drawer starts collapsed");
+
+  btnOpen.click();
+  await flush();
+  assert.ok(!drawer.classList.contains("collapsed"), "drawer opens on click");
+
+  const provSel = doc.getElementById("plan-sel-provider");
+  const modSel = doc.getElementById("plan-sel-model");
+  const thinkSel = doc.getElementById("plan-sel-thinking");
+  assert.match(provSel.innerHTML, /antigravity/);
+  assert.match(provSel.innerHTML, /openai-codex/);
+
+  // Switch provider -> cascades model selection
+  provSel.value = "openai-codex";
+  provSel.dispatchEvent({ type: "change" });
+  thinkSel.value = "medium";
+  thinkSel.dispatchEvent({ type: "change" });
+
+  // Simulate choosing plan.md
+  const fileInput = doc.getElementById("plan-file-input");
+  fileInput.files = [
+    {
+      name: "plan.md",
+      size: 42,
+      text: async () => "# My Plan\nAdd skill tree.\n",
+    },
+  ];
+  fileInput.dispatchEvent({ type: "change" });
+  await flush();
+
+  const submitBtn = doc.getElementById("btn-plan-submit");
+  assert.equal(submitBtn.disabled, false, "submit button enables once plan.md is loaded");
+
+  doc.getElementById("plan-version-input").value = "v0.2.4";
+  submitBtn.click();
+  await flush();
+
+  assert.equal(uploadedPayloads.length, 1);
+  assert.equal(uploadedPayloads[0].filename, "plan.md");
+  assert.equal(uploadedPayloads[0].version, "v0.2.4");
+  assert.equal(uploadedPayloads[0].provider, "openai-codex");
+  assert.equal(uploadedPayloads[0].thinking, "medium");
+  assert.match(uploadedPayloads[0].content, /Add skill tree/);
+  assert.match(doc.getElementById("plan-run-status").innerHTML, /v0\.2\.4-spec/);
+  assert.match(doc.getElementById("plan-run-status").innerHTML, /running/);
+});
+
 
 
