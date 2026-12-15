@@ -92,6 +92,9 @@
     <!-- GitHub Spec PR Watcher & Autonomous Pipeline Launcher -->
     <section class="pr-launch-bar" id="pr-launch-bar" style="display:none;"></section>
 
+    <!-- External Pipeline Observer (Overseer — sits outside the pipeline DAG) -->
+    <section class="overseer-strip" id="overseer-strip" style="display:none;" aria-label="Overseer Pipeline Observer"></section>
+
     <!-- Main Workspace: Delegation Full-Canvas 3D Studio + Floating Glass HUD / Classic DAG + Inspector Drawer -->
     <main class="workspace">
       <section class="canvas-pane">
@@ -255,6 +258,20 @@
           <button id="btn-defaults-reset" class="btn-secondary" type="button" title="Clear persisted user defaults and revert to built-in repo defaults">Reset to Built-in</button>
           <button id="btn-defaults-save" class="btn-primary" type="button" title="Save and persist default models across restarts">Save Defaults</button>
         </div>
+      </div>
+    </aside>
+
+    <!-- Overseer Slide-Over Drawer (External Control-Plane Observer) -->
+    <aside class="overseer-drawer collapsed" id="overseer-drawer" aria-label="Overseer Observer">
+      <div class="defaults-header">
+        <div>
+          <div class="defaults-title">👁 Overseer — External Pipeline Observer</div>
+          <div class="defaults-sub" id="overseer-drawer-sub">Sits outside the pipeline · control-plane only · escalates beyond control-plane</div>
+        </div>
+        <button id="btn-overseer-close" class="btn-icon" type="button" title="Close Overseer Drawer">&times;</button>
+      </div>
+      <div class="overseer-drawer-body" id="overseer-drawer-body">
+        <div class="empty-state">Select a project/version to inspect Overseer telemetry.</div>
       </div>
     </aside>
 

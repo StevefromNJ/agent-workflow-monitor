@@ -15,6 +15,8 @@
     { key: "designer", label: "Designer" },
     { key: "art-reviewer", label: "Art Reviewer" },
     { key: "code-reviewer", label: "Code Reviewer" },
+    { key: "overseer", label: "Overseer" },
+    { key: "overseer-remediator", label: "Overseer Remediator (Escalation)" },
   ];
 
   const state = {
@@ -54,6 +56,10 @@
     filesFilter: "",
     filesStatusText: "",
     filesStatusKind: "",
+    overseerOpen: false,
+    overseerBusy: false,
+    overseerFeedback: "",
+    overseerFeedbackType: "",
     pipelineViewMode: "delegation",
     delegRailTab: "activity",
     glassHudTab: "active",
@@ -130,6 +136,11 @@
     mobileNav: document.getElementById("mobile-nav"),
     usageStrip: document.getElementById("usage-strip"),
     prLaunchBar: document.getElementById("pr-launch-bar"),
+    overseerStrip: document.getElementById("overseer-strip"),
+    overseerDrawer: document.getElementById("overseer-drawer"),
+    overseerDrawerSub: document.getElementById("overseer-drawer-sub"),
+    overseerDrawerBody: document.getElementById("overseer-drawer-body"),
+    btnOverseerClose: document.getElementById("btn-overseer-close"),
     hubWatchdog: document.getElementById("hub-watchdog"),
     hubActive: document.getElementById("hub-active"),
     hubWin: document.getElementById("hub-win"),
@@ -611,6 +622,10 @@
       title: "Review Gates",
       roles: ["art-reviewer", "code-reviewer"],
     },
+    {
+      title: "External Observer",
+      roles: ["overseer", "overseer-remediator"],
+    },
   ];
 
   function initDefaultsDraftFromCatalog() {
@@ -740,6 +755,7 @@
     if (state.defaultsOpen) {
       if (state.pmChatOpen) setPmChatOpen(false);
       if (state.filesOpen) setFilesDrawerOpen(false);
+      if (state.overseerOpen) setOverseerDrawerOpen(false);
       state.defaultsDirty = false;
       state.defaultsStatusText = "";
       state.defaultsStatusKind = "";
@@ -965,11 +981,299 @@
     if (state.filesOpen) {
       if (state.pmChatOpen) setPmChatOpen(false);
       if (state.defaultsOpen) setDefaultsDrawerOpen(false);
+      if (state.overseerOpen) setOverseerDrawerOpen(false);
       state.filesStatusText = "";
       state.filesStatusKind = "";
       renderSharedFilesDrawer();
       fetchSharedFiles();
     }
+  }
+
+  function setOverseerDrawerOpen(open) {
+    state.overseerOpen = Boolean(open);
+    if (!els.overseerDrawer) return;
+    els.overseerDrawer.classList.toggle("collapsed", !state.overseerOpen);
+    if (state.overseerOpen) {
+      if (state.pmChatOpen) setPmChatOpen(false);
+      if (state.defaultsOpen) setDefaultsDrawerOpen(false);
+      if (state.filesOpen) setFilesDrawerOpen(false);
+      if (state.data) renderOverseerDrawer(state.data);
+    }
+  }
+
+  async function triggerOverseerAction(action, extra = {}) {
+    if (state.overseerBusy || !state.data) return;
+    const proj = state.data.project || {};
+    const version = extra.version || proj.version || state.version || "";
+    if (!version || version === "default") {
+      state.overseerFeedback = "No active PR version selected for Overseer.";
+      state.overseerFeedbackType = "err";
+      renderOverseerStrip(state.data);
+      if (state.overseerOpen) renderOverseerDrawer(state.data);
+      return;
+    }
+    state.overseerBusy = true;
+    state.overseerFeedback = `Running Overseer action (${action})...`;
+    state.overseerFeedbackType = "";
+    renderOverseerStrip(state.data);
+    if (state.overseerOpen) renderOverseerDrawer(state.data);
+    try {
+      const res = await fetch("/api/overseer/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify({
+          project: proj.id || state.projectId,
+          version,
+          action,
+          pr_number: extra.pr_number ?? null,
+          branch: extra.branch || "",
+          reason: extra.reason || "",
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        state.overseerFeedback = data.error || `Overseer ${action} failed (HTTP ${res.status})`;
+        state.overseerFeedbackType = "err";
+      } else {
+        state.overseerFeedback =
+          action === "wake"
+            ? `Overseer awoken for ${version}.`
+            : action === "sleep"
+              ? `Overseer put to sleep for ${version}.`
+              : action === "check"
+                ? `Overseer inspection turn started for ${version}.`
+                : action === "stop"
+                  ? `Stopped active Overseer turn for ${version}.`
+                  : `Overseer state reset for ${version}.`;
+        state.overseerFeedbackType = "ok";
+      }
+      await fetchState({ background: true });
+    } catch (err) {
+      state.overseerFeedback = `Overseer ${action} error: ${err && err.message ? err.message : String(err)}`;
+      state.overseerFeedbackType = "err";
+    } finally {
+      state.overseerBusy = false;
+      if (state.data) {
+        renderOverseerStrip(state.data);
+        if (state.overseerOpen) renderOverseerDrawer(state.data);
+      }
+    }
+  }
+
+  function _overseerVisualState(ov) {
+    const raw = String((ov && ov.status) || "sleeping").toLowerCase();
+    const verdict = String((ov && ov.last_verdict) || "").toUpperCase();
+    if (raw === "intervening" || (ov && ov.busy)) {
+      return { cls: "intervening", label: "INTERVENING" };
+    }
+    if (raw === "awake" && verdict === "ESCALATED") {
+      return { cls: "escalated", label: "AWAKE · ESCALATED" };
+    }
+    if (raw === "awake") {
+      return { cls: "awake", label: "AWAKE · WATCHING" };
+    }
+    return { cls: "sleeping", label: "SLEEPING" };
+  }
+
+  function renderOverseerStrip(d) {
+    if (!els.overseerStrip) return;
+    const proj = (d && d.project) || {};
+    const ov = (d && d.overseer) || null;
+    if (!ov || proj.local_cloned === false) {
+      els.overseerStrip.style.display = "none";
+      return;
+    }
+    const ver = proj.version || ov.version || "";
+    if (!ver || ver === "default") {
+      els.overseerStrip.style.display = "none";
+      return;
+    }
+    els.overseerStrip.style.display = "";
+    const vis = _overseerVisualState(ov);
+    els.overseerStrip.className = `overseer-strip state-${vis.cls}`;
+
+    const isAwake = ov.status === "awake" || ov.status === "intervening" || ov.busy;
+    const isBusy = Boolean(ov.busy || ov.status === "intervening");
+    const mcfg = ov.model_cfg || { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "high" };
+    const modelLabel = formatModelLabel(mcfg.model, mcfg.thinking, mcfg.provider);
+    const prTag = ov.pr_number ? `PR #${ov.pr_number} · ${ver}` : ver;
+    const relDone = Boolean(ov.release_lock_completed);
+    const merged = Boolean(ov.pr_merged_confirmed);
+    const summaryText =
+      state.overseerFeedback ||
+      (isBusy
+        ? `Running turn (${ov.active_trigger || "check"}, ${fmtDuration(ov.elapsed_sec || 0)})...`
+        : ov.last_summary ||
+          (isAwake
+            ? "Watching pipeline outside the DAG (zero tokens while healthy); stays awake until RELEASE-LOCK finishes and PR merges."
+            : ov.slept_reason === "release_lock_completed_and_pr_merged"
+              ? "Asleep — RELEASE-LOCK completed & PR merged."
+              : "Sleeping — wakes automatically when Product Manager grabs a PR."));
+
+    const disabledAttr = state.overseerBusy ? "disabled" : "";
+    const actionBtns = [
+      `<button class="btn-secondary btn-xs" type="button" data-overseer-action="inspect">Inspect</button>`,
+      isBusy
+        ? `<button class="btn-danger btn-xs" type="button" data-overseer-action="stop" ${disabledAttr}>Stop Turn</button>`
+        : `<button class="btn-secondary btn-xs" type="button" data-overseer-action="check" ${disabledAttr}>Check Now</button>`,
+      isAwake
+        ? `<button class="btn-secondary btn-xs" type="button" data-overseer-action="sleep" ${disabledAttr}>Sleep</button>`
+        : `<button class="btn-primary btn-xs" type="button" data-overseer-action="wake" ${disabledAttr}>Wake</button>`,
+    ].join("");
+
+    els.overseerStrip.innerHTML = `
+      <div class="overseer-strip-left">
+        <span class="overseer-dot ${esc(vis.cls)}"></span>
+        <span class="overseer-title">👁 Overseer</span>
+        <span class="overseer-pill ${esc(vis.cls)}">${esc(vis.label)}</span>
+        <span class="overseer-gate-chip" title="External observer target">${esc(prTag)}</span>
+        <span class="overseer-gate-chip ${relDone ? "done" : ""}" title="Sleep Gate 1: RELEASE-LOCK stage finished">${relDone ? "✓" : "○"} Release Lock</span>
+        <span class="overseer-gate-chip ${merged ? "done" : ""}" title="Sleep Gate 2: GitHub PR confirmed merged">${merged ? "✓" : "○"} PR Merged</span>
+      </div>
+      <div class="overseer-strip-mid">
+        <span class="overseer-model-chip" title="Overseer control-plane model">${esc(modelLabel)}</span>
+        <span class="overseer-summary-text" title="${esc(summaryText)}">${esc(summaryText)}</span>
+      </div>
+      <div class="overseer-strip-actions">
+        ${actionBtns}
+      </div>
+    `;
+
+    els.overseerStrip.querySelectorAll("[data-overseer-action]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.dataset.overseerAction;
+        if (act === "inspect") {
+          setOverseerDrawerOpen(true);
+          return;
+        }
+        const matchPr = (state.githubPrs || []).find((p) => p.version === ver);
+        triggerOverseerAction(act, {
+          version: ver,
+          pr_number: ov.pr_number || (matchPr ? matchPr.number : null),
+          branch: ov.branch || (matchPr ? matchPr.branch : `${ver}-spec`),
+        });
+      });
+    });
+  }
+
+  function renderOverseerDrawer(d) {
+    if (!els.overseerDrawerBody || !d) return;
+    const proj = d.project || {};
+    const ver = proj.version || "";
+    const ov = d.overseer || {};
+    const vis = _overseerVisualState(ov);
+    const isAwake = ov.status === "awake" || ov.status === "intervening" || ov.busy;
+    const isBusy = Boolean(ov.busy || ov.status === "intervening");
+    const disabledAttr = state.overseerBusy ? "disabled" : "";
+    const matchPr = (state.githubPrs || []).find((p) => p.version === ver) || null;
+
+    if (els.overseerDrawerSub) {
+      els.overseerDrawerSub.textContent = `${proj.display_name || proj.name || ""} · ${ver || "No version"} · External Control-Plane Observer`;
+    }
+
+    const journal = Array.isArray(ov.journal) ? ov.journal : [];
+    const journalHtml = journal.length
+      ? journal
+          .map((item) => {
+            const kind = String(item.type || "event").toUpperCase();
+            const verdict = item.verdict ? ` · ${item.verdict}` : "";
+            const modelStr = item.model ? `<span>${esc(item.model)}</span>` : "";
+            const tailHtml = item.output_tail
+              ? `<pre class="overseer-live-log">${esc(item.output_tail)}</pre>`
+              : "";
+            return `
+              <div class="overseer-journal-item">
+                <div class="overseer-journal-head">
+                  <strong>${esc(kind)}${esc(verdict)}${item.trigger ? ` (${esc(item.trigger)})` : ""}</strong>
+                  <span>${esc(item.utc || "")}</span>
+                </div>
+                ${modelStr ? `<div class="overseer-journal-head">${modelStr}</div>` : ""}
+                <div>${esc(item.summary || "")}</div>
+                ${tailHtml}
+              </div>
+            `;
+          })
+          .join("")
+      : `<div class="empty-state">No Overseer observations recorded yet for ${esc(ver || "this version")}.</div>`;
+
+    const ovRolePicker = buildRolePickerHtml(matchPr, { key: "overseer", label: "Overseer (Control-Plane)" });
+    const remRolePicker = buildRolePickerHtml(matchPr, { key: "overseer-remediator", label: "Escalation Remediator" });
+
+    els.overseerDrawerBody.innerHTML = `
+      <div class="overseer-card">
+        <div class="overseer-card-title">Observer Status &amp; Sleep Gate</div>
+        <div class="overseer-strip-left">
+          <span class="overseer-dot ${esc(vis.cls)}"></span>
+          <span class="overseer-pill ${esc(vis.cls)}">${esc(vis.label)}</span>
+          <span class="overseer-gate-chip ${ov.release_lock_completed ? "done" : ""}">${ov.release_lock_completed ? "✓" : "○"} RELEASE-LOCK Finished</span>
+          <span class="overseer-gate-chip ${ov.pr_merged_confirmed ? "done" : ""}">${ov.pr_merged_confirmed ? "✓" : "○"} PR Merged on GitHub</span>
+        </div>
+        <div class="overseer-meta-grid">
+          <div><strong>Version / PR:</strong> ${esc(ver || "--")}${ov.pr_number ? ` (PR #${esc(ov.pr_number)})` : ""}</div>
+          <div><strong>Last Verdict:</strong> ${esc(ov.last_verdict || "--")}</div>
+          <div><strong>Awoken:</strong> ${esc(ov.woken_utc || "--")}</div>
+          <div><strong>Last Heartbeat:</strong> ${esc(ov.last_heartbeat_utc || "--")}</div>
+          <div><strong>Turns / Interventions:</strong> ${esc(ov.turn_count || 0)} / ${esc(ov.intervention_count || 0)}</div>
+          <div><strong>Higher-Model Delegations:</strong> ${esc(ov.delegation_count || 0)}</div>
+        </div>
+        <div class="overseer-strip-actions">
+          ${
+            isBusy
+              ? `<button class="btn-danger btn-xs" type="button" data-overseer-drawer-act="stop" ${disabledAttr}>Stop Turn</button>`
+              : `<button class="btn-primary btn-xs" type="button" data-overseer-drawer-act="check" ${disabledAttr}>Check Now</button>`
+          }
+          ${
+            isAwake
+              ? `<button class="btn-secondary btn-xs" type="button" data-overseer-drawer-act="sleep" ${disabledAttr}>Sleep</button>`
+              : `<button class="btn-secondary btn-xs" type="button" data-overseer-drawer-act="wake" ${disabledAttr}>Wake</button>`
+          }
+          <button class="btn-secondary btn-xs" type="button" data-overseer-drawer-act="reset" ${disabledAttr}>Reset Journal</button>
+        </div>
+        ${state.overseerFeedback ? `<div class="defaults-status ${esc(state.overseerFeedbackType || "")}">${esc(state.overseerFeedback)}</div>` : ""}
+      </div>
+
+      <div class="overseer-card" id="overseer-model-pickers">
+        <div class="overseer-card-title">Model Routing (Per-Run Override)</div>
+        ${ovRolePicker}
+        ${remRolePicker}
+      </div>
+
+      ${
+        ov.live_output
+          ? `<div class="overseer-card">
+               <div class="overseer-card-title">Live Turn Output (${esc(ov.active_trigger || "check")})</div>
+               <pre class="overseer-live-log">${esc(ov.live_output)}</pre>
+             </div>`
+          : ""
+      }
+
+      <div class="overseer-card">
+        <div class="overseer-card-title">Authority Boundaries</div>
+        <div style="font-size:12px;color:var(--text-dim);line-height:1.45;">
+          <strong>Control-Plane Only:</strong> Observes pipeline state, logs, and watchdog alerts; recovers stalled stages/handoffs and dead watchdogs.<br/>
+          <strong>Escalation Rule:</strong> Never edits specs, code, art, or git history directly — spawns a separate agent with the <em>Escalation Remediator</em> model for infra/merge/remediation blockers.
+        </div>
+      </div>
+
+      <div class="overseer-card">
+        <div class="overseer-card-title">Observation &amp; Intervention Journal</div>
+        <div class="overseer-journal-list">${journalHtml}</div>
+      </div>
+    `;
+
+    const modelBox = els.overseerDrawerBody.querySelector("#overseer-model-pickers");
+    if (modelBox && ver) {
+      bindModelSelectContainer(modelBox, ver);
+    }
+    els.overseerDrawerBody.querySelectorAll("[data-overseer-drawer-act]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        triggerOverseerAction(btn.dataset.overseerDrawerAct, {
+          version: ver,
+          pr_number: ov.pr_number || (matchPr ? matchPr.number : null),
+          branch: ov.branch || (matchPr ? matchPr.branch : `${ver}-spec`),
+        });
+      });
+    });
   }
 
   async function fetchGithubPrs(forceRefresh = false) {
@@ -2662,6 +2966,8 @@
 
     if (!isUserEditingSelect()) {
       renderPrLaunchBar();
+      renderOverseerStrip(d);
+      if (state.overseerOpen) renderOverseerDrawer(d);
       renderDelegationView(d);
       renderDAG(d);
       renderInspector(d);
@@ -4185,6 +4491,10 @@
         window.scrollTo({ top: 0, behavior: "smooth" });
       });
     });
+  }
+
+  if (els.btnOverseerClose) {
+    els.btnOverseerClose.addEventListener("click", () => setOverseerDrawerOpen(false));
   }
 
   if (els.pipelineViewSwitch) {

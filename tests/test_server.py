@@ -3954,6 +3954,162 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
                 finally:
                     server._MODELS_CACHE = prev_cache
 
+    def test_overseer_lifecycle_wake_on_pm_grab_stay_awake_on_failure_and_sleep_only_on_release_and_merge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "demo-proj"
+            (repo / "tools" / "orchestrator").mkdir(parents=True)
+            orch_dir = repo / "Saved" / "Logs" / "orchestrator"
+            ver_dir = orch_dir / "v0.9.0"
+            ver_dir.mkdir(parents=True)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+
+            # Minimal stub pipeline.py so start_pipeline_run succeeds immediately
+            stub_pipe = repo / "tools" / "orchestrator" / "pipeline.py"
+            stub_pipe.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+
+            # 1. Verify default models: Overseer = DeepSeek V4.1 Flash (opencode-go/deepseek-v4.1-flash), Remediator = higher-capable
+            with mock.patch.dict(os.environ, {"WORKFLOW_DEFAULT_MODELS_FILE": str(root / "no-defaults.json")}, clear=False):
+                ov_cfg, rem_cfg = server._resolve_overseer_models(repo, orch_dir, "v0.9.0")
+                self.assertEqual(ov_cfg, {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"})
+                self.assertEqual(rem_cfg, {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"})
+
+                # 2. Starts sleeping before PM grabs a PR
+                snap0 = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
+                self.assertEqual(snap0["status"], "sleeping")
+
+                # 3. Starting pipeline (PM grabs PR #42) wakes Overseer automatically
+                st_code, start_resp = server.start_pipeline_run(
+                    project_dir=repo,
+                    orch_dir=orch_dir,
+                    version="v0.9.0",
+                    branch="v0.9.0-spec",
+                    pr_number=42,
+                    head_sha="abc1234",
+                    overrides={},
+                )
+                self.assertEqual(st_code, server.HTTPStatus.OK)
+                self.assertTrue(start_resp["started"])
+
+                snap_awake = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
+                self.assertEqual(snap_awake["status"], "awake")
+                self.assertEqual(snap_awake["pr_number"], 42)
+                self.assertEqual(snap_awake["woken_reason"], "product_manager_pr_grab")
+                self.assertEqual(snap_awake["journal"][0]["type"], "wake")
+
+                # 4. Stage failure keeps Overseer AWAKE and triggers deterministic anomaly detection
+                cfg = server.MonitorConfig([repo], [])
+                failed_state = {
+                    "nodes": [
+                        {"id": "PRODUCT-MANAGER", "status": "completed", "runs": [{"run_id": "pm1"}]},
+                        {
+                            "id": "SOFTWARE-ARCHITECT",
+                            "status": "failed",
+                            "exit_reason": "non_zero_exit",
+                            "output_truncated": False,
+                            "stopped_by_user": False,
+                            "runs": [{"run_id": "sa1", "exit_code": 1}],
+                        },
+                        {"id": "RELEASE-LOCK", "status": "blocked", "runs": []},
+                    ],
+                    "automation": {"stages": {}},
+                    "watchdog_health": {"healthy": True},
+                    "alerts": [],
+                    "pipeline_state": {"stages": {"RELEASE-LOCK": {"status": "pending"}}},
+                }
+                with mock.patch.object(server, "collect_state", return_value=failed_state):
+                    evs = server.tick_overseer_watchers(cfg, now_ts=1000.0, spawn_turns=False)
+                self.assertTrue(any(e["event"] == "anomaly_turn" for e in evs))
+                anom_ev = next(e for e in evs if e["event"] == "anomaly_turn")
+                self.assertEqual(anom_ev["trigger"], "anomaly:stage_failed")
+                snap_after_fail = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
+                self.assertEqual(snap_after_fail["status"], "awake")
+                self.assertFalse(snap_after_fail["release_lock_completed"])
+                self.assertFalse(snap_after_fail["pr_merged_confirmed"])
+
+                # 5. RELEASE-LOCK finished BUT GitHub PR NOT merged yet -> MUST STAY AWAKE & raise release_waiting_merge
+                rel_done_state = {
+                    "nodes": [
+                        {"id": "PRODUCT-MANAGER", "status": "completed", "runs": [{"run_id": "pm1"}]},
+                        {"id": "RELEASE-LOCK", "status": "completed", "runs": [{"run_id": "rel1"}]},
+                    ],
+                    "automation": {"stages": {}},
+                    "watchdog_health": {"healthy": True},
+                    "alerts": [],
+                    "pipeline_state": {"stages": {"RELEASE-LOCK": {"status": "completed"}}},
+                }
+                with mock.patch.object(server, "collect_state", return_value=rel_done_state), \
+                     mock.patch.object(
+                         server,
+                         "_check_pr_merged_status",
+                         return_value={"checked": True, "merged": False, "state": "OPEN", "pr_number": 42},
+                     ):
+                    evs_wait = server.tick_overseer_watchers(cfg, now_ts=2000.0, spawn_turns=False)
+                self.assertTrue(any(e["event"] == "anomaly_turn" and e["trigger"] == "anomaly:release_waiting_merge" for e in evs_wait))
+                snap_wait = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
+                self.assertEqual(snap_wait["status"], "awake")
+                self.assertTrue(snap_wait["release_lock_completed"])
+                self.assertFalse(snap_wait["pr_merged_confirmed"])
+
+                # 6. RELEASE-LOCK finished AND GitHub PR confirmed MERGED -> Overseer goes to SLEEP!
+                with mock.patch.object(server, "collect_state", return_value=rel_done_state), \
+                     mock.patch.object(
+                         server,
+                         "_check_pr_merged_status",
+                         return_value={"checked": True, "merged": True, "state": "MERGED", "pr_number": 42, "merged_at": "2026-12-14T20:00:00Z"},
+                     ):
+                    evs_sleep = server.tick_overseer_watchers(cfg, now_ts=2100.0, spawn_turns=False)
+                self.assertTrue(any(e["event"] == "sleep" for e in evs_sleep))
+                snap_slept = server.get_overseer_snapshot("demo-proj", repo, orch_dir, "v0.9.0")
+                self.assertEqual(snap_slept["status"], "sleeping")
+                self.assertEqual(snap_slept["slept_reason"], "release_lock_completed_and_pr_merged")
+                self.assertTrue(snap_slept["release_lock_completed"])
+                self.assertTrue(snap_slept["pr_merged_confirmed"])
+
+                # 7. Verdict parser & HTTP endpoints (/api/overseer and /api/overseer/action)
+                v1, s1 = server._parse_overseer_verdict(
+                    "### Overseer Report\n- **Verdict:** `DELEGATED`\n- **Observation:** Spawned higher-capable agent for merge conflict."
+                )
+                self.assertEqual(v1, "DELEGATED")
+                self.assertIn("merge conflict", s1)
+
+                prev_cfg = server.WorkflowHandler.config
+                server.WorkflowHandler.config = cfg
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.WorkflowHandler)
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                try:
+                    base = f"http://127.0.0.1:{port}"
+                    index_html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+                    csrf = re.search(r'<meta name="csrf-token" content="([^"]+)"', index_html).group(1)
+
+                    ov_get = json.loads(
+                        urllib.request.urlopen(f"{base}/api/overseer?project=demo-proj&version=v0.9.0").read().decode("utf-8")
+                    )
+                    self.assertEqual(ov_get["status"], "sleeping")
+
+                    req_wake = urllib.request.Request(
+                        f"{base}/api/overseer/action",
+                        data=json.dumps({"project": "demo-proj", "version": "v0.9.0", "action": "wake", "pr_number": 42}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": csrf},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_wake) as resp:
+                        body_wake = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(body_wake["ok"])
+                    self.assertEqual(body_wake["overseer"]["status"], "awake")
+
+                    st_get = json.loads(
+                        urllib.request.urlopen(f"{base}/api/state?project=demo-proj&version=v0.9.0&refresh=1").read().decode("utf-8")
+                    )
+                    self.assertEqual(st_get["overseer"]["status"], "awake")
+                    self.assertEqual(st_get["overseer"]["model_cfg"]["model"], "deepseek-v4.1-flash")
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+                    server.WorkflowHandler.config = prev_cfg
+
 
 if __name__ == "__main__":
     unittest.main()

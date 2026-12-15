@@ -1334,7 +1334,9 @@ test("Default Models drawer opens, updates provider/model options, persists defa
   assert.ok(!drawer.classList.contains("collapsed"), "Default Models drawer should open on button click");
 
   const body = doc.getElementById("defaults-drawer-body");
-  assert.equal(body.querySelectorAll(".defaults-role-row").length, 11, "Expected all 11 pipeline roles in Default Models drawer");
+  assert.equal(body.querySelectorAll(".defaults-role-row").length, 13, "Expected all 13 roles (11 pipeline + 2 Overseer external observer) in Default Models drawer");
+  assert.ok(body.querySelector('.defaults-role-row[data-default-role="overseer"]'), "Expected overseer row in Default Models drawer");
+  assert.ok(body.querySelector('.defaults-role-row[data-default-role="overseer-remediator"]'), "Expected overseer-remediator row in Default Models drawer");
 
   // Switch pm-cold-review default provider to openai-codex and verify model select updates
   const pmColdRow = body.querySelector('.defaults-role-row[data-default-role="pm-cold-review"]');
@@ -2441,6 +2443,129 @@ test("Every provider/model/thinking selector is strictly limited to /models cata
   assert.deepEqual(optVals(doc.getElementById("pm-sel-provider")), ["antigravity", "opencode-go"]);
   assert.deepEqual(optVals(doc.getElementById("pm-sel-model")), ["gemini-4-neon"]);
   assert.deepEqual(optVals(doc.getElementById("pm-sel-thinking")), ["low", "medium", "high", "xhigh"]);
+});
+
+test("Overseer sits outside the pipeline DAG, renders wake/sleep gates and model pickers, and dispatches /api/overseer/action", async () => {
+  const overseerState = {
+    status: "awake",
+    project_id: "the-winds-of-murim",
+    version: "v0.2.0",
+    pr_number: 42,
+    branch: "v0.2.0-spec",
+    woken_utc: "2026-12-14T18:00:00Z",
+    woken_reason: "product_manager_pr_grab",
+    slept_utc: null,
+    slept_reason: "",
+    last_heartbeat_utc: "2026-12-14T18:05:00Z",
+    last_turn_utc: "2026-12-14T18:02:00Z",
+    last_verdict: "HEALTHY",
+    last_summary: "All active stages progressing normally; zero interventions required.",
+    turn_count: 1,
+    intervention_count: 0,
+    delegation_count: 0,
+    busy: false,
+    elapsed_sec: 0,
+    live_output: "",
+    release_lock_completed: false,
+    pr_merged_confirmed: false,
+    model_cfg: { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "high" },
+    remediator_cfg: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+    journal: [
+      {
+        type: "wake",
+        utc: "2026-12-14T18:00:00Z",
+        reason: "product_manager_pr_grab",
+        summary: "Overseer awoken (product_manager_pr_grab) for v0.2.0 PR #42",
+      },
+    ],
+  };
+
+  const modelsCatalog = {
+    models: [
+      { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: true, thinking_levels: ["low", "high", "max"] },
+      { provider: "antigravity", model: "gemini-4-neon", thinking: true, thinking_levels: ["low", "medium", "high", "xhigh"] },
+      { provider: "openai-codex", model: "gpt-6.3-astra", thinking: true, thinking_levels: ["low", "medium", "high", "max"] },
+    ],
+    providers: {
+      "opencode-go": ["deepseek-v4.1-flash"],
+      antigravity: ["gemini-4-neon"],
+      "openai-codex": ["gpt-6.3-astra"],
+    },
+    model_thinking_levels: {
+      "opencode-go/deepseek-v4.1-flash": ["low", "high", "max"],
+      "antigravity/gemini-4-neon": ["low", "medium", "high", "xhigh"],
+      "openai-codex/gpt-6.3-astra": ["low", "medium", "high", "max"],
+    },
+    defaults: {
+      overseer: { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "high" },
+      "overseer-remediator": { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+    },
+    saved_defaults: {},
+  };
+
+  const { doc, apiCalls, flush } = createMockRuntime(
+    { overseer: overseerState },
+    async ({ url, method, body }) => {
+      if (url.startsWith("/api/models")) {
+        return { ok: true, status: 200, json: async () => modelsCatalog };
+      }
+      if (url === "/api/overseer/action" && method === "POST") {
+        if (body.action === "sleep") overseerState.status = "sleeping";
+        if (body.action === "wake") overseerState.status = "awake";
+        return { ok: true, status: 200, json: async () => ({ ok: true, action: body.action, overseer: overseerState }) };
+      }
+      return undefined;
+    }
+  );
+  await flush();
+
+  // 1. External Overseer strip is visible outside the pipeline DAG
+  const strip = doc.getElementById("overseer-strip");
+  assert.notEqual(strip.style.display, "none", "Overseer strip should be visible for active version");
+  assert.match(strip.innerHTML, /AWAKE · WATCHING/);
+  assert.match(strip.innerHTML, /PR #42 · v0\.2\.0/);
+  assert.match(strip.innerHTML, /deepseek-v4\.1-flash/);
+  assert.match(strip.innerHTML, /Release Lock/);
+  assert.match(strip.innerHTML, /PR Merged/);
+
+  // 2. Overseer must NOT appear as a pipeline stage card in Classic DAG
+  const dagCols = doc.getElementById("dag-columns");
+  assert.equal(dagCols.querySelector('[data-id="OVERSEER"]'), null, "Overseer must sit outside the pipeline DAG");
+
+  // 3. Clicking Inspect opens Overseer drawer with journal and model pickers
+  const inspectBtn = strip.querySelector('[data-overseer-action="inspect"]');
+  assert.ok(inspectBtn);
+  inspectBtn.click();
+  await flush();
+  const drawer = doc.getElementById("overseer-drawer");
+  assert.ok(!drawer.classList.contains("collapsed"), "Overseer drawer should open on Inspect click");
+  const drawerBody = doc.getElementById("overseer-drawer-body");
+  assert.match(drawerBody.innerHTML, /product_manager_pr_grab/);
+  assert.match(drawerBody.innerHTML, /Control-Plane Only/);
+  assert.ok(drawerBody.querySelector('.pr-sel-model[data-role="overseer"]'), "Expected overseer model picker in drawer");
+  assert.ok(drawerBody.querySelector('.pr-sel-model[data-role="overseer-remediator"]'), "Expected escalation remediator model picker in drawer");
+
+  // 4. Clicking Check Now posts to /api/overseer/action with CSRF token
+  const checkBtn = strip.querySelector('[data-overseer-action="check"]');
+  assert.ok(checkBtn);
+  checkBtn.click();
+  await flush();
+  const checkCall = apiCalls.find((c) => c.url === "/api/overseer/action" && c.method === "POST" && c.body?.action === "check");
+  assert.ok(checkCall, "Expected POST /api/overseer/action with action=check");
+  assert.equal(checkCall.headers["X-CSRF-Token"], "test-csrf-token");
+
+  // 5. Clicking Sleep posts action=sleep and updates status pill
+  const sleepBtn = strip.querySelector('[data-overseer-action="sleep"]');
+  assert.ok(sleepBtn);
+  sleepBtn.click();
+  await flush();
+  const sleepCall = apiCalls.find((c) => c.url === "/api/overseer/action" && c.method === "POST" && c.body?.action === "sleep");
+  assert.ok(sleepCall, "Expected POST /api/overseer/action with action=sleep");
+  assert.match(strip.innerHTML, /SLEEPING/);
+
+  // Close drawer
+  doc.getElementById("btn-overseer-close").click();
+  assert.ok(drawer.classList.contains("collapsed"));
 });
 
 
