@@ -1019,6 +1019,32 @@ class TestE2EFullPipelineAutonomy(unittest.TestCase):
             _merge_ticket(repo, ver, "ARCH-001", "20261214-010000", "one")
             sha = _merge_ticket(repo, ver, "ARCH-002", "20261214-010200", "two")
 
+            # A failed remediation ticket that was superseded by a merged replacement must not block Stage 1.
+            (ver / "REM1-IMP-OLD-20261214-010300.log").write_text(
+                "=== ORCHESTRATOR CHILD DISPATCH ===\n"
+                "Ticket ID:    REM1-IMP-OLD\n"
+                "Run ID:       REM1-IMP-OLD-20261214-010300-bbbb\n"
+                "Attempt:      1\n"
+                "Role:         implementer\n"
+                f"Branch:       {ver.name}-impl-REM1-IMP-OLD\n"
+                f"Base SHA:     {sha}\n"
+                "Caused By:    REVIEW-DESIGN\n"
+                "Dispatch UTC: 2026-12-14T01:03:00Z\n"
+                "===================================\n"
+                "failed\n"
+                "=== ORCHESTRATOR CHILD EXIT code=1 utc=2026-12-14T01:04:00Z ===\n",
+                encoding="utf-8",
+            )
+            sha = _merge_ticket(repo, ver, "REM1-IMP-NEW", "20261214-010500", "replacement")
+            new_log = ver / "REM1-IMP-NEW-20261214-010500.log"
+            new_log.write_text(
+                new_log.read_text(encoding="utf-8").replace(
+                    "Ticket ID: REM1-IMP-NEW\n",
+                    "Ticket ID: REM1-IMP-NEW\nSupersedes: REM1-IMP-OLD\n",
+                ),
+                encoding="utf-8",
+            )
+
             def by_id():
                 state = server.collect_state(repo, repo.name, [], requested_version=ver.name, fresh=True)
                 return {n["id"]: n for n in state["nodes"]}

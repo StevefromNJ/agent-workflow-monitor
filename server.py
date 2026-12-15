@@ -9949,6 +9949,11 @@ def _collect_state_snapshot(
         nodes = pre_nodes + nodes
         edges = pre_edges + edges
 
+    # Remove superseded dynamic remediation tickets from the active board while preserving audit history.
+    # Run before post-implementation milestone gating so superseded failed tickets do not block Stage 1.
+    nodes, edges, superseded_tickets = _filter_superseded_remediation_tickets(nodes, edges, node_status_map)
+    superseded_ids = {str(s.get("id") or "") for s in superseded_tickets}
+
     # Post-implementation review milestones (adapted dynamically to project capabilities)
     if nodes and spec_tickets and (
         pipeline["has_quality_gates"]
@@ -9961,9 +9966,11 @@ def _collect_state_snapshot(
         if not leaf_ticket_ids:
             leaf_ticket_ids = [spec_tickets[-1]["id"]]
         # Remediation attachment controls layout, not authorization. Every
-        # implementation and fix must be accounted for, even after a reset.
+        # active implementation and fix must be accounted for, even after a reset.
         reset_tickets = set(resets) - pre_exec_ids - set(POST_EXEC_AUTO_START_STAGES)
-        all_impl_done = bool(impl_base_sha and (spec_ids | seen_extra | reset_tickets) <= integrated_ids)
+        all_impl_done = bool(
+            impl_base_sha and ((spec_ids | seen_extra | reset_tickets) - superseded_ids) <= integrated_ids
+        )
         ticket_runs = [runs_by_ticket[tid][-1] for tid in integrated_ids]
         orch_running = node_status_map.get("ORCHESTRATOR") == "running"
         for sid in pre_exec_ids:
@@ -10280,10 +10287,6 @@ def _collect_state_snapshot(
             n["group_index"] = pnode["group_index"]
             n["group_name"] = pnode["group_name"]
             n["parallel"] = pnode["parallel"]
-
-    # Remove superseded dynamic remediation tickets from the active board while preserving audit history
-    nodes, edges, superseded_tickets = _filter_superseded_remediation_tickets(nodes, edges, node_status_map)
-    parent_by_id = {pn["id"]: pn for pn in nodes}
 
     # Attach live gate/verification/review sub-steps to every pipeline stage node
     ticket_nodes_all = [n for n in nodes if n["kind"] == "ticket"]
