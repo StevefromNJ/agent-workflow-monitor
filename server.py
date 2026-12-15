@@ -6672,6 +6672,8 @@ def parse_log_metadata(
     base_sha = find_field(header, "Base SHA") or ""
     caused_by = (find_field(header, "Caused By") or find_field(header, "Parent ID")
                  or find_field(header, "Parent Ticket") or find_field(header, "Attached To") or "")
+    supersedes_raw = find_field(header, "Supersedes") or ""
+    supersedes = _parse_ticket_id_list(supersedes_raw, exclude=ticket_id)
     pid_str = find_field(header, "PID") or ""
 
     role = ""
@@ -6794,6 +6796,7 @@ def parse_log_metadata(
         "base_sha": base_sha,
         "caused_by": caused_by,
         "downstream_owner": find_field(header, "Downstream Owner") or "",
+        "supersedes": supersedes,
         "pid": int(pid_str) if re.fullmatch(r"[0-9]{1,10}", pid_str) else None,
         "dispatch_utc": dispatch_utc,
         "completed_utc": completed_utc,
@@ -7653,6 +7656,153 @@ def parse_ticket_substeps(
         "metrics": metrics,
         "notes": [f"{s['label']}: {s['detail']}" for s in substeps if s["id"] in ("verify", "gates") and s["status"] in ("unknown", "failed")],
     }
+
+
+_TICKET_ID_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_REMEDIATION_WAVE_RE = re.compile(r"^((?:REM\d+|QG-FIX|CR-FIX))-", re.IGNORECASE)
+
+
+def _parse_ticket_id_list(raw: Any, exclude: str = "") -> list[str]:
+    """Parse a comma/whitespace-separated ticket ID list into unique normalized IDs."""
+    items: list[str] = []
+    if isinstance(raw, (list, tuple, set)):
+        tokens = [str(v or "").strip() for v in raw]
+    elif isinstance(raw, str):
+        tokens = [tok.strip("` \t\r\n") for tok in re.split(r"[,;\s]+", raw) if tok.strip()]
+    else:
+        tokens = []
+    excl = str(exclude or "").strip()
+    seen: set[str] = set()
+    for tok in tokens:
+        if not tok or tok == excl or tok in seen:
+            continue
+        if _TICKET_ID_TOKEN_RE.fullmatch(tok):
+            seen.add(tok)
+            items.append(tok)
+    return items
+
+
+def _filter_superseded_remediation_tickets(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    node_status_map: dict[str, str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Remove superseded dynamic remediation tickets from the active board while preserving history.
+
+    A dynamic remediation ticket is considered superseded when it is not running/merged/completed and:
+    1. Another ticket explicitly declares it via `Supersedes:` (dispatch header or active_meta.supersedes), OR
+    2. It is a failed, non-live remediation ticket whose worktree is absent and a later merged remediation
+       ticket in the same wave shares its (role_key, caused_by, downstream_owner, base_sha).
+    """
+    ticket_nodes = [n for n in nodes if n.get("kind") == "ticket" and n.get("id")]
+    by_id = {str(n["id"]): n for n in ticket_nodes}
+
+    explicit_replacers: dict[str, list[str]] = {}
+    for n in ticket_nodes:
+        rid = str(n["id"])
+        declared: list[str] = []
+        act = n.get("active_meta") or {}
+        if isinstance(act, dict):
+            declared.extend(_parse_ticket_id_list(act.get("supersedes"), exclude=rid))
+        declared.extend(_parse_ticket_id_list(n.get("supersedes"), exclude=rid))
+        for r in (n.get("runs") or []):
+            if isinstance(r, dict):
+                declared.extend(_parse_ticket_id_list(r.get("supersedes"), exclude=rid))
+        for target_id in dict.fromkeys(declared):
+            if target_id in by_id:
+                explicit_replacers.setdefault(target_id, []).append(rid)
+
+    def _latest_run_meta(node: dict[str, Any]) -> dict[str, Any]:
+        runs = node.get("runs") or []
+        last = runs[-1] if runs and isinstance(runs[-1], dict) else {}
+        caused = str(last.get("caused_by") or node.get("attached_to") or node.get("parent_id") or "").strip()
+        downstream = str(last.get("downstream_owner") or node.get("downstream_owner") or "").strip()
+        base_sha = str(last.get("base_sha") or "").strip()
+        dispatch_utc = str(last.get("dispatch_utc") or "").strip()
+        completed_utc = str(last.get("completed_utc") or "").strip()
+        return {
+            "caused_by": caused,
+            "downstream_owner": downstream,
+            "base_sha": base_sha,
+            "dispatch_utc": dispatch_utc,
+            "completed_utc": completed_utc,
+            "exit_code": last.get("exit_code"),
+            "rel_path": str(last.get("rel_path") or ""),
+        }
+
+    superseded_map: dict[str, dict[str, Any]] = {}
+    for n in ticket_nodes:
+        tid = str(n["id"])
+        if not _REMEDIATION_TICKET_RE.match(tid):
+            continue
+        if n.get("status") in ("running", "merged", "completed"):
+            continue
+        meta = _latest_run_meta(n)
+
+        replacers = explicit_replacers.get(tid) or []
+        reason = "explicit_supersedes" if replacers else ""
+
+        if not replacers and n.get("status") == "failed" and not n.get("live"):
+            git_info = n.get("git") or {}
+            wt_absent = (git_info.get("worktree_status") == "absent") or not n.get("worktree")
+            wave_m = _REMEDIATION_WAVE_RE.match(tid)
+            role_key = str(n.get("role_key") or "").strip()
+            if (
+                wt_absent
+                and wave_m
+                and role_key
+                and meta["caused_by"]
+                and meta["downstream_owner"]
+                and meta["base_sha"]
+            ):
+                wave_prefix = wave_m.group(1).upper() + "-"
+                inferred: list[str] = []
+                for cand in ticket_nodes:
+                    cid = str(cand["id"])
+                    if cid == tid or not cid.upper().startswith(wave_prefix):
+                        continue
+                    if cand.get("status") not in ("merged", "completed"):
+                        continue
+                    if str(cand.get("role_key") or "").strip() != role_key:
+                        continue
+                    cmeta = _latest_run_meta(cand)
+                    if (
+                        cmeta["caused_by"] == meta["caused_by"]
+                        and cmeta["downstream_owner"] == meta["downstream_owner"]
+                        and cmeta["base_sha"] == meta["base_sha"]
+                        and (not meta["dispatch_utc"] or not cmeta["dispatch_utc"] or cmeta["dispatch_utc"] >= meta["dispatch_utc"])
+                    ):
+                        inferred.append(cid)
+                if inferred:
+                    replacers = inferred
+                    reason = "inferred_split_merged"
+
+        if replacers:
+            superseded_map[tid] = {
+                "id": tid,
+                "superseded_by": replacers,
+                "reason": reason,
+                "status": str(n.get("status") or ""),
+                "role_key": str(n.get("role_key") or ""),
+                "caused_by": meta["caused_by"],
+                "downstream_owner": meta["downstream_owner"],
+                "exit_code": meta["exit_code"],
+                "completed_utc": meta["completed_utc"] or meta["dispatch_utc"],
+                "rel_path": meta["rel_path"],
+            }
+
+    if not superseded_map:
+        return nodes, edges, []
+
+    superseded_ids = set(superseded_map.keys())
+    for sid in superseded_ids:
+        node_status_map.pop(sid, None)
+    filtered_nodes = [n for n in nodes if str(n.get("id") or "") not in superseded_ids]
+    filtered_edges = [
+        e for e in edges
+        if str(e.get("from") or "") not in superseded_ids and str(e.get("to") or "") not in superseded_ids
+    ]
+    return filtered_nodes, filtered_edges, list(superseded_map.values())
 
 
 def _apply_remediation_rollup(ticket_nodes: list[dict[str, Any]]) -> None:
@@ -10106,6 +10256,10 @@ def _collect_state_snapshot(
             n["group_name"] = pnode["group_name"]
             n["parallel"] = pnode["parallel"]
 
+    # Remove superseded dynamic remediation tickets from the active board while preserving audit history
+    nodes, edges, superseded_tickets = _filter_superseded_remediation_tickets(nodes, edges, node_status_map)
+    parent_by_id = {pn["id"]: pn for pn in nodes}
+
     # Attach live gate/verification/review sub-steps to every pipeline stage node
     ticket_nodes_all = [n for n in nodes if n["kind"] == "ticket"]
     for n in nodes:
@@ -10151,6 +10305,16 @@ def _collect_state_snapshot(
         reset_history.append(entry)
         timeline.append({"time": entry["reset_utc"], "type": "reset", "ticket": entry["ticket_id"],
                          "message": f"Reset {entry['ticket_id']} — dispatch {entry['run_id']} removed"})
+    for sup in superseded_tickets:
+        if sup.get("completed_utc"):
+            replacers = ", ".join(sup.get("superseded_by") or [])
+            timeline.append({
+                "time": sup["completed_utc"],
+                "type": "superseded",
+                "ticket": sup["id"],
+                "role": sup.get("role_key", ""),
+                "message": f"{sup['id']} superseded by {replacers}",
+            })
     for r in all_runs:
         if r.get("dispatch_utc"):
             att = f", dispatch #{r['dispatch_number']}" if r.get("dispatch_number") else ""
@@ -10275,6 +10439,7 @@ def _collect_state_snapshot(
         "nodes": nodes,
         "edges": edges,
         "timeline": timeline[:40],
+        "superseded_tickets": superseded_tickets,
         "reset_history": reset_history,
         "historical_merges": historical_merges,
         "previews": previews,

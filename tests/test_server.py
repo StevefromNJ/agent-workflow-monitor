@@ -4455,6 +4455,142 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         # Benign fs_walk timeout should not spam blockers
         self.assertEqual(act["blockers"], [])
 
+    def test_parse_dispatch_log_supersedes_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            orch_dir = Path(tmp) / "Saved" / "Logs" / "orchestrator"
+            ver_dir = orch_dir / "v0.2.2"
+            ver_dir.mkdir(parents=True, exist_ok=True)
+            log_path = ver_dir / "REM1-IMP-LAYOUT-20261215-104331.log"
+            log_path.write_text(
+                "\n".join(
+                    [
+                        "=== ORCHESTRATOR CHILD DISPATCH ===",
+                        "Ticket ID:    REM1-IMP-LAYOUT",
+                        "Run ID:       REM1-IMP-LAYOUT-20261215-104331-0fef",
+                        "Attempt:      1",
+                        "Caused By:    REVIEW-DESIGN",
+                        "Downstream Owner: REM1-TA-WORLD-VISUALS",
+                        "Supersedes:   REM1-IMP-CORE-LAYOUT, REM1-IMP-LEGACY, REM1-IMP-LAYOUT",
+                        "Branch:       v0.2.2-impl-REM1-IMP-LAYOUT",
+                        "Base SHA:     6a34f2c3ed32670a8460894560bd5eb7ea6cc788",
+                        "Dispatch UTC: 2026-12-15T10:43:31Z",
+                        "===================================",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            meta = server.parse_log_metadata(log_path, orch_dir)
+            self.assertEqual(meta["supersedes"], ["REM1-IMP-CORE-LAYOUT", "REM1-IMP-LEGACY"])
+
+    def test_filter_superseded_remediation_tickets_explicit_and_inferred(self) -> None:
+        nodes = [
+            {"id": "REVIEW-DESIGN", "kind": "milestone", "status": "completed"},
+            {"id": "ARCH-001", "kind": "ticket", "status": "failed", "role_key": "implementer", "runs": []},
+            {
+                "id": "REM1-IMP-EXPLICIT-OLD",
+                "kind": "ticket",
+                "status": "failed",
+                "role_key": "implementer",
+                "runs": [{"exit_code": 1, "completed_utc": "2026-12-15T10:00:00Z", "rel_path": "v0.2.2/old.log"}],
+            },
+            {
+                "id": "REM1-IMP-EXPLICIT-NEW",
+                "kind": "ticket",
+                "status": "running",
+                "role_key": "implementer",
+                "runs": [{"supersedes": ["REM1-IMP-EXPLICIT-OLD", "ARCH-001"]}],
+            },
+            {
+                "id": "REM1-IMP-CORE-LAYOUT",
+                "kind": "ticket",
+                "status": "failed",
+                "role_key": "implementer",
+                "attached_to": "REVIEW-DESIGN",
+                "downstream_owner": "REM1-TA-WORLD-VISUALS",
+                "worktree": "",
+                "live": None,
+                "git": {"worktree_status": "absent"},
+                "runs": [
+                    {
+                        "caused_by": "REVIEW-DESIGN",
+                        "downstream_owner": "REM1-TA-WORLD-VISUALS",
+                        "base_sha": "6a34f2c3",
+                        "dispatch_utc": "2026-12-15T10:20:23Z",
+                        "completed_utc": "2026-12-15T10:40:46Z",
+                        "exit_code": -15,
+                        "rel_path": "v0.2.2/REM1-IMP-CORE-LAYOUT.log",
+                    }
+                ],
+            },
+            {
+                "id": "REM1-IMP-LAYOUT",
+                "kind": "ticket",
+                "status": "merged",
+                "role_key": "implementer",
+                "attached_to": "REVIEW-DESIGN",
+                "downstream_owner": "REM1-TA-WORLD-VISUALS",
+                "runs": [
+                    {
+                        "caused_by": "REVIEW-DESIGN",
+                        "downstream_owner": "REM1-TA-WORLD-VISUALS",
+                        "base_sha": "6a34f2c3",
+                        "dispatch_utc": "2026-12-15T10:43:31Z",
+                        "completed_utc": "2026-12-15T11:05:00Z",
+                        "exit_code": 0,
+                    }
+                ],
+            },
+            {
+                "id": "REM1-IMP-UNREPLACED",
+                "kind": "ticket",
+                "status": "failed",
+                "role_key": "implementer",
+                "attached_to": "CODE-REVIEW",
+                "downstream_owner": "",
+                "worktree": "",
+                "live": None,
+                "git": {"worktree_status": "absent"},
+                "runs": [
+                    {
+                        "caused_by": "CODE-REVIEW",
+                        "downstream_owner": "",
+                        "base_sha": "deadbeef",
+                        "dispatch_utc": "2026-12-15T12:00:00Z",
+                        "completed_utc": "2026-12-15T12:10:00Z",
+                        "exit_code": 1,
+                    }
+                ],
+            },
+        ]
+        edges = [
+            {"from": "REVIEW-DESIGN", "to": "REM1-IMP-CORE-LAYOUT"},
+            {"from": "REVIEW-DESIGN", "to": "REM1-IMP-LAYOUT"},
+            {"from": "REM1-IMP-EXPLICIT-OLD", "to": "REM1-IMP-EXPLICIT-NEW"},
+        ]
+        status_map = {n["id"]: n["status"] for n in nodes}
+
+        kept_nodes, kept_edges, superseded = server._filter_superseded_remediation_tickets(nodes, edges, status_map)
+        kept_ids = {n["id"] for n in kept_nodes}
+        sup_by_id = {s["id"]: s for s in superseded}
+
+        self.assertNotIn("REM1-IMP-EXPLICIT-OLD", kept_ids)
+        self.assertNotIn("REM1-IMP-CORE-LAYOUT", kept_ids)
+        self.assertIn("REM1-IMP-EXPLICIT-NEW", kept_ids)
+        self.assertIn("REM1-IMP-LAYOUT", kept_ids)
+        self.assertIn("REM1-IMP-UNREPLACED", kept_ids)
+        # Spec tickets are never hidden even if referenced in Supersedes
+        self.assertIn("ARCH-001", kept_ids)
+
+        self.assertEqual(sup_by_id["REM1-IMP-EXPLICIT-OLD"]["reason"], "explicit_supersedes")
+        self.assertEqual(sup_by_id["REM1-IMP-EXPLICIT-OLD"]["superseded_by"], ["REM1-IMP-EXPLICIT-NEW"])
+        self.assertEqual(sup_by_id["REM1-IMP-CORE-LAYOUT"]["reason"], "inferred_split_merged")
+        self.assertEqual(sup_by_id["REM1-IMP-CORE-LAYOUT"]["superseded_by"], ["REM1-IMP-LAYOUT"])
+
+        self.assertEqual(kept_edges, [{"from": "REVIEW-DESIGN", "to": "REM1-IMP-LAYOUT"}])
+        self.assertNotIn("REM1-IMP-CORE-LAYOUT", status_map)
+        self.assertNotIn("REM1-IMP-EXPLICIT-OLD", status_map)
+
 
 if __name__ == "__main__":
     unittest.main()
