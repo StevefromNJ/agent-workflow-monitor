@@ -369,3 +369,53 @@ class OverseerTests(unittest.TestCase):
         self.assertTrue(res["checked"])
         self.assertFalse(res["merged"])
         self.assertEqual(res["state"], "OPEN")
+
+    def test_overseer_cache_safe_command_compact_delta_prompt_and_win_probe_suppression(self):
+        # 1. Default Overseer config uses low thinking & event-driven zero-token periodic check
+        self.assertEqual(server.FALLBACK_ROLE_DEFAULTS["overseer"]["thinking"], "low")
+        self.assertEqual(server.OVERSEER_PERIODIC_CHECK_SEC, 0.0)
+
+        # 2. _overseer_command emits identical --append-system-prompt + --no-skills + --no-context-files on Turn 1 AND Turn 2+
+        odir = server._overseer_dir(self.orch, self.version)
+        odir.mkdir(parents=True, exist_ok=True)
+        sess = odir / "session-test.jsonl"
+        ov_cfg = {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "low"}
+        rem_cfg = {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"}
+        st = server._read_overseer_state(self.orch, self.version)
+        cmd1 = server._overseer_command("demo", self.project, self.orch, self.version, "manual_check", [], {}, {}, st, ov_cfg, rem_cfg, sess, True)
+        cmd2 = server._overseer_command("demo", self.project, self.orch, self.version, "manual_check", [], {}, {}, st, ov_cfg, rem_cfg, sess, False)
+        for cmd in (cmd1, cmd2):
+            self.assertIn("--no-skills", cmd)
+            self.assertIn("--no-context-files", cmd)
+            self.assertIn("--append-system-prompt", cmd)
+        self.assertEqual(
+            cmd1[cmd1.index("--append-system-prompt") + 1],
+            cmd2[cmd2.index("--append-system-prompt") + 1],
+        )
+
+        # 3. Delta prompt collapses clean merged/completed stages into ID lists while preserving active stages
+        state_payload = {
+            "nodes": [
+                {"id": "ARCH-001", "kind": "ticket", "status": "merged", "role_key": "implementer"},
+                {"id": "ARCH-002", "kind": "ticket", "status": "completed", "role_key": "designer"},
+                {"id": "ARCH-003", "kind": "ticket", "status": "running", "role_key": "implementer", "live": {"idle_sec": 12, "elapsed_sec": 300}},
+            ],
+            "alerts": [],
+        }
+        prompt = server._build_overseer_turn_prompt(
+            "demo", self.project, self.orch, self.version, "manual_check", [],
+            state_payload, {}, st, rem_cfg,
+        )
+        self.assertIn('"completed_stages"', prompt)
+        self.assertIn('"ARCH-001"', prompt)
+        self.assertIn('"active_or_pending_stages"', prompt)
+        self.assertIn("AT MOST 1 batched bash command", prompt)
+
+        # 4. Recovered WARN_PROBE_TIMEOUT probe=win_probe is suppressed when win_probe_ok=True postdates alert
+        incidents = server._overseer_watchdog_incidents(
+            ["2026-12-15T10:00:00Z WARN_PROBE_TIMEOUT probe=win_probe ticket=WATCHDOG"],
+            [],
+            self.version,
+            watchdog_status={"updated_utc": "2026-12-15T10:01:00Z", "win_probe_ok": True},
+        )
+        self.assertEqual(incidents, [])

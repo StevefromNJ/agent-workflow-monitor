@@ -4679,6 +4679,162 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
             self.assertEqual(code, server.HTTPStatus.INTERNAL_SERVER_ERROR)
             self.assertIn("timed out", resp["error"].lower())
 
+    def test_antigravity_quota_bars_never_reads_oauth_token_or_calls_cloudcode(self) -> None:
+        server._AGY_LAST_GOOD_BARS = None
+        # 1. When agy CLI is installed and fails, never call urllib.request.urlopen (no direct OAuth fallback)
+        fake_fail = mock.Mock(returncode=1, stdout="", stderr="not logged in")
+        with (
+            mock.patch.object(server, "_find_agy_cli", return_value="/usr/local/bin/agy"),
+            mock.patch.object(server.subprocess, "run", return_value=fake_fail),
+            mock.patch.object(server.urllib.request, "urlopen", side_effect=AssertionError("OAuth fallback must not exist")),
+        ):
+            bars = server._fetch_antigravity_quota_bars()
+        self.assertEqual(len(bars), 1)
+        self.assertEqual(bars[0]["status"], "error")
+        self.assertIn("agy", bars[0]["error"].lower())
+
+        # 2. When agy CLI succeeds then transiently fails, stale-good cache is returned without OAuth calls
+        sample_out = "Gemini Models\tWeekly Limit Remaining\t80%\t2026-12-20T00:00:00Z\n"
+        with (
+            mock.patch.object(server, "_find_agy_cli", return_value="/usr/local/bin/agy"),
+            mock.patch.object(server.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=sample_out, stderr="")),
+        ):
+            ok_bars = server._fetch_antigravity_quota_bars()
+        self.assertEqual(len(ok_bars), 1)
+        with (
+            mock.patch.object(server, "_find_agy_cli", return_value="/usr/local/bin/agy"),
+            mock.patch.object(server.subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 8)),
+            mock.patch.object(server.urllib.request, "urlopen", side_effect=AssertionError("OAuth fallback must not exist")),
+        ):
+            cached_bars = server._fetch_antigravity_quota_bars()
+        self.assertEqual(len(cached_bars), 1)
+        self.assertEqual(cached_bars[0]["status"], "ok")
+        self.assertIn("cached", cached_bars[0]["detail"])
+
+        # 3. When agy CLI is not installed, return empty list cleanly
+        server._AGY_LAST_GOOD_BARS = None
+        with mock.patch.object(server, "_find_agy_cli", return_value=None):
+            self.assertEqual(server._fetch_antigravity_quota_bars(), [])
+
+    def test_collect_token_telemetry_aggregates_workers_overseer_and_pm_chat(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            orch = Path(td)
+            usage_dir = orch / "v0.3.0" / "usage"
+            ov_dir = orch / "v0.3.0" / "overseer"
+            pm_dir = orch / "pm-chat"
+            usage_dir.mkdir(parents=True)
+            ov_dir.mkdir(parents=True)
+            pm_dir.mkdir(parents=True)
+
+            (usage_dir / "ARCH-001-r1.usage.json").write_text(json.dumps({
+                "ticket_id": "ARCH-001", "run_id": "ARCH-001-r1", "provider": "antigravity",
+                "model": "gemini-4-hydrogen", "thinking": "high", "exit_code": 0, "exit_reason": "",
+                "input": 20000, "output": 2000, "cache_read": 80000, "cache_write": 0,
+                "total_tokens": 102000, "cost_usd": 0.12, "max_context_tokens": 50000, "calls": 5, "turns": 5,
+            }), encoding="utf-8")
+            (usage_dir / "ARCH-001-r0.usage.json").write_text(json.dumps({
+                "ticket_id": "ARCH-001", "run_id": "ARCH-001-r0", "provider": "antigravity",
+                "model": "gemini-4-hydrogen", "thinking": "high", "exit_code": -15, "exit_reason": "stall_timeout",
+                "input": 10000, "output": 500, "cache_read": 0, "cache_write": 0,
+                "total_tokens": 10500, "cost_usd": 0.03, "max_context_tokens": 10000, "calls": 1, "turns": 1,
+            }), encoding="utf-8")
+            (ov_dir / "session-20261215-010000.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"type": "message", "message": {"role": "user", "content": "turn 1"}}),
+                    json.dumps({"type": "message", "message": {"role": "assistant", "provider": "opencode-go", "model": "deepseek-v4.1-flash",
+                                "usage": {"input": 1000, "output": 200, "cacheRead": 9000, "cacheWrite": 0, "totalTokens": 10200, "cost": {"total": 0.002}}}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            (pm_dir / "session-20261215-010000.jsonl").write_text(
+                "\n".join([
+                    json.dumps({"type": "message", "message": {"role": "user", "content": "hi"}}),
+                    json.dumps({"type": "message", "message": {"role": "assistant", "provider": "antigravity", "model": "gemini-4-neon",
+                                "usage": {"input": 500, "output": 100, "cacheRead": 500, "cacheWrite": 0, "totalTokens": 1100, "cost": {"total": 0.01}}}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            tel = server.collect_token_telemetry(orch, "v0.3.0")
+            self.assertEqual(tel["totals"]["total_tokens"], 123800)
+            self.assertEqual(tel["totals"]["wasted_tokens"], 10500)
+            self.assertAlmostEqual(tel["totals"]["wasted_cost_usd"], 0.03, places=5)
+            self.assertAlmostEqual(tel["totals"]["cost_usd"], 0.162, places=5)
+            self.assertEqual(tel["by_source"]["overseer"]["first_call_cache_hit_pct"], 90.0)
+            self.assertEqual(tel["by_source"]["workers"]["runs"], 2)
+            self.assertEqual(tel["by_source"]["pm_chat"]["total_tokens"], 1100)
+
+    def test_pm_chat_consistent_system_prompt_no_skills_and_session_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            orch = repo / "Saved" / "Logs" / "orchestrator"
+            (repo / "agents").mkdir(parents=True)
+            (repo / "agents" / "product-manager.md").write_text("# PM\n", encoding="utf-8")
+            captured_cmds: list[list[str]] = []
+
+            def fake_popen(cmd, *args, stdout, **kwargs):
+                captured_cmds.append(list(cmd))
+                # create session file on disk so turn 2 detects it
+                if "--session" in cmd:
+                    sp = Path(cmd[cmd.index("--session") + 1])
+                    sp.parent.mkdir(parents=True, exist_ok=True)
+                    sp.write_text('{"type":"session"}\n', encoding="utf-8")
+                stdout.write("PM reply ok\n")
+                return mock.Mock(pid=999991, wait=mock.Mock(return_value=0))
+
+            with (
+                mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(server, "PM_CHAT_SESSION_MAX_TURNS", 2),
+            ):
+                for idx in range(3):
+                    code, _ = server.send_pm_chat_message("pm-proj", repo, orch, f"hello {idx}")
+                    self.assertEqual(code, server.HTTPStatus.OK)
+                    for _ in range(100):
+                        if not server.get_pm_chat_state("pm-proj", repo, orch)["busy"]:
+                            break
+                        time.sleep(0.01)
+
+            self.assertEqual(len(captured_cmds), 3)
+            # Every turn passes --no-skills and identical --append-system-prompt (fixes Turn 2 cache bust & Look-Lock drop)
+            for cmd in captured_cmds:
+                self.assertIn("--no-skills", cmd)
+                self.assertIn("--append-system-prompt", cmd)
+            sys0 = captured_cmds[0][captured_cmds[0].index("--append-system-prompt") + 1]
+            sys1 = captured_cmds[1][captured_cmds[1].index("--append-system-prompt") + 1]
+            self.assertEqual(sys0, sys1)
+            # Turn 3 rotated to a new session after hitting PM_CHAT_SESSION_MAX_TURNS=2
+            sess0 = captured_cmds[0][captured_cmds[0].index("--session") + 1]
+            sess1 = captured_cmds[1][captured_cmds[1].index("--session") + 1]
+            sess2 = captured_cmds[2][captured_cmds[2].index("--session") + 1]
+            self.assertEqual(sess0, sess1)
+            self.assertNotEqual(sess1, sess2)
+            self.assertIn("Prior conversation recap", captured_cmds[2][-1])
+
+    def test_audit_run_concurrency_guard_blocks_duplicate_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "agents").mkdir(parents=True)
+            (repo / "agents" / "art-auditor.md").write_text("# Art Auditor\n", encoding="utf-8")
+            release = threading.Event()
+
+            def slow_wait(timeout=None):
+                release.wait(2)
+                return 0
+
+            with (
+                mock.patch.object(server.shutil, "which", return_value="/usr/bin/pi-profile"),
+                mock.patch.object(server.subprocess, "Popen", return_value=mock.Mock(pid=os.getpid(), wait=slow_wait)),
+                mock.patch.object(server, "pid_alive", return_value=True),
+            ):
+                try:
+                    c1, r1 = server.start_audit_run(repo, None, "art-audit")
+                    self.assertEqual(c1, server.HTTPStatus.OK)
+                    c2, r2 = server.start_audit_run(repo, None, "art-audit")
+                    self.assertEqual(c2, server.HTTPStatus.CONFLICT)
+                finally:
+                    release.set()
+                    time.sleep(0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

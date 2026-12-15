@@ -319,15 +319,32 @@
     }
   }
 
+  function fmtTokens(n) {
+    const v = Number(n || 0);
+    if (!Number.isFinite(v) || v <= 0) return "0";
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+    if (v >= 1_000) return `${(v / 1_000).toFixed(v >= 100_000 ? 0 : 1)}K`;
+    return `${Math.round(v)}`;
+  }
+
+  function fmtUsd(v) {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n <= 0) return "$0.00";
+    if (n < 0.01) return `$${n.toFixed(4)}`;
+    return `$${n.toFixed(2)}`;
+  }
+
   function renderUsageStrip() {
     if (!els.usageStrip) return;
     const u = state.usageData;
-    if (!u || (!(u.providers && u.providers.length) && !(u.system && u.system.length))) {
+    const ts = state.data && state.data.token_summary;
+    const tokTotals = ts && ts.totals && ts.totals.total_tokens > 0 ? ts.totals : null;
+    if (!tokTotals && (!u || (!(u.providers && u.providers.length) && !(u.system && u.system.length)))) {
       els.usageStrip.style.display = "none";
       return;
     }
 
-    const provHtml = (u.providers || [])
+    const provHtml = ((u && u.providers) || [])
       .map((item) => {
         if (item.status !== "ok") {
           return `
@@ -356,7 +373,37 @@
       })
       .join("");
 
-    const sysHtml = (u.system || [])
+    let tokHtml = "";
+    if (tokTotals) {
+      const cachePct = Math.max(0, Math.min(100, Number(tokTotals.cache_hit_pct || 0)));
+      const src = ts.by_source || {};
+      const wkTok = (src.workers && src.workers.total_tokens) || 0;
+      const ovTok = (src.overseer && src.overseer.total_tokens) || 0;
+      const pmTok = (src.pm_chat && src.pm_chat.total_tokens) || 0;
+      const wasteTok = Number(tokTotals.wasted_tokens || 0);
+      const tip = [
+        `Total: ${Number(tokTotals.total_tokens || 0).toLocaleString()} tokens (${fmtUsd(tokTotals.cost_usd)})`,
+        `Uncached in: ${fmtTokens(tokTotals.input)} · Cache read: ${fmtTokens(tokTotals.cache_read)} (${cachePct}%) · Out: ${fmtTokens(tokTotals.output)}`,
+        `Workers: ${fmtTokens(wkTok)} · Overseer: ${fmtTokens(ovTok)} · PM Chat: ${fmtTokens(pmTok)}`,
+        `Peak ctx: ${fmtTokens(tokTotals.max_context_tokens)}${wasteTok > 0 ? ` · Wasted: ${fmtTokens(wasteTok)} (${fmtUsd(tokTotals.wasted_cost_usd)})` : ""}`,
+      ].join("\n");
+      const subRight = wasteTok > 0 ? `waste ${fmtTokens(wasteTok)}` : `peak ${fmtTokens(tokTotals.max_context_tokens)}`;
+      tokHtml = `
+        <div class="usage-group">
+          <span class="usage-group-title">Tokens</span>
+          <div class="usage-item token-item" title="${esc(tip)}">
+            <div class="usage-row">
+              <span class="usage-label">${esc(fmtTokens(tokTotals.total_tokens))} tok</span>
+              <span class="usage-val">${esc(fmtUsd(tokTotals.cost_usd))}</span>
+            </div>
+            <div class="usage-track"><div class="usage-fill lvl-ok" style="width:${cachePct}%"></div></div>
+            <div class="usage-sub"><span>${Math.round(cachePct)}% cache hit</span><span>${esc(subRight)}</span></div>
+          </div>
+        </div>
+      `;
+    }
+
+    const sysHtml = ((u && u.system) || [])
       .map((item) => {
         const pct = Math.max(0, Math.min(100, Number(item.used_pct || 0)));
         return `
@@ -377,6 +424,7 @@
         <span class="usage-group-title">Quotas</span>
         ${provHtml || `<span class="usage-val">No provider quota tokens found</span>`}
       </div>
+      ${tokHtml}
       <div class="usage-group">
         <span class="usage-group-title">System</span>
         ${sysHtml}
@@ -1399,6 +1447,11 @@
         : `<button class="btn-primary btn-xs" type="button" data-overseer-action="wake" ${disabledAttr}>Wake</button>`,
     ].join("");
 
+    const ovTok = ov.token_usage && ov.token_usage.total_tokens > 0 ? ov.token_usage : null;
+    const ovTokChip = ovTok
+      ? `<span class="overseer-gate-chip" title="Overseer token usage (Peak ctx: ${esc(fmtTokens(ovTok.max_context_tokens))}, First-call cache: ${ovTok.first_call_cache_hit_pct != null ? `${ovTok.first_call_cache_hit_pct}%` : "--"})">${esc(fmtTokens(ovTok.total_tokens))} tok · ${esc(fmtUsd(ovTok.cost_usd))} · ${Math.round(Number(ovTok.cache_hit_pct || 0))}% cache</span>`
+      : "";
+
     els.overseerStrip.innerHTML = `
       <div class="overseer-strip-left">
         <span class="overseer-dot ${esc(vis.cls)}"></span>
@@ -1410,6 +1463,7 @@
       </div>
       <div class="overseer-strip-mid">
         <span class="overseer-model-chip" title="Overseer control-plane model">${esc(modelLabel)}</span>
+        ${ovTokChip}
         <span class="overseer-summary-text" title="${esc(summaryText)}">${esc(summaryText)}</span>
       </div>
       <div class="overseer-strip-actions">
@@ -1497,7 +1551,18 @@
           <div><strong>Last Heartbeat:</strong> ${esc(ov.last_heartbeat_utc || "--")}</div>
           <div><strong>Turns / Interventions:</strong> ${esc(ov.turn_count || 0)} / ${esc(ov.intervention_count || 0)}</div>
           <div><strong>Higher-Model Delegations:</strong> ${esc(ov.delegation_count || 0)}</div>
+          <div><strong>Session Window:</strong> ${esc(ov.session_turn_count || 0)} / ${esc(ov.session_max_turns || 6)} turns</div>
         </div>
+        ${
+          ov.token_usage && ov.token_usage.total_tokens > 0
+            ? `<div class="overseer-meta-grid" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+                 <div><strong>Overseer Tokens:</strong> ${esc(fmtTokens(ov.token_usage.total_tokens))} (${esc(fmtUsd(ov.token_usage.cost_usd))})</div>
+                 <div><strong>Cache Hit (All / 1st Call):</strong> ${esc(ov.token_usage.cache_hit_pct ?? 0)}% / ${ov.token_usage.first_call_cache_hit_pct != null ? `${esc(ov.token_usage.first_call_cache_hit_pct)}%` : "--"}</div>
+                 <div><strong>Peak Context:</strong> ${esc(fmtTokens(ov.token_usage.max_context_tokens))} tok</div>
+                 <div><strong>LLM Calls / Sessions:</strong> ${esc(ov.token_usage.calls || 0)} / ${esc(ov.token_usage.sessions || 0)}</div>
+               </div>`
+            : ""
+        }
         <div class="overseer-strip-actions">
           ${
             isBusy
@@ -3346,6 +3411,7 @@
     els.hubDisk.textContent = [repoGb, buildGb].filter(Boolean).join("  •  ") || "--";
 
     if (!isUserEditingSelect(els.prLaunchBar)) renderPrLaunchBar();
+    if (d.token_summary) renderUsageStrip();
     renderOverseerStrip(d);
     if (state.overseerOpen && !isUserEditingSelect(els.overseerDrawerBody)) renderOverseerDrawer(d);
     if (state.activityOpen) fetchActivitySummary({ background: true });

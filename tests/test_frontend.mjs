@@ -2876,4 +2876,58 @@ test("Activity drawer Inspect button selects stage without ReferenceError and pr
   assert.doesNotMatch(doc.getElementById("pr-launch-bar").innerHTML, /PR #42/);
 });
 
+test("Token & Cost Telemetry renders in usage strip and Overseer strip/drawer", async () => {
+  const tokenSummary = {
+    version: "v0.2.2",
+    totals: {
+      input: 120000,
+      output: 15000,
+      cache_read: 880000,
+      cache_write: 0,
+      total_tokens: 1015000,
+      cost_usd: 0.42,
+      cache_hit_pct: 88.0,
+      max_context_tokens: 45000,
+      wasted_tokens: 50000,
+      wasted_cost_usd: 0.05,
+      tracked_runs: 4,
+    },
+    by_source: {
+      workers: { total_tokens: 900000, cost_usd: 0.40 },
+      overseer: { total_tokens: 115000, cost_usd: 0.02, cache_hit_pct: 91.2, first_call_cache_hit_pct: 89.5, max_context_tokens: 18000, calls: 6, sessions: 1 },
+      pm_chat: { total_tokens: 0, cost_usd: 0 },
+    },
+    by_stage: [],
+    by_model: [],
+  };
+  const { doc, flush } = createMockRuntime({
+    token_summary: tokenSummary,
+    overseer: {
+      status: "awake",
+      version: "v0.2.2",
+      pr_number: 24,
+      busy: false,
+      turn_count: 2,
+      session_turn_count: 2,
+      session_max_turns: 6,
+      intervention_count: 0,
+      delegation_count: 0,
+      model_cfg: { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "low" },
+      remediator_cfg: { provider: "antigravity", model: "gemini-4-neon", thinking: "high" },
+      token_usage: tokenSummary.by_source.overseer,
+      journal: [],
+    },
+  });
+  await flush();
+  assert.match(doc.getElementById("usage-strip").innerHTML, /1\.0M tok/);
+  assert.match(doc.getElementById("usage-strip").innerHTML, /\$0\.42/);
+  assert.match(doc.getElementById("usage-strip").innerHTML, /88% cache hit/);
+  assert.match(doc.getElementById("overseer-strip").innerHTML, /115K tok/);
+  doc.getElementById("overseer-strip").querySelector('[data-overseer-action="inspect"]').click();
+  await flush();
+  assert.match(doc.getElementById("overseer-drawer-body").innerHTML, /Overseer Tokens/);
+  assert.match(doc.getElementById("overseer-drawer-body").innerHTML, /2 \/ 6 turns/);
+});
+
+
 

@@ -74,11 +74,44 @@ CSRF_TOKEN = _load_or_create_csrf_token()
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[tuple[Any, ...], tuple[float | None, Future]] = {}
-CACHE_TTL_SEC = 1.5
+CACHE_TTL_SEC = 4.0
+PROJECTS_CACHE_TTL_SEC = 15.0
+AUDIT_STATE_CACHE_TTL_SEC = 30.0
 _STATUS_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="git-status")
 _STATUS_SLOTS = threading.BoundedSemaphore(12)
 STATUS_TTL_SEC = 5.0
 STATUS_WAIT_SEC = 0.15  # Shared by all worktrees in one dashboard snapshot.
+
+
+def _invalidate_project_cache(
+    project_id: str | None = None,
+    *,
+    orch_dir: Path | None = None,
+    project_dir: Path | None = None,
+    include_projects: bool = False,
+) -> None:
+    """Invalidate cached dashboard snapshots scoped to a single project rather than wiping all projects."""
+    if not project_id and orch_dir is None and project_dir is None:
+        with _CACHE_LOCK:
+            _CACHE.clear()
+        return
+    o_res = orch_dir.resolve() if orch_dir is not None else None
+    p_res = project_dir.resolve() if project_dir is not None else None
+    with _CACHE_LOCK:
+        for k in list(_CACHE.keys()):
+            if not isinstance(k, tuple) or not k:
+                continue
+            tag = k[0]
+            if include_projects and tag == "projects":
+                _CACHE.pop(k, None)
+                continue
+            if tag in ("state", "status", "audit-state", "tokens"):
+                if (
+                    (project_id and project_id in k)
+                    or (o_res is not None and o_res in k)
+                    or (p_res is not None and p_res in k)
+                ):
+                    _CACHE.pop(k, None)
 
 
 def _snapshot_future(key: tuple[Any, ...], collect: Callable[[], Any], ttl: float, *, background: bool = False) -> Future:
@@ -134,11 +167,23 @@ def _snapshot_future(key: tuple[Any, ...], collect: Callable[[], Any], ttl: floa
 
 _PR_CACHE_LOCK = threading.Lock()
 _PR_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
-PR_CACHE_TTL_SEC = 25.0
+PR_CACHE_TTL_SEC = 45.0
 
 _USAGE_CACHE_LOCK = threading.Lock()
 _USAGE_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 USAGE_CACHE_TTL_SEC = 60.0
+_SYSTEM_USAGE_CACHE_LOCK = threading.Lock()
+_SYSTEM_USAGE_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+SYSTEM_USAGE_CACHE_TTL_SEC = 10.0
+_AGY_LAST_GOOD_LOCK = threading.Lock()
+_AGY_LAST_GOOD_BARS: tuple[float, list[dict[str, Any]]] | None = None
+AGY_STALE_FALLBACK_SEC = 600.0
+_TOKEN_FILE_CACHE_LOCK = threading.Lock()
+_TOKEN_FILE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_TOKEN_FILE_CACHE_MAX = 512
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_ACTIVE: dict[tuple[str, str], dict[str, Any]] = {}
+AUDIT_RUN_TIMEOUT_SEC = 3600.0
 _PREV_CPU_SAMPLE: tuple[int, int] | None = None
 
 _GH_OWNER_LOCK = threading.Lock()
@@ -378,23 +423,29 @@ _CPU_SAMPLE_LOCK = threading.Lock()
 
 _PM_CHAT_LOCK = threading.Lock()
 _PM_CHAT_ACTIVE: dict[str, dict[str, Any]] = {}
+PM_CHAT_SESSION_MAX_TURNS = 16
+PM_CHAT_SESSION_MAX_BYTES = 256 * 1024
+PM_CHAT_TURN_TIMEOUT_SEC = 600.0
 
 _OVERSEER_LOCK = threading.RLock()
 _OVERSEER_ACTIVE: dict[tuple[str, str], dict[str, Any]] = {}
 _OVERSEER_READY_SINCE: dict[tuple[str, str, str], float] = {}
 _OVERSEER_FAILED_SINCE: dict[tuple[str, str, str], float] = {}
 _OVERSEER_PR_MERGE_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+_OVERSEER_HB_FLUSH_TS: dict[tuple[str, str], float] = {}
 _SERVER_BASE_URL: str = ""
 OVERSEER_HEARTBEAT_SEC = 15.0
+OVERSEER_HB_DISK_FLUSH_SEC = 60.0
 OVERSEER_ANOMALY_COOLDOWN_SEC = 180.0
 OVERSEER_WARNING_COOLDOWN_SEC = 1800.0
+OVERSEER_CRITICAL_COOLDOWN_SEC = 300.0
 OVERSEER_ORCH_RETRY_GRACE_SEC = 45.0
 OVERSEER_HANDOFF_GRACE_SEC = 60.0
-OVERSEER_STALL_IDLE_SEC = 600.0
-OVERSEER_PERIODIC_CHECK_SEC = 3600.0
+OVERSEER_STALL_IDLE_SEC = 900.0
+OVERSEER_PERIODIC_CHECK_SEC = 0.0
 OVERSEER_TURN_TIMEOUT_SEC = 900.0
-OVERSEER_SESSION_MAX_TURNS = 24
-OVERSEER_SESSION_MAX_BYTES = 512 * 1024
+OVERSEER_SESSION_MAX_TURNS = 6
+OVERSEER_SESSION_MAX_BYTES = 192 * 1024
 OVERSEER_PR_MERGE_CACHE_TTL_SEC = 20.0
 
 _MODELS_CACHE_LOCK = threading.Lock()
@@ -466,7 +517,7 @@ FALLBACK_ROLE_DEFAULTS: dict[str, dict[str, str]] = {
     "art-auditor": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "performance-auditor": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
     "code-reviewer": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
-    "overseer": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "high"},
+    "overseer": {"provider": "opencode-go", "model": "deepseek-v4.1-flash", "thinking": "low"},
     "overseer-remediator": {"provider": "antigravity", "model": "gemini-4-neon", "thinking": "high"},
 }
 
@@ -1067,12 +1118,8 @@ def inspect_pipeline_config(project_dir: Path, active_metas: list[dict[str, Any]
     }
 
 
-def collect_audit_pipeline_state(
-    project_dir: Path,
-    orch_dir: Path | None,
-    nodes: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Collect state for the separate Optimization & Audit pipeline (PROC-006)."""
+def _collect_audit_fs_metadata(project_dir: Path, orch_dir: Path | None) -> dict[str, Any]:
+    """Cached filesystem/git probe for audit pipeline metadata (avoids per-poll git & rglob overhead)."""
     has_perf_auditor = (project_dir / "agents" / "performance-auditor.md").is_file()
     has_art_auditor = (project_dir / "agents" / "art-auditor.md").is_file()
     has_perf_harness = (project_dir / "tools" / "perf" / "run_perf_profile.py").is_file()
@@ -1116,28 +1163,6 @@ def collect_audit_pipeline_state(
                     "tech_debt": parsed.get("tech_debt") or {},
                 }
 
-    medium_debt: list[dict[str, Any]] = []
-    total_med = 0
-    for n in nodes:
-        sd = n.get("stage_details") or {}
-        ad = n.get("architect_details") or {}
-        gates = list(sd.get("gates") or []) + list(ad.get("gates") or [])
-        for g in gates:
-            f = g.get("findings") or {}
-            med = int(f.get("medium", 0) or 0)
-            low = int(f.get("low", 0) or 0)
-            if med > 0 or low > 0:
-                total_med += med
-                medium_debt.append({
-                    "ticket_id": n.get("id", ""),
-                    "gate_key": g.get("key", ""),
-                    "gate_name": g.get("name", ""),
-                    "decision": g.get("decision", ""),
-                    "medium": med,
-                    "low": low,
-                })
-    medium_debt.sort(key=lambda x: (-x["medium"], x["ticket_id"], x["gate_key"]))
-
     recent_runs: list[dict[str, Any]] = []
     audits_log_dir = (orch_dir / "audits") if orch_dir else (project_dir / "Saved" / "Logs" / "orchestrator" / "audits")
     if audits_log_dir.is_dir():
@@ -1162,9 +1187,50 @@ def collect_audit_pipeline_state(
         "perf_branch_hint": perf_branch_hint,
         "reports": reports,
         "latest_profile": latest_profile,
+        "recent_runs": recent_runs,
+    }
+
+
+def collect_audit_pipeline_state(
+    project_dir: Path,
+    orch_dir: Path | None,
+    nodes: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Collect state for the separate Optimization & Audit pipeline (PROC-006)."""
+    p_res = project_dir.resolve()
+    o_res = orch_dir.resolve() if orch_dir else None
+    fs_meta = _snapshot_future(
+        ("audit-state", p_res, o_res),
+        lambda: _collect_audit_fs_metadata(project_dir, orch_dir),
+        AUDIT_STATE_CACHE_TTL_SEC,
+    ).result()
+
+    medium_debt: list[dict[str, Any]] = []
+    total_med = 0
+    for n in nodes:
+        sd = n.get("stage_details") or {}
+        ad = n.get("architect_details") or {}
+        gates = list(sd.get("gates") or []) + list(ad.get("gates") or [])
+        for g in gates:
+            f = g.get("findings") or {}
+            med = int(f.get("medium", 0) or 0)
+            low = int(f.get("low", 0) or 0)
+            if med > 0 or low > 0:
+                total_med += med
+                medium_debt.append({
+                    "ticket_id": n.get("id", ""),
+                    "gate_key": g.get("key", ""),
+                    "gate_name": g.get("name", ""),
+                    "decision": g.get("decision", ""),
+                    "medium": med,
+                    "low": low,
+                })
+    medium_debt.sort(key=lambda x: (-x["medium"], x["ticket_id"], x["gate_key"]))
+
+    return {
+        **fs_meta,
         "medium_debt": medium_debt,
         "total_medium_debt": total_med,
-        "recent_runs": recent_runs,
     }
 
 
@@ -1201,11 +1267,21 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
     """Launch a standalone Optimization / Audit pipeline run detached from feature milestones (PROC-006)."""
     if kind not in ("perf-profile", "perf-audit", "art-audit"):
         return HTTPStatus.BAD_REQUEST, {"error": f"Unknown audit kind: {kind}"}
+    audit_key = (str(project_dir.resolve()), kind)
+    with _AUDIT_LOCK:
+        active = _AUDIT_ACTIVE.get(audit_key)
+        if active:
+            apid = active.get("pid")
+            if isinstance(apid, int) and apid > 0 and pid_alive(apid):
+                return HTTPStatus.CONFLICT, {"error": f"Audit run '{kind}' is already active (pid {apid})."}
+            _AUDIT_ACTIVE.pop(audit_key, None)
+
     audits_dir = (orch_dir / "audits") if orch_dir else (project_dir / "Saved" / "Logs" / "orchestrator" / "audits")
     audits_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     log_path = audits_dir / f"{kind}-{ts}.log"
 
+    role_defaults = get_role_defaults(project_dir)
     if kind == "perf-profile":
         script = project_dir / "tools" / "perf" / "run_perf_profile.py"
         if not script.is_file():
@@ -1217,8 +1293,14 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
             return HTTPStatus.BAD_REQUEST, {"error": "agents/performance-auditor.md not found on active branch (merge feat/perf-audit-pipeline first)."}
         if not shutil.which("pi-profile"):
             return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
+        rcfg = role_defaults.get("performance-auditor") or FALLBACK_ROLE_DEFAULTS["performance-auditor"]
         cmd = [
-            "pi-profile", "performance-auditor", "--", "-p", "--no-session", "--approve",
+            "pi-profile", "performance-auditor", "--", "-p",
+            "--provider", str(rcfg.get("provider") or "antigravity"),
+            "--model", str(rcfg.get("model") or "gemini-4-neon"),
+            "--thinking", str(rcfg.get("thinking") or "high"),
+            "--no-session", "--no-skills", "--no-prompt-templates", "--no-themes",
+            "--exclude-tools", "subagent,openwiki_*", "--approve", "--",
             "Run Mode A read-only performance & MEDIUM tech-debt audit per agents/performance-auditor.md and open a PR with docs/perf_audit_findings_vX.Y.Z.md.",
         ]
     else:
@@ -1226,8 +1308,14 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
             return HTTPStatus.BAD_REQUEST, {"error": "agents/art-auditor.md not found in project."}
         if not shutil.which("pi-profile"):
             return HTTPStatus.BAD_REQUEST, {"error": "pi-profile CLI not found in PATH."}
+        rcfg = role_defaults.get("art-auditor") or FALLBACK_ROLE_DEFAULTS["art-auditor"]
         cmd = [
-            "pi-profile", "art-auditor", "--", "-p", "--no-session", "--approve",
+            "pi-profile", "art-auditor", "--", "-p",
+            "--provider", str(rcfg.get("provider") or "antigravity"),
+            "--model", str(rcfg.get("model") or "gemini-4-neon"),
+            "--thinking", str(rcfg.get("thinking") or "high"),
+            "--no-session", "--no-skills", "--no-prompt-templates", "--no-themes",
+            "--exclude-tools", "subagent,openwiki_*", "--approve", "--",
             "Run read-only art & rendering pipeline audit per agents/art-auditor.md and open a PR with docs/art_audit_findings_vX.Y.Z.md.",
         ]
 
@@ -1248,11 +1336,31 @@ def start_audit_run(project_dir: Path, orch_dir: Path | None, kind: str) -> tupl
             start_new_session=True,
         )
 
+    with _AUDIT_LOCK:
+        _AUDIT_ACTIVE[audit_key] = {"pid": proc.pid, "started_ts": time.time(), "log": log_path.name}
+    _invalidate_project_cache(project_dir=project_dir, orch_dir=orch_dir)
+
     def _reap_audit() -> None:
         try:
-            proc.wait()
+            proc.wait(timeout=AUDIT_RUN_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            _terminate_pgid_or_pid(proc.pid, proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            try:
+                with log_path.open("a", encoding="utf-8") as lf_err:
+                    lf_err.write(f"\n=== AUDIT RUN EXIT code=-15 reason=timeout utc={datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} ===\n")
+            except OSError:
+                pass
         except Exception:
             pass
+        finally:
+            with _AUDIT_LOCK:
+                if (_AUDIT_ACTIVE.get(audit_key) or {}).get("pid") == proc.pid:
+                    _AUDIT_ACTIVE.pop(audit_key, None)
+            _invalidate_project_cache(project_dir=project_dir, orch_dir=orch_dir)
 
     threading.Thread(target=_reap_audit, daemon=True).start()
     return HTTPStatus.OK, {"ok": True, "kind": kind, "pid": proc.pid, "log": log_path.name}
@@ -1712,15 +1820,21 @@ def _parse_agy_usage_output(stdout: str, now: float | None = None) -> list[dict[
     return [item[2] for item in parsed]
 
 
-def _fetch_antigravity_quota_bars_via_cli() -> list[dict[str, Any]] | None:
-    """Fetch Antigravity quota pools via the official `agy usage` CLI when installed."""
+def _find_agy_cli() -> str | None:
     agy_bin = shutil.which("agy")
+    if agy_bin:
+        return agy_bin
+    local_bin = Path.home() / ".local" / "bin" / "agy"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return None
+
+
+def _fetch_antigravity_quota_bars_via_cli() -> tuple[bool, list[dict[str, Any]] | None]:
+    """Fetch Antigravity quota pools strictly via the official `agy usage` CLI (Section 6 compliant)."""
+    agy_bin = _find_agy_cli()
     if not agy_bin:
-        local_bin = Path.home() / ".local" / "bin" / "agy"
-        if local_bin.is_file() and os.access(local_bin, os.X_OK):
-            agy_bin = str(local_bin)
-    if not agy_bin:
-        return None
+        return False, None
     try:
         proc = subprocess.run(
             [agy_bin, "usage"],
@@ -1733,129 +1847,40 @@ def _fetch_antigravity_quota_bars_via_cli() -> list[dict[str, Any]] | None:
             env=_clean_pi_child_env(),
         )
     except Exception:
-        return None
+        return True, None
     if proc.returncode != 0:
-        return None
+        return True, None
     bars = _parse_agy_usage_output(proc.stdout)
-    return bars if bars else None
+    return True, (bars if bars else None)
 
 
 def _fetch_antigravity_quota_bars() -> list[dict[str, Any]]:
-    """Fetch live Antigravity quota pools via `agy usage` CLI or local agy OAuth token (never exposes secrets)."""
-    cli_bars = _fetch_antigravity_quota_bars_via_cli()
+    """Fetch live Antigravity quota pools strictly via the official `agy usage` CLI (no direct OAuth token use)."""
+    global _AGY_LAST_GOOD_BARS
+    cli_installed, cli_bars = _fetch_antigravity_quota_bars_via_cli()
+    now = time.monotonic()
     if cli_bars:
+        with _AGY_LAST_GOOD_LOCK:
+            _AGY_LAST_GOOD_BARS = (now, [dict(b) for b in cli_bars])
         return cli_bars
-
-    agy_dir = Path.home() / ".gemini" / "antigravity-cli"
-    tok_path = next(
-        (
-            p
-            for p in (
-                agy_dir / "antigravity-oauth-token-unified",
-                agy_dir / "antigravity-oauth-token",
-            )
-            if p.is_file()
-        ),
-        None,
-    )
-    if tok_path is None:
+    if not cli_installed:
         return []
-    raw = safe_read_json(tok_path)
-    if not isinstance(raw, dict):
-        return []
-    nested = raw.get("token") if isinstance(raw.get("token"), dict) else raw
-    access = str(nested.get("access_token") or nested.get("access") or "").strip()
-    if not access:
-        return []
-
-    proj_file = Path.home() / ".gemini" / "antigravity-cli" / "cache" / "default_project_id.txt"
-    proj_id = proj_file.read_text(encoding="utf-8", errors="replace").strip() if proj_file.is_file() else ""
-    body = json.dumps({"project": proj_id} if proj_id else {}).encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-        data=body,
-        headers={
-            "Authorization": f"Bearer {access}",
-            "Content-Type": "application/json",
-            "User-Agent": "antigravity/1.0",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=6.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        return [{
-            "id": "antigravity-error",
-            "provider": "antigravity",
-            "label": "Antigravity",
-            "status": "error",
-            "error": "Token expired (run agy login)" if exc.code in (401, 403) else f"HTTP {exc.code}",
-        }]
-    except Exception:
-        return [{
-            "id": "antigravity-error",
-            "provider": "antigravity",
-            "label": "Antigravity",
-            "status": "error",
-            "error": "Unreachable",
-        }]
-
-    models = data.get("models") or {}
-    if not isinstance(models, dict):
-        return []
-
-    # Group models into logical quota buckets (skip internal tab_* autocomplete previews)
-    buckets: dict[str, dict[str, Any]] = {}
-    now = time.time()
-    for mid, info in sorted(models.items()):
-        if not isinstance(info, dict) or mid.startswith("tab_"):
-            continue
-        qi = info.get("quotaInfo")
-        if not isinstance(qi, dict) or qi.get("remainingFraction") is None:
-            continue
-        try:
-            rem_frac = float(qi["remainingFraction"])
-        except (TypeError, ValueError):
-            continue
-        rem_frac = max(0.0, min(1.0, rem_frac))
-        reset_time = str(qi.get("resetTime") or "")
-        low = mid.lower()
-        if "claude" in low:
-            family = "claude"
-            label = "Antigravity · Claude"
-        elif "gemini" in low:
-            family = "gemini"
-            label = "Antigravity · Gemini"
-        else:
-            family = "other"
-            label = "Antigravity · Other"
-
-        # Deduplicate models sharing the same family + reset window, taking lowest remaining fraction
-        bkey = f"{family}:{reset_time}"
-        if bkey not in buckets or rem_frac < buckets[bkey]["rem_frac"]:
-            reset_ts = parse_iso_utc(reset_time)
-            reset_in = max(0, int(reset_ts - now)) if reset_ts is not None else None
-            rem_pct = round(rem_frac * 100.0, 1)
-            buckets[bkey] = {
-                "id": f"antigravity-{family}",
-                "provider": "antigravity",
-                "label": label,
-                "detail": "",
-                "rem_frac": rem_frac,
-                "used_pct": round(100.0 - rem_pct, 1),
-                "remaining_pct": rem_pct,
-                "reset_in_sec": reset_in,
-                "reset_at_utc": reset_time or None,
-                "status": "ok",
-            }
-
-    ordered: list[dict[str, Any]] = []
-    for item in sorted(buckets.values(), key=lambda x: x["label"]):
-        item.pop("rem_frac", None)
-        ordered.append(item)
-    return ordered
+    with _AGY_LAST_GOOD_LOCK:
+        cached = _AGY_LAST_GOOD_BARS
+    if cached and (now - cached[0]) < AGY_STALE_FALLBACK_SEC:
+        stale_bars: list[dict[str, Any]] = []
+        for item in cached[1]:
+            copy = dict(item)
+            copy["detail"] = "cached" if not copy.get("detail") else f"{copy['detail']} (cached)"
+            stale_bars.append(copy)
+        return stale_bars
+    return [{
+        "id": "antigravity-error",
+        "provider": "antigravity",
+        "label": "Antigravity",
+        "status": "error",
+        "error": "Unavailable (run agy login / agy usage)",
+    }]
 
 
 def _read_cpu_percent() -> float | None:
@@ -1969,7 +1994,7 @@ def _collect_system_usage_bars(project_dir: Path) -> list[dict[str, Any]]:
 
 
 def collect_usage_snapshot(project_dir: Path, force_refresh: bool = False) -> dict[str, Any]:
-    """Return cached provider quota bars + live machine resource bars."""
+    """Return cached provider quota bars + lightly cached machine resource bars."""
     now = time.time()
     key = str(project_dir.resolve())
     providers_data: list[dict[str, Any]] | None = None
@@ -1988,10 +2013,314 @@ def collect_usage_snapshot(project_dir: Path, force_refresh: bool = False) -> di
         with _USAGE_CACHE_LOCK:
             _USAGE_CACHE[key] = (now, {"providers": providers_data, "checked_utc": checked_utc})
 
+    system_bars: list[dict[str, Any]] | None = None
+    if not force_refresh:
+        with _SYSTEM_USAGE_CACHE_LOCK:
+            sys_cached = _SYSTEM_USAGE_CACHE.get(key)
+            if sys_cached and (now - sys_cached[0]) < SYSTEM_USAGE_CACHE_TTL_SEC:
+                system_bars = sys_cached[1]
+    if system_bars is None:
+        system_bars = _collect_system_usage_bars(project_dir)
+        with _SYSTEM_USAGE_CACHE_LOCK:
+            _SYSTEM_USAGE_CACHE[key] = (now, system_bars)
+
     return {
         "checked_utc": checked_utc,
         "providers": providers_data,
-        "system": _collect_system_usage_bars(project_dir),
+        "system": system_bars,
+    }
+
+
+def _empty_token_bucket() -> dict[str, Any]:
+    return {
+        "input": 0,
+        "output": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "reasoning": 0,
+        "total_tokens": 0,
+        "cost_usd": 0.0,
+        "max_context_tokens": 0,
+        "calls": 0,
+        "turns": 0,
+        "runs": 0,
+        "wasted_tokens": 0,
+        "wasted_cost_usd": 0.0,
+        "first_call_input": 0,
+        "first_call_cache_read": 0,
+        "cache_hit_pct": 0.0,
+        "first_call_cache_hit_pct": None,
+    }
+
+
+def _finalize_token_bucket(b: dict[str, Any]) -> dict[str, Any]:
+    out = dict(b)
+    out["cost_usd"] = round(float(out.get("cost_usd") or 0.0), 6)
+    out["wasted_cost_usd"] = round(float(out.get("wasted_cost_usd") or 0.0), 6)
+    denom = int(out["input"]) + int(out["cache_read"]) + int(out["cache_write"])
+    out["cache_hit_pct"] = round((int(out["cache_read"]) / denom) * 100.0, 1) if denom > 0 else 0.0
+    fc_denom = int(out.get("first_call_input") or 0) + int(out.get("first_call_cache_read") or 0)
+    out["first_call_cache_hit_pct"] = (
+        round((int(out["first_call_cache_read"]) / fc_denom) * 100.0, 1) if fc_denom > 0 else None
+    )
+    out.pop("first_call_input", None)
+    out.pop("first_call_cache_read", None)
+    return out
+
+
+def _merge_token_bucket(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    for k in ("input", "output", "cache_read", "cache_write", "reasoning", "total_tokens",
+              "calls", "turns", "runs", "wasted_tokens", "first_call_input", "first_call_cache_read"):
+        dst[k] = int(dst.get(k) or 0) + int(src.get(k) or 0)
+    dst["cost_usd"] = float(dst.get("cost_usd") or 0.0) + float(src.get("cost_usd") or 0.0)
+    dst["wasted_cost_usd"] = float(dst.get("wasted_cost_usd") or 0.0) + float(src.get("wasted_cost_usd") or 0.0)
+    dst["max_context_tokens"] = max(int(dst.get("max_context_tokens") or 0), int(src.get("max_context_tokens") or 0))
+
+
+def _parse_session_jsonl_usage(path: Path) -> dict[str, Any]:
+    """Parse Pi session JSONL token & cost telemetry (mtime/size cached)."""
+    try:
+        st = path.stat()
+    except OSError:
+        return {"bucket": _empty_token_bucket(), "models": {}}
+    ckey = (str(path), st.st_mtime_ns, st.st_size)
+    with _TOKEN_FILE_CACHE_LOCK:
+        cached = _TOKEN_FILE_CACHE.get(ckey)
+        if cached is not None:
+            return cached
+
+    bucket = _empty_token_bucket()
+    bucket["runs"] = 1
+    models: dict[str, dict[str, Any]] = {}
+    awaiting_first_call = False
+
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("type") != "message":
+                    continue
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role")
+                if role == "user":
+                    bucket["turns"] += 1
+                    awaiting_first_call = True
+                elif role == "assistant":
+                    u = msg.get("usage")
+                    if not isinstance(u, dict):
+                        continue
+                    inp = int(u.get("input") or 0)
+                    out = int(u.get("output") or 0)
+                    cr = int(u.get("cacheRead") or 0)
+                    cw = int(u.get("cacheWrite") or 0)
+                    reas = int(u.get("reasoning") or 0)
+                    tot = int(u.get("totalTokens") or (inp + out + cr + cw))
+                    cost_obj = u.get("cost")
+                    cost = float(cost_obj.get("total") or 0.0) if isinstance(cost_obj, dict) else float(cost_obj or 0.0)
+                    ctx = inp + cr + cw
+                    bucket["input"] += inp
+                    bucket["output"] += out
+                    bucket["cache_read"] += cr
+                    bucket["cache_write"] += cw
+                    bucket["reasoning"] += reas
+                    bucket["total_tokens"] += tot
+                    bucket["cost_usd"] += cost
+                    bucket["calls"] += 1
+                    if ctx > bucket["max_context_tokens"]:
+                        bucket["max_context_tokens"] = ctx
+                    if awaiting_first_call and (inp + cr) > 0:
+                        bucket["first_call_input"] += inp
+                        bucket["first_call_cache_read"] += cr
+                        awaiting_first_call = False
+                    mkey = f"{msg.get('provider') or 'unknown'}/{msg.get('model') or 'unknown'}"
+                    mb = models.setdefault(mkey, _empty_token_bucket())
+                    mb["input"] += inp
+                    mb["output"] += out
+                    mb["cache_read"] += cr
+                    mb["cache_write"] += cw
+                    mb["reasoning"] += reas
+                    mb["total_tokens"] += tot
+                    mb["cost_usd"] += cost
+                    mb["calls"] += 1
+                    if ctx > mb["max_context_tokens"]:
+                        mb["max_context_tokens"] = ctx
+    except OSError:
+        pass
+
+    result = {"bucket": bucket, "models": models}
+    with _TOKEN_FILE_CACHE_LOCK:
+        if len(_TOKEN_FILE_CACHE) >= _TOKEN_FILE_CACHE_MAX:
+            _TOKEN_FILE_CACHE.clear()
+        _TOKEN_FILE_CACHE[ckey] = result
+    return result
+
+
+def _parse_worker_usage_json(path: Path) -> dict[str, Any] | None:
+    """Parse per-run worker usage JSON written by dispatch.py / pipeline.py --mode json."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    ckey = (str(path), st.st_mtime_ns, st.st_size)
+    with _TOKEN_FILE_CACHE_LOCK:
+        cached = _TOKEN_FILE_CACHE.get(ckey)
+        if cached is not None:
+            return cached
+    data = safe_read_json(path)
+    if not isinstance(data, dict):
+        return None
+    inp = int(data.get("input") or 0)
+    out = int(data.get("output") or 0)
+    cr = int(data.get("cache_read") or data.get("cacheRead") or 0)
+    cw = int(data.get("cache_write") or data.get("cacheWrite") or 0)
+    reas = int(data.get("reasoning") or 0)
+    tot = int(data.get("total_tokens") or data.get("totalTokens") or (inp + out + cr + cw))
+    cost = float(data.get("cost_usd") or data.get("cost") or 0.0)
+    rc = data.get("exit_code")
+    wasted = bool(
+        data.get("wasted")
+        or (rc is not None and rc != 0)
+        or str(data.get("exit_reason") or "").strip() not in ("", "ok")
+    )
+    bucket = _empty_token_bucket()
+    bucket.update({
+        "input": inp,
+        "output": out,
+        "cache_read": cr,
+        "cache_write": cw,
+        "reasoning": reas,
+        "total_tokens": tot,
+        "cost_usd": cost,
+        "max_context_tokens": int(data.get("max_context_tokens") or 0),
+        "calls": int(data.get("calls") or 0),
+        "turns": int(data.get("turns") or 0),
+        "runs": 1,
+        "wasted_tokens": tot if wasted else 0,
+        "wasted_cost_usd": cost if wasted else 0.0,
+    })
+    prov = str(data.get("provider") or "unknown")
+    mod = str(data.get("model") or "unknown")
+    rec = {
+        "stage_id": str(data.get("ticket_id") or data.get("stage_id") or path.stem),
+        "run_id": str(data.get("run_id") or path.stem),
+        "model_key": f"{prov}/{mod}",
+        "thinking": str(data.get("thinking") or ""),
+        "exit_code": rc,
+        "exit_reason": str(data.get("exit_reason") or ""),
+        "wasted": wasted,
+        "bucket": bucket,
+    }
+    with _TOKEN_FILE_CACHE_LOCK:
+        if len(_TOKEN_FILE_CACHE) >= _TOKEN_FILE_CACHE_MAX:
+            _TOKEN_FILE_CACHE.clear()
+        _TOKEN_FILE_CACHE[ckey] = rec
+    return rec
+
+
+def collect_token_telemetry(orch_dir: Path | None, version: str) -> dict[str, Any]:
+    """Aggregate exact token usage, cache efficiency, context peaks, and retry waste across a run."""
+    totals = _empty_token_bucket()
+    workers_b = _empty_token_bucket()
+    overseer_b = _empty_token_bucket()
+    pm_chat_b = _empty_token_bucket()
+    by_stage_map: dict[str, dict[str, Any]] = {}
+    by_model_map: dict[str, dict[str, Any]] = {}
+    tracked_runs = 0
+    overseer_sessions = 0
+
+    if orch_dir is not None and orch_dir.is_dir():
+        if version and VERSION_DIR_RE.match(version):
+            ver_dir = orch_dir / version
+            usage_dir = ver_dir / "usage"
+            if usage_dir.is_dir():
+                for uf in sorted(usage_dir.glob("*.usage.json")):
+                    rec = _parse_worker_usage_json(uf)
+                    if not rec:
+                        continue
+                    tracked_runs += 1
+                    b = rec["bucket"]
+                    _merge_token_bucket(totals, b)
+                    _merge_token_bucket(workers_b, b)
+                    st_entry = by_stage_map.setdefault(
+                        rec["stage_id"],
+                        {"stage_id": rec["stage_id"], "model": rec["model_key"], **_empty_token_bucket()},
+                    )
+                    st_entry["model"] = rec["model_key"]
+                    _merge_token_bucket(st_entry, b)
+                    mb = by_model_map.setdefault(rec["model_key"], _empty_token_bucket())
+                    _merge_token_bucket(mb, b)
+
+            ov_dir = ver_dir / "overseer"
+            if ov_dir.is_dir():
+                for sf in sorted(ov_dir.glob("session-*.jsonl")):
+                    parsed = _parse_session_jsonl_usage(sf)
+                    b = parsed["bucket"]
+                    if b["calls"] == 0 and b["total_tokens"] == 0:
+                        continue
+                    overseer_sessions += 1
+                    tracked_runs += 1
+                    _merge_token_bucket(totals, b)
+                    _merge_token_bucket(overseer_b, b)
+                    st_entry = by_stage_map.setdefault(
+                        "OVERSEER",
+                        {"stage_id": "OVERSEER", "model": "", **_empty_token_bucket()},
+                    )
+                    _merge_token_bucket(st_entry, b)
+                    for mkey, mb_src in parsed["models"].items():
+                        st_entry["model"] = mkey
+                        mb = by_model_map.setdefault(mkey, _empty_token_bucket())
+                        _merge_token_bucket(mb, mb_src)
+
+        pm_dir = orch_dir / "pm-chat"
+        if pm_dir.is_dir():
+            for sf in sorted(pm_dir.glob("session-*.jsonl")):
+                parsed = _parse_session_jsonl_usage(sf)
+                b = parsed["bucket"]
+                if b["calls"] == 0 and b["total_tokens"] == 0:
+                    continue
+                tracked_runs += 1
+                _merge_token_bucket(totals, b)
+                _merge_token_bucket(pm_chat_b, b)
+                st_entry = by_stage_map.setdefault(
+                    "PM-CHAT",
+                    {"stage_id": "PM-CHAT", "model": "", **_empty_token_bucket()},
+                )
+                _merge_token_bucket(st_entry, b)
+                for mkey, mb_src in parsed["models"].items():
+                    st_entry["model"] = mkey
+                    mb = by_model_map.setdefault(mkey, _empty_token_bucket())
+                    _merge_token_bucket(mb, mb_src)
+
+    by_stage = [
+        {"stage_id": sid, "model": entry.get("model", ""), **_finalize_token_bucket(entry)}
+        for sid, entry in sorted(by_stage_map.items(), key=lambda kv: -int(kv[1].get("total_tokens") or 0))
+    ]
+    by_model = [
+        {"model": mkey, **_finalize_token_bucket(entry)}
+        for mkey, entry in sorted(by_model_map.items(), key=lambda kv: -int(kv[1].get("total_tokens") or 0))
+    ]
+    fin_totals = _finalize_token_bucket(totals)
+    fin_totals["tracked_runs"] = tracked_runs
+    fin_overseer = _finalize_token_bucket(overseer_b)
+    fin_overseer["sessions"] = overseer_sessions
+    return {
+        "version": version,
+        "totals": fin_totals,
+        "by_source": {
+            "workers": _finalize_token_bucket(workers_b),
+            "overseer": fin_overseer,
+            "pm_chat": _finalize_token_bucket(pm_chat_b),
+        },
+        "by_stage": by_stage,
+        "by_model": by_model,
     }
 
 
@@ -4582,13 +4911,36 @@ def send_pm_chat_message(
         cdir.mkdir(parents=True, exist_ok=True)
         hist = _read_pm_history(orch_dir)
         session_file_str = str(hist.get("session_file") or "").strip()
-        is_first_turn = not session_file_str or not Path(session_file_str).is_file()
+        session_path = Path(session_file_str) if session_file_str else None
+        sess_turns = int(hist.get("session_turn_count") or 0)
+        needs_rotation = False
+        if session_path and session_path.is_file():
+            try:
+                sess_size = session_path.stat().st_size
+            except OSError:
+                sess_size = 0
+            if sess_size >= PM_CHAT_SESSION_MAX_BYTES or sess_turns >= PM_CHAT_SESSION_MAX_TURNS:
+                needs_rotation = True
+        is_first_turn = not session_path or not session_path.is_file() or needs_rotation
+        rotated_recap = ""
         if is_first_turn:
             ts_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
             session_file = cdir / f"session-{ts_id}.jsonl"
+            if session_path and session_file == session_path:
+                session_file = cdir / f"session-{ts_id}-{secrets.token_hex(2)}.jsonl"
             hist["session_file"] = str(session_file)
+            hist["session_turn_count"] = 0
+            if needs_rotation and hist.get("messages"):
+                recent_lines = []
+                for m in hist["messages"][-4:]:
+                    r = str(m.get("role") or "")
+                    t = str(m.get("text") or "").strip().replace("\n", " ")[:240]
+                    if t:
+                        recent_lines.append(f"- {r}: {t}")
+                if recent_lines:
+                    rotated_recap = "Prior conversation recap (session rotated for token efficiency):\n" + "\n".join(recent_lines) + "\n\nCurrent owner message:\n"
         else:
-            session_file = Path(session_file_str)
+            session_file = session_path
 
         now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         hist["messages"].append({
@@ -4613,30 +4965,30 @@ def send_pm_chat_message(
         }
         _PM_CHAT_ACTIVE[project_id] = active_rec
 
-    append_sys_prompt = ""
-    if is_first_turn:
-        instr = _load_pm_profile_instructions(project_dir)
-        parts: list[str] = []
-        if instr:
-            parts.append(f"## Role Profile Instructions (product-manager)\n\n{instr}")
-        parts.append("Note: You are chatting interactively with the project owner inside Agent Workflow Monitor.")
-        local_ll = project_dir / "tools" / "art" / "run_look_lock.py"
-        monitor_ll = Path(__file__).resolve().parent / "tools" / "art" / "run_look_lock.py"
-        ll_script = local_ll if local_ll.is_file() else monitor_ll
-        ll_cmd = (
-            "python3 tools/art/run_look_lock.py --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
-            if ll_script == local_ll
-            else f"python3 {ll_script} --repo-root {project_dir} --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
-        )
-        parts.append(
-            "## Product Manager Look-Lock & Spec PR Workflow\n"
-            "- When visual/art look-lock options are needed during consultation, spawn the headless Designer Look-Lock workflow directly via bash:\n"
-            f"  `{ll_cmd}`\n"
-            "- This spawns `pi-profile designer` to generate A/B/C mockups under `docs/references/vX.Y.Z/`, writes `Saved/Logs/look-lock/vX.Y.Z/manifest.json`, and builds `vX.Y.Z-look-lock.pdf`.\n"
-            "- In your reply, ALWAYS include the exact relative mockup paths (`docs/references/vX.Y.Z/ART-XXX-*.png`) alongside the A/B/C option summaries so Product Manager Chat renders every look-lock image inline in this same chat.\n"
-            "- Once the owner picks their look-lock options and explicitly approves the product spec, lock the chosen directions in `docs/specs/vX.Y.Z.md`, branch `vX.Y.Z-spec`, commit & push `docs/specs/vX.Y.Z.md`, `docs/decisions.md`, and locked `docs/references/vX.Y.Z/` mockups, and open the GitHub PR `vX.Y.Z: Specify <summary>`."
-        )
-        append_sys_prompt = "\n\n".join(parts)
+    # Always pass identical --append-system-prompt + --no-skills across turns so Pi never mutates
+    # sections.addendum or sections.skills (launch-XXXXXX paths) and breaks KV prefix caching.
+    instr = _load_pm_profile_instructions(project_dir)
+    parts: list[str] = []
+    if instr:
+        parts.append(f"## Role Profile Instructions (product-manager)\n\n{instr}")
+    parts.append("Note: You are chatting interactively with the project owner inside Agent Workflow Monitor.")
+    local_ll = project_dir / "tools" / "art" / "run_look_lock.py"
+    monitor_ll = Path(__file__).resolve().parent / "tools" / "art" / "run_look_lock.py"
+    ll_script = local_ll if local_ll.is_file() else monitor_ll
+    ll_cmd = (
+        "python3 tools/art/run_look_lock.py --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
+        if ll_script == local_ll
+        else f"python3 {ll_script} --repo-root {project_dir} --version vX.Y.Z --spec docs/specs/vX.Y.Z.md"
+    )
+    parts.append(
+        "## Product Manager Look-Lock & Spec PR Workflow\n"
+        "- When visual/art look-lock options are needed during consultation, spawn the headless Designer Look-Lock workflow directly via bash:\n"
+        f"  `{ll_cmd}`\n"
+        "- This spawns `pi-profile designer` to generate A/B/C mockups under `docs/references/vX.Y.Z/`, writes `Saved/Logs/look-lock/vX.Y.Z/manifest.json`, and builds `vX.Y.Z-look-lock.pdf`.\n"
+        "- In your reply, ALWAYS include the exact relative mockup paths (`docs/references/vX.Y.Z/ART-XXX-*.png`) alongside the A/B/C option summaries so Product Manager Chat renders every look-lock image inline in this same chat.\n"
+        "- Once the owner picks their look-lock options and explicitly approves the product spec, lock the chosen directions in `docs/specs/vX.Y.Z.md`, branch `vX.Y.Z-spec`, commit & push `docs/specs/vX.Y.Z.md`, `docs/decisions.md`, and locked `docs/references/vX.Y.Z/` mockups, and open the GitHub PR `vX.Y.Z: Specify <summary>`."
+    )
+    append_sys_prompt = "\n\n".join(parts)
 
     pf = _find_pm_profile_json(project_dir)
     use_pi_profile = bool(shutil.which("pi-profile") and pf is not None)
@@ -4654,6 +5006,9 @@ def send_pm_chat_message(
             eff_model,
             "--thinking",
             eff_thinking,
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
             "--approve",
         ]
     else:
@@ -4669,11 +5024,14 @@ def send_pm_chat_message(
             eff_model,
             "--thinking",
             eff_thinking,
+            "--no-skills",
+            "--no-prompt-templates",
+            "--no-themes",
             "--approve",
         ]
     if append_sys_prompt:
         cmd.extend(["--append-system-prompt", append_sys_prompt])
-    cmd.extend(["--", msg])
+    cmd.extend(["--", (rotated_recap + msg) if rotated_recap else msg])
 
     def _worker() -> None:
         env = _clean_pi_child_env()
@@ -4701,7 +5059,18 @@ def send_pm_chat_message(
                         active_rec["pgid"] = os.getpgid(proc.pid)
                     except OSError:
                         active_rec["pgid"] = proc.pid
-                rc = proc.wait()
+                try:
+                    rc = proc.wait(timeout=PM_CHAT_TURN_TIMEOUT_SEC)
+                except TypeError:
+                    rc = proc.wait()
+                except subprocess.TimeoutExpired:
+                    _terminate_pgid_or_pid(active_rec.get("pgid"), proc.pid)
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    rc = -15
+                    err_note = f"Product Manager turn timed out after {int(PM_CHAT_TURN_TIMEOUT_SEC)}s."
         except Exception as exc:
             err_note = str(exc)
 
@@ -4718,6 +5087,7 @@ def send_pm_chat_message(
         done_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         with _PM_CHAT_LOCK:
             hist_now = _read_pm_history(orch_dir)
+            hist_now["session_turn_count"] = int(hist_now.get("session_turn_count") or 0) + 1
             hist_now["messages"].append({
                 "id": f"a-{int(time.time() * 1000)}",
                 "role": "assistant",
@@ -4737,8 +5107,7 @@ def send_pm_chat_message(
 
         with _PR_CACHE_LOCK:
             _PR_CACHE.clear()
-        with _CACHE_LOCK:
-            _CACHE.clear()
+        _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
 
     threading.Thread(target=_worker, daemon=True).start()
     return HTTPStatus.OK, get_pm_chat_state(project_id, project_dir, orch_dir)
@@ -5130,7 +5499,7 @@ def check_and_auto_start_handoffs(config: MonitorConfig) -> list[dict[str, Any]]
                         local_cloned=True,
                         project_name_override=proj.get("name"),
                         github_url=str(proj.get("github_url") or ""),
-                        fresh=True,
+                        fresh=False,
                     )
                     # Guard: on GitHub-backed repos, closed/stale local version dirs must NOT evaluate an active PR's state
                     if str((st.get("project") or {}).get("version") or "") != version:
@@ -5716,8 +6085,9 @@ def _finish_overseer_turn(
         st.setdefault("seen_anomalies", {}).update({a["key"]: now for a in anomalies if a.get("key")})
         cooldowns = st.setdefault("anomaly_cooldown_ts", {})
         for a in anomalies:
-            if a.get("key") and a.get("severity") != "critical":
-                cooldowns[a["key"]] = now + OVERSEER_WARNING_COOLDOWN_SEC
+            if a.get("key"):
+                cd = OVERSEER_CRITICAL_COOLDOWN_SEC if a.get("severity") == "critical" else OVERSEER_WARNING_COOLDOWN_SEC
+                cooldowns[a["key"]] = now + cd
         if verdict in ("INTERVENED", "DELEGATED"):
             st["intervention_count"] = int(st.get("intervention_count") or 0) + 1
         if verdict == "DELEGATED":
@@ -5862,8 +6232,7 @@ def wake_overseer(
             )
         else:
             _write_overseer_state(orch_dir, version, st)
-    with _CACHE_LOCK:
-        _CACHE.clear()
+    _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
     return st
 
 
@@ -5903,8 +6272,7 @@ def sleep_overseer(
                     "summary": f"Overseer put to sleep ({reason}) for {version}.",
                 },
             )
-    with _CACHE_LOCK:
-        _CACHE.clear()
+    _invalidate_project_cache(orch_dir=orch_dir)
     return st
 
 
@@ -5968,6 +6336,11 @@ def _overseer_watchdog_incidents(
             # Require persistent consecutive failures (>=3) when watchdog reports failure counters.
             if "fs_probe_failures" in live and int(live.get("fs_probe_failures") or 0) < 3:
                 continue
+        if code == "WARN_PROBE_TIMEOUT" and fields.get("probe") == "win_probe":
+            observed = parse_iso_utc(stamp) if stamp else None
+            if isinstance(watchdog_status, dict) and watchdog_status.get("win_probe_ok") is True:
+                if wd_updated_ts and observed and wd_updated_ts > observed:
+                    continue
         if "CRASH_DIALOG" in code and "CLEARED" not in code and "RESOLVED" not in code and stamp:
             observed = parse_iso_utc(stamp)
             if wd_crash_dialogs_empty and wd_updated_ts and observed and wd_updated_ts > observed:
@@ -6154,22 +6527,45 @@ def _build_overseer_turn_prompt(
     session_rotated_recap: list[dict[str, Any]] | None = None,
 ) -> str:
     nodes_summary: list[dict[str, Any]] = []
+    completed_ids: list[str] = []
+    merged_ids: list[str] = []
     if isinstance(state_payload, dict):
         for n in (state_payload.get("nodes") or []):
             if not isinstance(n, dict):
                 continue
-            nodes_summary.append({
+            st_val = str(n.get("status") or "").lower()
+            exit_reason = str(n.get("exit_reason") or "")
+            truncated = bool(n.get("output_truncated"))
+            stopped_by_user = bool(n.get("stopped_by_user"))
+            if st_val in ("completed", "merged") and not exit_reason and not truncated and not stopped_by_user:
+                if st_val == "merged":
+                    merged_ids.append(str(n.get("id") or ""))
+                else:
+                    completed_ids.append(str(n.get("id") or ""))
+                continue
+            item: dict[str, Any] = {
                 "id": n.get("id"),
                 "kind": n.get("kind"),
                 "status": n.get("status"),
                 "role_key": n.get("role_key"),
-                "output_truncated": bool(n.get("output_truncated")),
-                "exit_reason": n.get("exit_reason") or "",
-                "stopped_by_user": bool(n.get("stopped_by_user")),
-                "live_idle_sec": (n.get("live") or {}).get("idle_sec") if isinstance(n.get("live"), dict) else None,
-            })
+            }
+            if truncated:
+                item["output_truncated"] = True
+            if exit_reason:
+                item["exit_reason"] = exit_reason
+            if stopped_by_user:
+                item["stopped_by_user"] = True
+            live = n.get("live")
+            if isinstance(live, dict):
+                if live.get("idle_sec") is not None:
+                    item["live_idle_sec"] = live.get("idle_sec")
+                if live.get("elapsed_sec") is not None:
+                    item["live_elapsed_sec"] = live.get("elapsed_sec")
+                if live.get("delta_worker_cpu") is not None:
+                    item["delta_worker_cpu"] = live.get("delta_worker_cpu")
+            nodes_summary.append(item)
     wd_health = (state_payload or {}).get("watchdog_health") or {}
-    alerts = [str(a)[:280] for a in ((state_payload or {}).get("alerts") or [])[:5]]
+    alerts = [str(a)[:240] for a in ((state_payload or {}).get("alerts") or [])[:5]]
     context_blob: dict[str, Any] = {
         "project_id": project_id,
         "project_dir": str(project_dir),
@@ -6183,7 +6579,8 @@ def _build_overseer_turn_prompt(
         "pr_merge_info": pr_merge_info or {},
         "watchdog_health": wd_health,
         "recent_alerts": alerts,
-        "stages": nodes_summary,
+        "completed_stages": {"completed": completed_ids, "merged": merged_ids},
+        "active_or_pending_stages": nodes_summary,
         "prior_turns": overseer_state.get("turn_count", 0),
         "prior_interventions": overseer_state.get("intervention_count", 0),
         "prior_delegations": overseer_state.get("delegation_count", 0),
@@ -6212,9 +6609,10 @@ def _build_overseer_turn_prompt(
     return (
         f"Overseer Wake Turn — Trigger: `{trigger}` for `{project_id}` (`{version}`)\n\n"
         "You sit OUTSIDE the pipeline as a strictly control-plane observer. "
-        "Inspect the snapshot below, check logs/files if needed, intervene ONLY if warranted via safe control-plane actions "
+        "Inspect the snapshot below, check logs/files ONLY if needed, intervene ONLY if warranted via safe control-plane actions "
         "(using `$WORKFLOW_MONITOR_URL` with `X-CSRF-Token: $WORKFLOW_CSRF_TOKEN` or `tools/orchestrator/{pipeline,watchdog}.py`), "
         "and NEVER edit repository code/specs/art/git history directly. "
+        "TOKEN EFFICIENCY: On routine or healthy checks, verify live state in AT MOST 1 batched bash command; never read full orchestrator source files (e.g. watchdog.py) unless diagnosing a confirmed crash. "
         "If an infra, git/merge, tooling, or stubborn remediation issue exceeds control-plane scope, spawn a DIFFERENT agent "
         f"with the higher-capable escalation model (`--provider {remediator_cfg['provider']} --model {remediator_cfg['model']} "
         f"--thinking {remediator_cfg['thinking']}`, also available in `$OVERSEER_ESCALATION_*` env vars), verify its result, "
@@ -6331,8 +6729,7 @@ def trigger_overseer_turn(
             if current.get("turn_started_ts") != started_ts:
                 return
             _finish_overseer_turn(orch_dir, version, current, rc, error)
-        with _CACHE_LOCK:
-            _CACHE.clear()
+        _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
 
     def _worker() -> None:
         rc = None
@@ -6379,8 +6776,7 @@ def trigger_overseer_turn(
     except RuntimeError as exc:
         _finish(None, str(exc))
         return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}
-    with _CACHE_LOCK:
-        _CACHE.clear()
+    _invalidate_project_cache(project_id=project_id, orch_dir=orch_dir, project_dir=project_dir)
     return HTTPStatus.OK, {
         "ok": True, "started": True, "version": version, "trigger": trigger,
         "model": ov_cfg, "remediator_model": rem_cfg,
@@ -6408,14 +6804,14 @@ def _overseer_command(
         session_rotated_recap=session_rotated_recap,
     )
 
-    append_sys_prompt = ""
-    if is_first_turn:
-        instr = _load_overseer_profile_instructions(project_dir)
-        spec_md = _find_overseer_spec_md(project_dir)
-        parts = [f"## Role Profile Instructions (overseer)\n\n{instr}"]
-        if spec_md:
-            parts.append(f"Canonical role specification: `{spec_md}`.")
-        append_sys_prompt = "\n\n".join(parts)
+    # Always pass identical --append-system-prompt + --no-skills --no-context-files across turns so
+    # sections.addendum and sections.skills never drift (fixes 0.9% KV cache hit bug on launch-XXXXXX dirs).
+    instr = _load_overseer_profile_instructions(project_dir)
+    spec_md = _find_overseer_spec_md(project_dir)
+    parts = [f"## Role Profile Instructions (overseer)\n\n{instr}"]
+    if spec_md:
+        parts.append(f"Canonical role specification: `{spec_md}`.")
+    append_sys_prompt = "\n\n".join(parts)
 
     pf = _find_overseer_profile_json(project_dir)
     use_pi_profile = bool(shutil.which("pi-profile") and pf is not None)
@@ -6433,6 +6829,12 @@ def _overseer_command(
             ov_cfg["model"],
             "--thinking",
             ov_cfg["thinking"],
+            "--no-skills",
+            "--no-context-files",
+            "--no-prompt-templates",
+            "--no-themes",
+            "--exclude-tools",
+            "openwiki_*",
             "--approve",
         ]
     else:
@@ -6450,6 +6852,10 @@ def _overseer_command(
             ov_cfg["model"],
             "--thinking",
             ov_cfg["thinking"],
+            "--no-skills",
+            "--no-context-files",
+            "--no-prompt-templates",
+            "--no-themes",
             "--approve",
         ]
     if append_sys_prompt:
@@ -6480,8 +6886,7 @@ def stop_overseer_turn(orch_dir: Path, version: str) -> tuple[int, dict[str, Any
         st = _read_overseer_state(orch_dir, version)
         stopped = _cancel_overseer_turn(orch_dir, version, st)
         _write_overseer_state(orch_dir, version, st)
-    with _CACHE_LOCK:
-        _CACHE.clear()
+    _invalidate_project_cache(orch_dir=orch_dir)
     return HTTPStatus.OK, {"ok": True, "stopped": stopped, "version": version}
 
 
@@ -6497,8 +6902,7 @@ def reset_overseer_state(orch_dir: Path, version: str) -> tuple[int, dict[str, A
             return HTTPStatus.CONFLICT, {"error": "Overseer turn is still active. Retry reset after it exits."}
         if odir.is_dir():
             shutil.rmtree(odir)
-    with _CACHE_LOCK:
-        _CACHE.clear()
+    _invalidate_project_cache(orch_dir=orch_dir)
     return HTTPStatus.OK, {"ok": True, "reset": True, "version": version}
 
 
@@ -6552,6 +6956,10 @@ def get_overseer_snapshot(
     st["log_rel_path"] = log_rel
     st["journal"] = _read_overseer_journal(orch_dir, version, limit=25)
     st["profile_found"] = _find_overseer_profile_json(project_dir) is not None
+    st["session_max_turns"] = OVERSEER_SESSION_MAX_TURNS
+    st["session_max_bytes"] = OVERSEER_SESSION_MAX_BYTES
+    tok_data = collect_token_telemetry(orch_dir, version)
+    st["token_usage"] = (tok_data.get("by_source") or {}).get("overseer") or _empty_token_bucket()
     return st
 
 
@@ -6664,12 +7072,21 @@ def tick_overseer_watchers(
                 ov_now = _read_overseer_state(o_dir, version, project_id=str(proj["id"]))
                 if ov_now.get("status") == "sleeping":
                     continue
+                hb_key = (str(o_dir.resolve()), version)
+                state_changed = (
+                    bool(ov_now.get("release_lock_completed")) != bool(release_done)
+                    or bool(ov_now.get("pr_merged_confirmed")) != bool(pr_merge_info.get("merged"))
+                    or (bool(pr_int_val) and not ov_now.get("pr_number"))
+                )
                 ov_now["last_heartbeat_utc"] = now_utc
                 ov_now["release_lock_completed"] = release_done
                 ov_now["pr_merged_confirmed"] = bool(pr_merge_info.get("merged"))
                 if pr_int_val and not ov_now.get("pr_number"):
                     ov_now["pr_number"] = pr_int_val
-                _write_overseer_state(o_dir, version, ov_now)
+                last_flush = _OVERSEER_HB_FLUSH_TS.get(hb_key, 0.0)
+                if state_changed or (now - last_flush) >= OVERSEER_HB_DISK_FLUSH_SEC:
+                    _write_overseer_state(o_dir, version, ov_now)
+                    _OVERSEER_HB_FLUSH_TS[hb_key] = now
 
             # Strict sleep condition: ONLY when RELEASE-LOCK is finished AND PR is merged
             if release_done and pr_merge_info.get("merged"):
@@ -6708,14 +7125,15 @@ def tick_overseer_watchers(
                     a for a in anomalies
                     if a["key"] not in seen
                     and a["key"] not in deferred
-                    and not (a.get("severity") != "critical" and a["key"] in active_cooldowns)
+                    and a["key"] not in active_cooldowns
                 ]
                 retained = {a["key"]: seen[a["key"]] for a in anomalies if a["key"] in seen}
                 if not spawn_turns:  # Simulated heartbeat: no worker will commit the acknowledgement.
                     retained.update({a["key"]: now for a in fresh})
                     for a in fresh:
-                        if a.get("severity") != "critical" and a.get("key"):
-                            active_cooldowns[a["key"]] = now + OVERSEER_WARNING_COOLDOWN_SEC
+                        if a.get("key"):
+                            cd = OVERSEER_CRITICAL_COOLDOWN_SEC if a.get("severity") == "critical" else OVERSEER_WARNING_COOLDOWN_SEC
+                            active_cooldowns[a["key"]] = now + cd
                 if retained != seen or retry != deferred or active_cooldowns != cooldowns:
                     ov_now["anomaly_retry_ts"] = deferred
                     ov_now["seen_anomalies"] = retained
@@ -11135,6 +11553,7 @@ def _collect_state_snapshot(
             orch_dir=orch_dir if has_local else None,
             version=version,
         ),
+        "token_summary": collect_token_telemetry(orch_dir if has_local else None, version),
         "github_prs": gh_snapshot,
         "dag_plan": {
             "next_wave": [w.get("ticket_id") for w in dag_plan.get("next_wave", [])],
@@ -11691,8 +12110,8 @@ class MonitorConfig:
         self.github_owner = github_owner
 
     def get_projects(self) -> list[dict[str, Any]]:
-        # Share concurrent scans, without retaining stale checkout mappings for actions.
-        return _snapshot_future(("projects", self), self._discover_projects, 0).result()
+        # Cache project discovery briefly to avoid full scan_roots walks on every HTTP request.
+        return _snapshot_future(("projects", self), self._discover_projects, PROJECTS_CACHE_TTL_SEC).result()
 
     def _discover_projects(self) -> list[dict[str, Any]]:
         owner = self.github_owner
@@ -12044,6 +12463,16 @@ class WorkflowHandler(BaseHTTPRequestHandler):
             refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
             p_dir = Path(proj["path"]) if proj.get("path") else Path.home()
             self.send_json(collect_usage_snapshot(p_dir, force_refresh=refresh))
+            return
+
+        if path == "/api/tokens":
+            proj, _, err_status, err_msg = self._resolve_strict_project(project_id)
+            if proj is None:
+                self.send_json({"error": err_msg}, status=err_status)
+                return
+            ver = (qs.get("version", [""])[0] or "").strip()
+            o_dir = Path(proj["orch_dir"]) if proj.get("orch_dir") else None
+            self.send_json(collect_token_telemetry(o_dir, ver))
             return
 
         if path == "/api/log":
