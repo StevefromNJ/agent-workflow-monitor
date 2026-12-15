@@ -711,6 +711,65 @@ class TestProjectDiscoveryAndParsing(unittest.TestCase):
         # 6. Required check explicitly skipped still stays unknown
         self.assertEqual(server._ticket_verification("[SKIP] LINT-ART-05: skipped", ["LINT-ART-05"], False)[0], "unknown")
 
+        # 7. Underscore UE automation IDs and UnrealEditor-Cmd table rows
+        log_rem_ta = (
+            "| Real-RHI SavedGpuVfxAudit | `MurimGame.VfxAssets.T_ENG_30_SavedGpuVfxAudit` | **PASS** |\n"
+            "| Real-RHI Runtime | `UnrealEditor-Cmd.exe ... MurimGame.Runtime` | **PASS** (16/16 PASS) |\n"
+        )
+        ver_st, ver_det, _ = server._ticket_verification(log_rem_ta, [], False)
+        self.assertEqual(ver_st, "completed")
+        self.assertIn("T-ENG-30: PASS", ver_det)
+        self.assertIn("UE automation: PASS", ver_det)
+
+    def test_remediation_rollup_updates_parent_only_when_all_children_merge_green(self) -> None:
+        def mk_node(tid: str, status: str, ver: str, gates: str, attached: str = "") -> dict:
+            subs = [
+                {"id": "author", "label": "Authoring", "status": "completed", "detail": "Committed"},
+                {"id": "verify", "label": "Verification", "status": ver, "detail": f"v={ver}"},
+                {"id": "gates", "label": "Shift-Left Gates", "status": gates, "detail": f"g={gates}"},
+                {"id": "merge", "label": "Audit & Merge", "status": "completed" if status == "merged" else "pending", "detail": status},
+            ]
+            return {
+                "id": tid, "kind": "ticket", "status": status, "attached_to": attached,
+                "substeps": subs, "stage_details": {"substeps": subs, "notes": []},
+            }
+
+        # Running child keeps parent RED with "Remediating:" tag
+        p_run = mk_node("ARCH-009", "merged", "failed", "completed")
+        c_run = mk_node("REM0-TA-WINDGUST", "running", "pending", "pending", attached="ARCH-009")
+        server._apply_remediation_rollup([p_run, c_run])
+        self.assertEqual(p_run["substeps"][1]["status"], "failed")
+        self.assertIn("Remediating: REM0-TA-WINDGUST (running)", p_run["substeps"][1]["detail"])
+
+        # Merged child with unknown/failed checks keeps parent RED
+        p_unk = mk_node("ARCH-009", "merged", "failed", "completed")
+        c_unk = mk_node("REM0-TA-WINDGUST", "merged", "unknown", "completed", attached="ARCH-009")
+        server._apply_remediation_rollup([p_unk, c_unk])
+        self.assertEqual(p_unk["substeps"][1]["status"], "failed")
+
+        # Multi-child: one green + one running still keeps parent RED
+        p_multi = mk_node("ARCH-009", "merged", "failed", "completed")
+        c1 = mk_node("REM0-IMP-VFX", "merged", "completed", "completed", attached="ARCH-009")
+        c2 = mk_node("REM0-TA-WINDGUST", "running", "pending", "pending", attached="ARCH-009")
+        server._apply_remediation_rollup([p_multi, c1, c2])
+        self.assertEqual(p_multi["substeps"][1]["status"], "failed")
+        self.assertIn("REM0-TA-WINDGUST (running)", p_multi["substeps"][1]["detail"])
+
+        # All attached children merged with verify=completed & gates=completed -> parent turns GREEN
+        p_ok = mk_node("ARCH-009", "merged", "failed", "completed")
+        c_ok = mk_node("REM0-TA-WINDGUST", "merged", "completed", "completed", attached="ARCH-009")
+        server._apply_remediation_rollup([p_ok, c_ok])
+        self.assertEqual(p_ok["substeps"][1]["status"], "completed")
+        self.assertIn("Remediated PASS · REM0-TA-WINDGUST", p_ok["substeps"][1]["detail"])
+        self.assertEqual(p_ok["remediated_by"], ["REM0-TA-WINDGUST"])
+        self.assertEqual(p_ok["stage_details"]["notes"], [])
+
+        # Parent with unknown (not failed) stays untouched
+        p_arch3 = mk_node("ARCH-003", "merged", "unknown", "completed")
+        c_arch3 = mk_node("REM0-IMP-GATES", "merged", "completed", "completed", attached="ARCH-003")
+        server._apply_remediation_rollup([p_arch3, c_arch3])
+        self.assertEqual(p_arch3["substeps"][1]["status"], "unknown")
+
     def test_github_owner_project_discovery_merges_local_and_remote_only_repos(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)

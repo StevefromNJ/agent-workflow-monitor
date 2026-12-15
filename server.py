@@ -7315,6 +7315,17 @@ _TICKET_VERIFY_ALL_TABLE = re.compile(
     r"verify-all\.sh\b(?P<args>[^|\n]*)\|\s*(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED)\b",
     re.I,
 )
+_TICKET_UE_AUTO_TABLE = re.compile(
+    r"(?:UnrealEditor-Cmd(?:\.exe)?|Automation\s+RunTests|MurimGame\.(?:Runtime|UI|VfxAssets|Core))\b"
+    r"[^|\n]*\|\s*(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED)\b",
+    re.I,
+)
+_TICKET_UNDERSCORE_CHECK = re.compile(
+    r"\b(?P<prefix>T_CORE|T_ENG|T_TOOL)_(?P<num>\d+)(?:_[A-Za-z0-9]+)?\b"
+    r"(?:\))?[ :|=–—-]+(?P<result>PASS(?:ED)?|FAIL(?:ED)?|BLOCKED|SKIP(?:PED)?)\b",
+    re.I,
+)
+_REMEDIATION_TICKET_RE = re.compile(r"^(?:REM\d*|QG-FIX|CR-FIX)-", re.I)
 _TICKET_RENDER_INSPECTED = re.compile(
     r"\binspected\b[^\n]*(?:contact\s+sheets?|cycles(?:\s+oidn)?\s+(?:sheets?|renders?)|"
     r"oidn\s+(?:sheets?|views?|street\s+contact\s+sheets?)|movierenderpipeline\s+frames?|"
@@ -7441,12 +7452,25 @@ def _ticket_verification(log: str, checks: list[str], art: bool) -> tuple[str, s
             if verdict == "FAIL" or results.get(name) != "FAIL":
                 results[name] = verdict
 
-        # verify-all.sh command rows in markdown tables
+        # verify-all.sh / UE automation command rows in markdown tables
         va_m = _TICKET_VERIFY_ALL_TABLE.search(line)
         if va_m:
             suite_m = re.search(r"--suite\s+(\w+)", va_m.group("args") or "", re.I)
             vname = f"verify-all.sh ({suite_m.group(1).lower()})" if suite_m else "verify-all.sh"
             results[vname] = _norm_verdict(va_m.group("result"))
+        else:
+            ue_m = _TICKET_UE_AUTO_TABLE.search(line)
+            if ue_m:
+                ue_verdict = _norm_verdict(ue_m.group("result"))
+                if ue_verdict == "FAIL" or results.get("UE automation") != "FAIL":
+                    results["UE automation"] = ue_verdict
+
+        # Underscore UE automation check IDs (e.g. "T_ENG_30_SavedGpuVfxAudit | PASS")
+        for um in _TICKET_UNDERSCORE_CHECK.finditer(line):
+            cid = f"{um.group('prefix').upper().replace('_', '-')}-{um.group('num')}"
+            u_verdict = _norm_verdict(um.group("result"))
+            if u_verdict == "FAIL" or results.get(cid) != "FAIL":
+                results[cid] = u_verdict
 
         # Suffix verdict format (existing)
         for m in _TICKET_RESULT.finditer(line):
@@ -7549,10 +7573,15 @@ def parse_ticket_substeps(
 
     # 3. Focused Verification & Intermediate Render Checkpoints
     is_art_role = role_key in ("technical-artist", "character-artist", "designer")
-    ver_st, ver_det, render_result = _ticket_verification(log_text, node.get("checks") or [], is_art_role)
+    is_remediation = bool(_REMEDIATION_TICKET_RE.match(str(node.get("id") or "")))
+    ver_st, ver_det, render_result = _ticket_verification(
+        log_text,
+        node.get("checks") or [],
+        is_art_role and not is_remediation,
+    )
     if not terminal and ver_st == "unknown":
         ver_st = "pending"
-        if st == "running" and re.search(r"verify-all\.sh|unittest|pytest|lint_art\.py|render checkpoint", log_text, re.I):
+        if st == "running" and re.search(r"verify-all\.sh|unittest|pytest|lint_art\.py|render checkpoint|UnrealEditor-Cmd", log_text, re.I):
             ver_st = "running"
 
     # 4. Shift-Left Deterministic Quality Gates (CQ / RC / SP)
@@ -7624,6 +7653,79 @@ def parse_ticket_substeps(
         "metrics": metrics,
         "notes": [f"{s['label']}: {s['detail']}" for s in substeps if s["id"] in ("verify", "gates") and s["status"] in ("unknown", "failed")],
     }
+
+
+def _apply_remediation_rollup(ticket_nodes: list[dict[str, Any]]) -> None:
+    """Roll up attached remediation ticket outcomes onto merged parent tickets."""
+    by_id = {n["id"]: n for n in ticket_nodes if n.get("id")}
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for n in ticket_nodes:
+        tid = str(n.get("id") or "")
+        if not _REMEDIATION_TICKET_RE.match(tid):
+            continue
+        parent_id = str(n.get("attached_to") or n.get("caused_by") or n.get("parent_id") or "")
+        if parent_id and parent_id != tid and parent_id in by_id:
+            children_by_parent.setdefault(parent_id, []).append(n)
+
+    def _child_cleanly_passed(ch: dict[str, Any]) -> bool:
+        if ch.get("status") != "merged":
+            return False
+        csubs = {s.get("id"): s for s in (ch.get("substeps") or []) if isinstance(s, dict)}
+        return (
+            (csubs.get("verify") or {}).get("status") == "completed"
+            and (csubs.get("gates") or {}).get("status") == "completed"
+        )
+
+    for parent_id, children in children_by_parent.items():
+        parent = by_id[parent_id]
+        if parent.get("status") != "merged":
+            continue
+        substeps = parent.get("substeps") or []
+        by_step = {s.get("id"): s for s in substeps if isinstance(s, dict)}
+        failed_steps = [
+            by_step[k]
+            for k in ("verify", "gates")
+            if (by_step.get(k) or {}).get("status") == "failed"
+        ]
+        if not failed_steps:
+            continue
+
+        if all(_child_cleanly_passed(ch) for ch in children):
+            child_ids = [str(ch["id"]) for ch in children]
+            label = ", ".join(child_ids)
+            for step in failed_steps:
+                orig = str(step.get("detail") or "")
+                step["status"] = "completed"
+                step["detail"] = f"Remediated PASS · {label}" + (f" (was: {orig})" if orig else "")
+            parent["remediated_by"] = child_ids
+            sd = parent.get("stage_details")
+            if isinstance(sd, dict):
+                sd["substeps"] = substeps
+                sd["notes"] = [
+                    f"{s['label']}: {s['detail']}"
+                    for s in substeps
+                    if s.get("id") in ("verify", "gates") and s.get("status") in ("unknown", "failed")
+                ]
+        else:
+            pending_desc = ", ".join(
+                f"{ch['id']} ({ch.get('status') or 'pending'})"
+                for ch in children
+                if not _child_cleanly_passed(ch)
+            )
+            if pending_desc:
+                tag = f"Remediating: {pending_desc}"
+                for step in failed_steps:
+                    det = str(step.get("detail") or "")
+                    if tag not in det:
+                        step["detail"] = f"{det} · {tag}" if det else tag
+                sd = parent.get("stage_details")
+                if isinstance(sd, dict):
+                    sd["substeps"] = substeps
+                    sd["notes"] = [
+                        f"{s['label']}: {s['detail']}"
+                        for s in substeps
+                        if s.get("id") in ("verify", "gates") and s.get("status") in ("unknown", "failed")
+                    ]
 
 
 def parse_orchestrator_substeps(
@@ -10021,6 +10123,8 @@ def _collect_state_snapshot(
             md = parse_review_stage_substeps(effective_dir, orch_dir, version, n, known_tags=git_tags)
             n["substeps"] = md["substeps"]
             n["stage_details"] = md
+
+    _apply_remediation_rollup(ticket_nodes_all)
 
     # Activity timeline
     timeline: list[dict[str, Any]] = []
